@@ -24,6 +24,7 @@ from . import (
     portrait,
     preview,
     puppet_library,
+    stage_scene,
     render,
     scene,
     settings,
@@ -328,6 +329,25 @@ def post_scenarios(body: dict) -> dict:
         return preview.resolve_scenario(body)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/v1/stage/scenery", dependencies=[Depends(require_key)])
+def post_stage_scenery(body: dict, request: Request) -> dict:
+    """Fixture plate, or one Aiwake painting when every spend gate is open.
+
+    A missing admin token, flag, key, price, or ledger returns the fixture.
+    The painter is not imported on that path.
+    """
+    if not isinstance(body, dict):
+        raise HTTPException(400, "scenario")
+    admin = admin_auth.trusted(request.headers.get("x-animind-admin"))
+    if not admin or not stage_scene.gemini_ready():
+        return stage_scene.fixture(body)
+
+    def run() -> dict:
+        return stage_scene.generate(body, base_url=_base(request))
+
+    return protect(request, body, "scenario", run)
 
 
 @app.get("/v1/jobs/{job_id}", dependencies=[Depends(require_key)])
