@@ -14,7 +14,8 @@ def test_stick_is_first_class_and_uses_no_image_model(client):  # noqa: F811
     assert response.status_code == 200, response.text
     character = response.json()
     assert character["type"] == "stick"
-    assert character["generator"] == "procedural"
+    assert character["generator"] == "procedural"  # the one type that code may draw
+    assert character["status"] == "ready"
     assert character["qa"]["score"] == 100
     for view in character["views"].values():
         assert view["procedural"]

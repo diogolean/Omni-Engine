@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from products.animind_core import avatar, front_plate, qa, rig
-from products.animind_core.tests.test_einstein_product import _offline
+from products.animind_core.tests.test_einstein_product import _offline, make_plate
 
 _KEEP = ("mouthAnchor", "mouthOpen", "doubleMouth", "skin", "landmarks")
 
@@ -106,8 +106,8 @@ def test_control_points_stretch_the_narrow_eye():
 def test_cached_three_quarter_front_becomes_a_camera_front(tmp_path, monkeypatch):
     _offline(monkeypatch, tmp_path)
     plate = tmp_path / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID
-    painted = rig.build_einstein_product(plate, lambda path: path.name)
-    assert painted["qa"]["gates"]["front"]["pass"] is True
+    make_plate(plate)
+    assert qa.run(plate)["front"]["pass"] is True
     face = json.loads((plate / "rig_front.json").read_text(encoding="utf-8"))["boxes"]["face"]
     shift = -int(0.12 * (face[2] - face[0]))
     _shift_front(plate, shift)
@@ -176,7 +176,7 @@ def test_rerig_of_a_three_quarter_plate_warps_without_create_puppet(tmp_path, mo
         create_puppet,
     )
     plate = tmp_path / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID
-    rig.build_einstein_product(plate, lambda path: path.name)
+    make_plate(plate)
     monkeypatch.setattr(rig, "einstein_plate_candidates", lambda: [plate])
     face = json.loads((plate / "rig_front.json").read_text(encoding="utf-8"))["boxes"]["face"]
     _shift_front(plate, -int(0.12 * (face[2] - face[0])))
@@ -219,7 +219,7 @@ def _frontal_boxes(skin: Path) -> dict:
 def test_a_distinct_front_head_is_not_replaced_by_the_left_warp(tmp_path, monkeypatch):
     _offline(monkeypatch, tmp_path)
     plate = tmp_path / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID
-    rig.build_einstein_product(plate, lambda path: path.name)
+    make_plate(plate)
     frontal = _frontal_boxes(plate)
     _shift_front(plate, -int(0.12 * (frontal["face"][2] - frontal["face"][0])))
     head = front_plate._head_file(plate, "front")
@@ -252,7 +252,7 @@ def test_a_collapsed_front_adopts_a_donor_frontal(tmp_path, monkeypatch):
 
     _offline(monkeypatch, tmp_path)
     plate = tmp_path / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID
-    rig.build_einstein_product(plate, lambda path: path.name)
+    make_plate(plate)
     donor = tmp_path / "older" / rig.EINSTEIN_PLATE_ID
     shutil.copytree(plate, donor)
     head = front_plate._head_file(donor, "front")
@@ -289,7 +289,7 @@ def test_a_collapsed_front_adopts_a_donor_frontal(tmp_path, monkeypatch):
 def test_source_front_is_used_when_it_is_a_real_frontal(tmp_path, monkeypatch):
     _offline(monkeypatch, tmp_path)
     plate = tmp_path / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID
-    rig.build_einstein_product(plate, lambda path: path.name)
+    make_plate(plate)
     frontal = _frontal_boxes(plate)
     face = frontal["face"]
     _shift_front(plate, -int(0.12 * (face[2] - face[0])))
