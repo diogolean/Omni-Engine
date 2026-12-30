@@ -1,4 +1,5 @@
 """The matrix runner scores a folder and writes the record. Packs stay outside git."""
+import os
 import shutil
 from pathlib import Path
 
@@ -6,10 +7,40 @@ import pytest
 
 from products.animind_core.matrix import contract, settle
 
-HANDOFF = Path("/tmp/w")
-EINSTEIN = HANDOFF / "einstein_puppets_p26" / "assets" / "puppets" / "albert_einstein"
-NEWTON = HANDOFF / "newton_puppets_p26" / "assets" / "puppets" / "isaac_newton"
-PLATE = HANDOFF / "plate" / "albert_einstein_ca8386e2"
+
+def handoff_dir() -> Path:
+    """Pack root. ``ANIMIND_PUPPETS_DIR`` or ``HANDOFF_DIR`` wins over the local default."""
+    for key in ("ANIMIND_PUPPETS_DIR", "HANDOFF_DIR"):
+        value = os.environ.get(key)
+        if value:
+            return Path(value)
+    return Path("/tmp/w")
+
+
+def _pack(relative: str, env_name: str) -> Path:
+    override = os.environ.get(env_name)
+    if override:
+        return Path(override)
+    return handoff_dir() / relative
+
+
+HANDOFF = handoff_dir()
+EINSTEIN = _pack("einstein_puppets_p26/assets/puppets/albert_einstein", "ANIMIND_EINSTEIN_PACK")
+NEWTON = _pack("newton_puppets_p26/assets/puppets/isaac_newton", "ANIMIND_NEWTON_PACK")
+PLATE = _pack("plate/albert_einstein_ca8386e2", "ANIMIND_PLATE_PACK")
+
+
+def test_pack_paths_follow_the_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANIMIND_PUPPETS_DIR", str(tmp_path))
+    monkeypatch.delenv("HANDOFF_DIR", raising=False)
+    monkeypatch.delenv("ANIMIND_EINSTEIN_PACK", raising=False)
+    assert handoff_dir() == tmp_path
+    assert _pack("einstein_puppets_p26/assets/puppets/albert_einstein", "ANIMIND_EINSTEIN_PACK") == (
+        tmp_path / "einstein_puppets_p26/assets/puppets/albert_einstein"
+    )
+    direct = tmp_path / "albert_einstein"
+    monkeypatch.setenv("ANIMIND_EINSTEIN_PACK", str(direct))
+    assert _pack("unused", "ANIMIND_EINSTEIN_PACK") == direct
 
 
 def test_record_accepts_web_view_ids():
@@ -130,8 +161,8 @@ def test_synthetic_pack_is_scored(tmp_path):
 def test_charge_rebuild_mirrors_right_mouths_and_stays_unready(tmp_path):
     from products.animind_core.matrix import charge
 
-    heads = Path("/tmp/w/einstein_charge_v1_approved_2026-11-03/einstein_v1")
-    mouths = Path("/tmp/w/p82")
+    heads = handoff_dir() / "einstein_charge_v1_approved_2026-11-03" / "einstein_v1"
+    mouths = handoff_dir() / "p82"
     if not (heads / "head_front.png").is_file() or not (mouths / "front_mouth_smile_X.png").is_file():
         pytest.skip("charge heads or p82 mouths are not in this checkout")
     built = charge.build(heads, mouths)
