@@ -1039,9 +1039,14 @@ class Scene:
                     from . import human_eyes as human_mod  # noqa: PLC0415
                     side = 0 if name == "brow_left" else 1
                     info = rv.human_eyes or {}
+                    # The sprite is already at stage scale. The forehead is measured on the canvas.
+                    scale = rv.px_scale or 1.0
+                    tall = info.get("browHeight")
+                    forehead = info.get("forehead")
                     img, (lx, ly) = human_mod.pose_brow(
                         img, (lx, ly), brow_pose[side] * SS, brow_pose[2 + side],
-                        info.get("browHeight") or max(8, img.height), info.get("forehead"),
+                        tall * scale if tall else max(8, img.height),
+                        [float(v) * scale for v in forehead] if forehead else None,
                     )
                 box = [lx, ly, lx + img.width, ly + img.height]
                 brow_box = box if brow_box is None else [
