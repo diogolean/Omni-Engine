@@ -132,6 +132,52 @@ def test_incomplete_pack_reports_missing_head_and_open_eye(tmp_path):
     assert "completeness" in record["failedGates"]
 
 
+def test_app_layout_loads_four_views_and_tracks_human_eyes(tmp_path):
+    import json
+    import shutil
+
+    from products.animind_core.matrix import pack
+
+    root = tmp_path / "app_pack"
+    names = {"front": "front", "left": "three-quarter", "right": "three-quarter-right", "profile": "profile"}
+    views = {}
+    for core, app_name in names.items():
+        source = tmp_path / "src" / core
+        _write_view(source, head=True, open_eye=True)
+        dest = root / "layers" / app_name
+        shutil.copytree(source, dest)
+        doc = json.loads((source / "view.json").read_text(encoding="utf-8"))
+        visemes = {code: {**row, "url": f"mouths/{row['url']}"} for code, row in doc["visemes"].items()}
+        expressions = {name: {**row, "url": f"expressions/{row['url']}"} for name, row in doc["expressions"].items()}
+        views[app_name] = {
+            "base": f"layers/{app_name}/",
+            "canvas": doc["canvas"],
+            "layers": doc["layers"],
+            "visemes": visemes,
+            "expressions": expressions,
+            "humanEyes": {"iris": [95, 119, 8]},
+        }
+    (root / "puppet.json").write_text(json.dumps({"views": views}), encoding="utf-8")
+    found = pack.load(root)
+    assert found.layout == "app"
+    assert found.eyes_track is True
+    assert set(found.views) == {"front", "left", "right", "profile"}
+    assert found.views["left"].layer("head") is not None
+    assert found.views["profile"].mouth("X") is not None
+
+
+def test_newton_import_app_pack_loads_when_present():
+    from products.animind_core.matrix import pack
+
+    folder = Path("/cursor/stores/bot/handoff/newton_import/pack")
+    if not (folder / "puppet.json").is_file():
+        pytest.skip("newton import pack is not in this checkout")
+    found = pack.load(folder)
+    assert found.layout == "app"
+    assert found.eyes_track is True
+    assert set(found.views) == {"front", "left", "right", "profile"}
+
+
 def test_after_generation_repairs_beside_the_pack(tmp_path):
     pack_dir = _write_pack(tmp_path / "fresh_character", head=True, open_eye=True)
     report = settle.after_generation(pack_dir)

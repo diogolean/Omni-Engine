@@ -1,7 +1,9 @@
 """Read a puppet folder into matrix views and measure its face.
 
-Three layouts are read: the CORE cut (``views/<view>/view.json``), a flat Aiwake skin
-(``puppet.json`` with ``layers``) and a view-authored Aiwake skin (``puppet.json`` with ``views``).
+Layouts read here: the CORE cut (``views/<view>/view.json``), the app puppet
+(``puppet.json`` views ``front``, ``three-quarter``, ``three-quarter-right``, ``profile``
+with files under ``layers/<view>/``), a flat Aiwake skin (``puppet.json`` with ``layers``)
+and a view-authored Aiwake skin (``puppet.json`` with ``facing_*`` views).
 """
 from __future__ import annotations
 
@@ -261,8 +263,73 @@ def _aiwake_views(folder: Path, manifest: dict[str, Any], eyes_track: bool) -> d
     return found
 
 
+_APP_VIEWS = {
+    "front": "front",
+    "three-quarter": "left",
+    "three_quarter": "left",
+    "three_quarter_left": "left",
+    "three-quarter-right": "right",
+    "three_quarter_right": "right",
+    "profile": "profile",
+}
+
+
+def _app_layout(manifest: dict[str, Any]) -> bool:
+    views = manifest.get("views")
+    return isinstance(views, dict) and any(key in views for key in _APP_VIEWS)
+
+
+def _safe_join(root: Path, relative: str) -> Path | None:
+    relative = str(relative).replace("\\", "/").split("?", 1)[0]
+    if not relative or relative.startswith("/") or ".." in relative.split("/"):
+        return None
+    return root / relative
+
+
+def _app_view(folder: Path, name: str, spec: dict[str, Any], eyes_track: bool) -> View | None:
+    """One app view. ``url`` is relative to ``base`` (``layers/<view>/``)."""
+    base = _safe_join(folder, str(spec.get("base") or f"layers/{name}/"))
+    if base is None:
+        return None
+
+    def sprite(row: Any) -> Sprite | None:
+        if not isinstance(row, dict) or not row.get("url"):
+            return None
+        path = _safe_join(base, str(row["url"]))
+        image = None if path is None else _open(path)
+        return None if image is None else Sprite(image, int(row.get("x", 0)), int(row.get("y", 0)))
+
+    def group(rows: Any) -> dict[str, Sprite]:
+        if isinstance(rows, dict):
+            return {key: found for key, row in rows.items() if (found := sprite(row)) is not None}
+        if isinstance(rows, list):
+            return {str(row.get("name")): found for row in rows if isinstance(row, dict) and (found := sprite(row)) is not None}
+        return {}
+
+    canvas = spec.get("canvas") or {}
+    layers = group(spec.get("layers") or [])
+    if "head" not in layers:
+        return None
+    return View(
+        name, (int(canvas.get("w", 1080)), int(canvas.get("h", 1920))), layers,
+        group(spec.get("visemes") or {}), group(spec.get("expressions") or {}), str(base), eyes_track, spec,
+    )
+
+
+def _app_views(folder: Path, manifest: dict[str, Any], eyes_track: bool) -> dict[str, View]:
+    found: dict[str, View] = {}
+    for theirs, spec in (manifest.get("views") or {}).items():
+        name = _APP_VIEWS.get(str(theirs))
+        if name is None or not isinstance(spec, dict):
+            continue
+        view = _app_view(folder, name, spec, eyes_track)
+        if view is not None:
+            found[name] = view
+    return found
+
+
 def tracks_eyes(folder: Path, override: bool | None = None) -> bool:
-    """False for a robot. An explicit flag wins; an Aiwake skin with no human eye cut is a robot."""
+    """False for a robot. An explicit flag wins. ``humanEyes`` on an app view keeps tracking on."""
     if override is not None:
         return override
     for name in ("matrix.json", "character.json", "puppet.json"):
@@ -270,6 +337,10 @@ def tracks_eyes(folder: Path, override: bool | None = None) -> bool:
         for key in ("eyesTrack", "eyes_track"):
             if isinstance(doc.get(key), bool):
                 return doc[key]
+    puppet = _json(folder / "puppet.json")
+    views = puppet.get("views") if isinstance(puppet.get("views"), dict) else {}
+    if any(isinstance(view, dict) and view.get("humanEyes") for view in views.values()):
+        return True
     aiwake = (folder / "puppet.json").is_file() and not (folder / "rig.json").is_file()
     return not aiwake or (folder / "human_eyes").is_dir()
 
@@ -295,6 +366,8 @@ def load(folder: Path, *, family: bool = True, eyes_track: bool | None = None) -
                     views[name] = view
         return Pack(folder, folder.name, track, views, "core")
     manifest = _json(folder / "puppet.json")
+    if _app_layout(manifest):
+        return Pack(folder, folder.name, track, _app_views(folder, manifest, track), "app")
     if manifest.get("views"):
         return Pack(folder, folder.name, track, _aiwake_views(folder, manifest, track), "aiwake-views")
     if manifest.get("layers"):
