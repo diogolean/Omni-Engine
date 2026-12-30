@@ -1,0 +1,249 @@
+"""``animind.matrix.v1``: what every puppet has, whatever its skin.
+
+Distances are shares of ``F``, the eye-line-to-chin height of the view. ``F`` does not change
+when the head turns, so one number holds for a front, a three-quarter and a 2K caricature.
+
+A brow pose is written by what the viewer sees, not by a rotation sign:
+``raise_`` lifts the brow, ``inner_drop`` turns its inner end down (a frown) in degrees.
+A negative ``inner_drop`` lifts the inner end (a sad or worried brow).
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+SCHEMA = "animind.matrix.v1"
+VERSION = 1
+
+# On-disk factory names. The web matrix (animindly lib/character-matrix.ts) uses the row ids below.
+REQUIRED_VIEWS = ("front", "left", "right")
+OPTIONAL_VIEWS = ("profile",)
+VIEWS = REQUIRED_VIEWS + OPTIONAL_VIEWS
+# Screen direction a view looks to. The mouth sits on that side of the face.
+LOOK = {"front": 0, "left": -1, "right": 1, "profile": -1}
+# Same rows as MATRIX_VIEWS. ``left`` and ``right`` are the three-quarter views.
+MATRIX_VIEWS = ("front", "three_quarter_left", "three_quarter_right", "profile")
+WEB_VIEW = {"front": "front", "left": "three_quarter_left", "right": "three_quarter_right", "profile": "profile"}
+PACK_VIEW = {web: pack for pack, web in WEB_VIEW.items()}
+
+VISEMES = ("X", "A", "B", "C", "D", "E", "F", "G", "H")
+SMILE = "smile"
+MOUTHS = VISEMES + (SMILE,)
+MATRIX_MOUTHS = MOUTHS
+LIDS = ("open", "half", "closed")
+MATRIX_EYES = ("open", "half", "closed", "gaze_left", "gaze_right", "gaze_camera")
+MATRIX_BROWS = ("neutral", "raised_max", "frown")
+GAZE = {"center": (0.0, 0.0), "left": (-1.0, 0.0), "right": (1.0, 0.0), "up": (0.0, -1.0), "down": (0.0, 1.0)}
+# Web gaze columns map onto the contract gaze names.
+MATRIX_GAZE = {"gaze_left": "left", "gaze_right": "right", "gaze_camera": "center"}
+
+HEAD_LAYERS = ("torso", "head")
+TRACKING_EYE_LAYERS = ("eye_white", "iris", "eye_socket")
+LID_LAYERS = ("eyes_half", "eyes_closed")
+BROW_LAYERS = ("brow_left", "brow_right")
+
+# At this lid travel the open eye is drawn with the half lid.
+SQUINT_AT = 0.20
+
+
+@dataclass(frozen=True)
+class Brow:
+    raise_: float = 0.0
+    inner_drop: float = 0.0
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """One expression. ``mouth`` is the resting sprite; speech swaps it for a viseme."""
+
+    left: Brow
+    right: Brow
+    lid: float
+    gaze: tuple[float, float]
+    mouth: str
+    stroke: str
+    stroke_weight: float = 1.0
+
+    @property
+    def lids(self) -> str:
+        return "half" if self.lid >= SQUINT_AT else "open"
+
+
+def _both(raise_: float, inner_drop: float) -> dict[str, Brow]:
+    return {"left": Brow(raise_, inner_drop), "right": Brow(raise_, inner_drop)}
+
+
+# Emotion-sheet names. Same order as animindly ``EXPRESSION_ORDER``.
+EXPRESSION_ORDER = (
+    "neutral", "happy", "smug_smile", "ironic", "angry", "stressed_grimace", "sad", "surprised", "thoughtful",
+)
+
+# ``stroke`` names the vector state in ``brow_draw`` for packs that store a brow model.
+EXPRESSIONS: dict[str, Recipe] = {
+    "neutral": Recipe(**_both(0.0, 0.0), lid=0.0, gaze=(0.0, 0.0), mouth="neutral", stroke="neutral"),
+    "happy": Recipe(**_both(0.035, -3.0), lid=0.0, gaze=(0.0, -0.4), mouth="happy", stroke="happy"),
+    "smug_smile": Recipe(**_both(0.015, -2.0), lid=0.0, gaze=(0.0, 0.0), mouth="smug_smile", stroke="happy", stroke_weight=0.5),
+    "ironic": Recipe(left=Brow(0.05, -4.0), right=Brow(-0.01, 5.0), lid=0.32, gaze=(0.45, -0.2), mouth="ironic", stroke="mocking"),
+    "angry": Recipe(**_both(-0.02, 13.0), lid=0.40, gaze=(0.25, 0.45), mouth="angry", stroke="angry"),
+    "stressed_grimace": Recipe(**_both(0.01, -7.0), lid=0.0, gaze=(0.0, 0.0), mouth="stressed_grimace", stroke="sad", stroke_weight=0.6),
+    "sad": Recipe(**_both(0.005, -12.0), lid=0.22, gaze=(0.0, 0.8), mouth="sad", stroke="sad"),
+    "surprised": Recipe(**_both(0.07, -1.0), lid=0.0, gaze=(0.0, -0.4), mouth="surprised", stroke="surprised"),
+    "thoughtful": Recipe(left=Brow(0.04, -4.0), right=Brow(0.005, 3.0), lid=0.18, gaze=(-0.25, -0.35), mouth="thoughtful", stroke="thoughtful"),
+}
+
+# Brow columns of the web matrix. ``raised_max`` is the contract limit; ``frown`` is the angry recipe.
+BROW_POSES: dict[str, Brow] = {
+    "neutral": Brow(0.0, 0.0),
+    "raised_max": Brow(0.08, -1.0),
+    "frown": Brow(-0.02, 13.0),
+}
+
+# Names the script writer and older callers use.
+ALIASES = {
+    "neutro": "neutral", "alegre": "happy", "sorriso": "smug_smile", "smile": "smug_smile",
+    "ironico": "ironic", "irônico": "ironic", "desdenhoso": "ironic", "sceptical": "ironic", "skeptical": "ironic",
+    "irritado": "angry", "bravo": "angry", "tenso": "stressed_grimace", "tense": "stressed_grimace",
+    "triste": "sad", "surpreso": "surprised", "pensativo": "thoughtful", "thinking": "thoughtful",
+}
+
+
+def expression(name: str) -> Recipe:
+    """The recipe for a contract name or a script emotion. Unknown names rest at neutral."""
+    key = str(name or "").strip().lower()
+    return EXPRESSIONS[key if key in EXPRESSIONS else ALIASES.get(key, "neutral")]
+
+
+def pack_view(name: str) -> str:
+    """Factory view name for a web row id or a factory name."""
+    key = str(name or "").strip()
+    return PACK_VIEW.get(key, key if key in VIEWS else key)
+
+
+def web_view(name: str) -> str:
+    """Web row id for a factory view name."""
+    return WEB_VIEW.get(str(name or "").strip(), str(name or "").strip())
+
+
+def columns() -> list[dict[str, str]]:
+    """The fixed columns of the web matrix: mouths, eyes, brows, emotion-sheet expressions."""
+    return [
+        *({"id": f"mouth:{name}", "group": "mouth", "label": name} for name in MATRIX_MOUTHS),
+        *({"id": f"eyes:{name}", "group": "eyes", "label": name} for name in MATRIX_EYES),
+        *({"id": f"brows:{name}", "group": "brows", "label": name} for name in MATRIX_BROWS),
+        *({"id": f"expression:{name}", "group": "expression", "label": name} for name in EXPRESSION_ORDER),
+    ]
+
+
+def engine_brow_pose(name: str, face_px: float) -> tuple[float, float, float, float]:
+    """``(left dy, right dy, left turn, right turn)`` for ``human_eyes.pose_brow``.
+
+    That function turns with ``PIL.Image.rotate``: positive is counter-clockwise, which lifts the
+    inner end of the screen-left brow. A frown is therefore negative on the left, positive on the right.
+    """
+    recipe = expression(name)
+    return (
+        -recipe.left.raise_ * face_px, -recipe.right.raise_ * face_px,
+        -recipe.left.inner_drop, recipe.right.inner_drop,
+    )
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Gate limits. Measured on the approved ``albert_einstein`` family, with room for other faces."""
+
+    # Drawn mouth height, share of F.
+    mouth_open: dict[str, float] = field(default_factory=lambda: {
+        "X": 0.06, "A": 0.08, "B": 0.16, "G": 0.16, "H": 0.17, "C": 0.16, "F": 0.19, "E": 0.20, "D": 0.24, "rest": 0.24,
+    })
+    mouth_width: float = 0.42
+    # The widest vowel must visibly open over the rest mouth.
+    mouth_range: float = 0.06
+    # Mouth centre between the eye line (0) and the chin (1).
+    mouth_along: tuple[float, float] = (0.54, 0.80)
+    # Mouth centre from the eye midpoint, share of F. On a side view it is signed toward the look.
+    mouth_front_offset: float = 0.09
+    mouth_side_offset: tuple[float, float] = (-0.02, 0.42)
+    mouth_outside: float = 0.01
+    ghost_ink: float = 0.012
+    ghost_smear: float = 0.08
+    brow_raise: float = 0.09
+    brow_eye_overlap: float = 0.04
+    brow_flat_edge: float = 0.45
+    brow_residue: float = 0.10
+    brow_scar: float = 25.0
+    iris_outside: float = 0.25
+    lid_uncovered: float = 0.06
+    half_cover: tuple[float, float] = (0.20, 0.92)
+    front_skew: float = 0.10
+    front_eye_ratio: float = 0.80
+    mirrored_half: float = 2.0
+    scale_drift: float = 0.15
+    eye_line_drift: float = 0.015
+    skin_delta_e: float = 6.0
+    halo: float = 0.03
+    opaque_frame: float = 0.02
+
+
+LIMITS = Limits()
+
+GATES = (
+    "completeness", "anchors", "mouth_inside", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
+    "brows", "eyes", "true_front", "scale", "skin", "cutout",
+)
+
+
+def document() -> dict[str, Any]:
+    """The contract as plain data, for clients that do not import Python."""
+    return {
+        "schema": SCHEMA,
+        "version": VERSION,
+        "unit": "F = eye line to chin of the view",
+        "views": {
+            "required": list(REQUIRED_VIEWS), "optional": list(OPTIONAL_VIEWS), "look": dict(LOOK),
+            "matrix": list(MATRIX_VIEWS), "web": dict(WEB_VIEW),
+        },
+        "layers": {
+            "base": [*HEAD_LAYERS, "neck (own layer, or part of the torso)"],
+            "eyes": {"tracking": list(TRACKING_EYE_LAYERS), "lids": list(LID_LAYERS), "robots": "eyes_track=false: no white, iris or socket layer"},
+            "brows": list(BROW_LAYERS),
+            "front_of_mouth": ["mustache (optional)"],
+        },
+        "mouths": {"visemes": list(VISEMES), "smile": SMILE, "matrix": list(MATRIX_MOUTHS), "anchor": "one canvas and one anchor for the nine visemes"},
+        "lids": list(LIDS),
+        "eyes": list(MATRIX_EYES),
+        "brows": {"matrix": list(MATRIX_BROWS), "poses": {name: asdict(pose) for name, pose in BROW_POSES.items()}},
+        "gaze": {name: list(value) for name, value in GAZE.items()},
+        "columns": columns(),
+        "expressions": {name: {**asdict(recipe), "lids": recipe.lids} for name, recipe in EXPRESSIONS.items()},
+        "expressionOrder": list(EXPRESSION_ORDER),
+        "aliases": dict(ALIASES),
+        "limits": asdict(LIMITS),
+        "gates": list(GATES),
+    }
+
+
+def problems(record: Any) -> list[str]:
+    """Why ``matrix.json`` is not a valid record of this contract. Empty when it is."""
+    if not isinstance(record, dict):
+        return ["not an object"]
+    found = []
+    if record.get("schema") != SCHEMA or record.get("version") != VERSION:
+        found.append(f"schema is not {SCHEMA} version {VERSION}")
+    if not isinstance(record.get("eyesTrack"), bool):
+        found.append("eyesTrack is not a boolean")
+    views = record.get("views")
+    if not isinstance(views, dict):
+        return [*found, "views is not an object"]
+    for name in REQUIRED_VIEWS:
+        if name not in views:
+            found.append(f"view {name} is missing")
+    for name, view in views.items():
+        if name not in VIEWS:
+            found.append(f"view {name} is not in the contract")
+            continue
+        for key in ("eyeLine", "chin", "face", "mouth", "eyes"):
+            if not isinstance(view, dict) or key not in view:
+                found.append(f"view {name} has no {key}")
+    if record.get("ready") and (record.get("failed") or found):
+        found.append("ready with failed gates")
+    return found
