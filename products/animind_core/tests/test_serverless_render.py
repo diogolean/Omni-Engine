@@ -251,7 +251,7 @@ def test_an_episode_is_rendered_by_one_instance_and_watched_from_another(host, m
     assert "duration limited to 12s on this host (90s requested)" in result["warnings"]
     views = {(line["speaker"], line["view"]) for line in result["script"]}
     if template == "solo":
-        assert {(0, "front"), (0, "right")} <= views
+        assert {(0, "front"), (0, "left")} <= views
     else:
         assert {speaker for speaker, _view in views} == {0, 1}
     assert result["videoUrl"].startswith("https://core.example/v1/files/users/")
