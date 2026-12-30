@@ -74,7 +74,7 @@ def missing(view: View) -> list[str]:
         gone += [] if any(view.layer(name) for name in contract.BROW_LAYERS) else list(brows)
     else:
         gone += [name for name in brows if view.layer(name) is None]
-    gone += [f"mouth_{name}" for name in contract.MOUTHS if view.mouth(name) is None]
+    gone += [f"mouth_{name}" for name in contract.MOUTHS if view.mouth(name) is None or _flat_mouth(view, view.mouth(name))]
     gone += [f"rest_{name}" for name, recipe in contract.EXPRESSIONS.items() if view.mouth(recipe.mouth) is None]
     if view.face is None:
         gone.append("eye_anchors")
@@ -87,6 +87,17 @@ def _neck_in_torso(view: View) -> bool:
         return False
     both = (torso.mask(view.size)) & (view.head_canvas[..., 3] >= INK)
     return int(both.sum()) >= 200
+
+
+def _flat_mouth(view: View, sprite: Sprite | None) -> bool:
+    """True when the drawn mouth is a line: under 2px, or under 0.015 F."""
+    if sprite is None or sprite.box is None:
+        return False
+    height = sprite.box[3] - sprite.box[1]
+    if height < LIMITS.mouth_min_px:
+        return True
+    face = view.face
+    return bool(face and height / face.height < LIMITS.mouth_min_height)
 
 
 def completeness(view: View) -> Check:
@@ -162,9 +173,10 @@ def mouth_open(view: View) -> Check:
         return Check("mouth_open", view.name, False, None, None, "no face")
     shares, marks = {}, []
     for mark, key, sprite in _mouths(view):
-        share = (sprite.box[3] - sprite.box[1]) / face.height
+        height = sprite.box[3] - sprite.box[1]
+        share = height / face.height
         shares[mark] = _round(share)
-        if share > LIMITS.mouth_open[key]:
+        if share > LIMITS.mouth_open[key] or _flat_mouth(view, sprite):
             marks.append(mark)
     return Check("mouth_open", view.name, not marks, shares, LIMITS.mouth_open, ", ".join(marks), marks)
 

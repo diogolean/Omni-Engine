@@ -127,6 +127,24 @@ def test_synthetic_pack_is_scored(tmp_path):
     assert "head" not in " ".join(item["note"] for item in record["failed"] if item["gate"] == "completeness")
 
 
+def test_one_pixel_mouth_fails_completeness_and_mouth_open(tmp_path):
+    import json
+
+    from PIL import Image
+
+    pack_dir = _write_pack(tmp_path / "flat_mouth", head=True, open_eye=True)
+    view = pack_dir / "views" / "front"
+    Image.new("RGBA", (48, 1), (80, 30, 30, 255)).save(view / "mouths" / "X.png")
+    doc = json.loads((view / "view.json").read_text(encoding="utf-8"))
+    doc["visemes"]["X"]["h"] = 1
+    (view / "view.json").write_text(json.dumps(doc), encoding="utf-8")
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    assert not record["ready"]
+    notes = " ".join(item["note"] for item in record["failed"] if item["view"] == "front")
+    assert "mouth_X" in notes
+    assert any(item["gate"] == "mouth_open" and item["view"] == "front" and "X" in item["note"] for item in record["failed"])
+
+
 def test_three_quarter_mouth_must_shift_toward_the_look(tmp_path):
     pack_dir = _write_pack(tmp_path / "centered", head=True, open_eye=True)
     record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)

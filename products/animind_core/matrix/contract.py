@@ -156,6 +156,9 @@ class Limits:
         "X": 0.06, "A": 0.08, "B": 0.16, "G": 0.16, "H": 0.17, "C": 0.16, "F": 0.19, "E": 0.20, "D": 0.24, "rest": 0.24,
     })
     mouth_width: float = 0.42
+    # A viseme thinner than this is a line, not a mouth. Einstein's closed mouths are about 0.034 F.
+    mouth_min_height: float = 0.015
+    mouth_min_px: int = 2
     # The widest vowel must visibly open over the rest mouth.
     mouth_range: float = 0.06
     # Mouth centre between the eye line (0) and the chin (1).
