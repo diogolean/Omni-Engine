@@ -496,6 +496,64 @@ def test_a_turn_slides_the_face_then_settles():
     assert int(changed.sum()) > 800
 
 
+def _edge_height(sprite: Image.Image, view: str, inset: float = 0.06) -> tuple[int, int]:
+    """Ink height just inside the near edge and the far edge."""
+    alpha = np.asarray(sprite.getchannel("A")) > 32
+    ys, xs = np.where(alpha)
+    assert xs.size, "mouth sprite has no ink"
+    left, right = int(xs.min()), int(xs.max())
+    span = right - left
+
+    def tall(x: int) -> int:
+        rows = np.flatnonzero(alpha[:, x])
+        return 0 if rows.size == 0 else int(rows[-1] - rows[0] + 1)
+
+    near_x = left + int(round(inset * span))
+    far_x = right - int(round(inset * span))
+    if view == "right":
+        near_x, far_x = far_x, near_x
+    return tall(near_x), tall(far_x)
+
+
+def test_a_three_quarter_mouth_shortens_the_far_edge():
+    """The far edge of a turned mouth is shorter than the near edge."""
+    block = Image.new("RGBA", (80, 40), (0, 0, 0, 0))
+    ImageDraw.Draw(block).rectangle((4, 4, 75, 35), fill=(48, 18, 16, 255))
+    for view in ("left", "right"):
+        near, far = _edge_height(puppet_actor._perspective_mouth(block, view), view)
+        assert far <= near * 0.72, (view, near, far)
+        assert far >= near * 0.45, (view, near, far)
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_three_quarter_mouths_keep_front_teeth_in_perspective():
+    """A 3/4 mouth is the front drawing, about 0.8 as wide, with the lip and teeth still drawn."""
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    scale, origin = isolated.place(actor)
+    front_width = {}
+    for viseme in ("B", "D"):
+        _image, info = actor.draw(puppet_actor.Pose(view="front", viseme=viseme), scale, origin, (isolated.W, isolated.H))
+        front_width[viseme] = info["mouth"][2] - info["mouth"][0]
+        teeth = np.asarray(actor.views["front"].mouths[viseme][0])
+        assert int(((teeth[..., 3] > 32) & (teeth[..., :3].min(axis=2) > 170)).sum()) >= 40
+
+    for view in ("left", "right"):
+        for viseme in ("B", "D"):
+            sprite = actor.views[view].mouths[viseme][0]
+            pixels = np.asarray(sprite)
+            light = (pixels[..., 3] > 32) & (pixels[..., :3].min(axis=2) > 170)
+            assert int(light.sum()) >= 40, (view, viseme, int(light.sum()))
+            _image, info = actor.draw(
+                puppet_actor.Pose(view=view, viseme=viseme), scale, origin, (isolated.W, isolated.H),
+            )
+            ratio = (info["mouth"][2] - info["mouth"][0]) / front_width[viseme]
+            assert 0.72 <= ratio <= 0.88, (view, viseme, ratio)
+            # The open mouth sits on the lip line, below the mustache, instead of hiding under it.
+            tall = 24 if viseme == "D" else 10
+            assert info["mouth"][3] - info["mouth"][1] >= tall, (view, viseme, info["mouth"])
+
+
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
 def test_the_validated_front_is_not_the_left_view():
     actor = puppet_actor.load(PACK)

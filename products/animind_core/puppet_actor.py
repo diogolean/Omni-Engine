@@ -47,6 +47,9 @@ EASE_S = 0.35  # brows, from one line's mood to the next
 MAX_RAISE = 0.34  # of the brow's own height
 BROW_CLEAR = 2  # canvas px kept between a brow and the eye opening
 SILENT_S = 0.6  # a shorter pause keeps the rest mouth, so a smile does not flash between sentences
+MOUTH_SQUASH = 0.80  # three-quarter mouths are this fraction of the front mouth width
+MOUTH_FAR = 0.58  # far edge height, as a fraction of the near edge
+MOUTH_RISE = 0.06  # far corner lifts by this fraction of the mouth height, along the turned cheek
 
 # (raise, inner end down in degrees) for the viewer's left and right brow.
 BROWS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
@@ -213,12 +216,7 @@ class ActorView:
         if self.split_brows and "head" in self.parts:
             self._repair_brow_skin()
 
-        borne = [p for n, p in self.parts.items() if n not in BODY] + [*self.mouths.values(), *self.expressions.values()]
-        self.box = (
-            max(0, min(xy[0] for _i, xy in borne) - _PAD), max(0, min(xy[1] for _i, xy in borne) - _PAD),
-            min(self.canvas[0], max(xy[0] + i.width for i, xy in borne) + _PAD),
-            min(self.canvas[1], max(xy[1] + i.height for i, xy in borne) + _PAD),
-        )
+        self._measure_box()
         head, (hx, hy) = self.parts["head"]
         ink = head.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox() or (0, 0, *head.size)
         self.head_ink = (hx + ink[0], hy + ink[1], hx + ink[2], hy + ink[3])
@@ -235,6 +233,14 @@ class ActorView:
         self.fit = (1.0, 0.0, 0.0)
         # Horizontal torso scale. Face fit matches the head; this matches the shoulders.
         self.body_sx = 1.0
+
+    def _measure_box(self) -> None:
+        borne = [p for n, p in self.parts.items() if n not in BODY] + [*self.mouths.values(), *self.expressions.values()]
+        self.box = (
+            max(0, min(xy[0] for _i, xy in borne) - _PAD), max(0, min(xy[1] for _i, xy in borne) - _PAD),
+            min(self.canvas[0], max(xy[0] + i.width for i, xy in borne) + _PAD),
+            min(self.canvas[1], max(xy[1] + i.height for i, xy in borne) + _PAD),
+        )
 
     def _repair_brow_skin(self) -> None:
         """The filed head still carries the pale patch where the painted brow was erased."""
@@ -425,6 +431,141 @@ def _iris_disc(iris: np.ndarray) -> np.ndarray:
 # ------------------------------------------------------------------ the puppet
 
 
+def _ink_box(image: Image.Image, alpha: int = _ALPHA) -> tuple[int, int, int, int] | None:
+    mask = image.getchannel("A").point(lambda value: 255 if value > alpha else 0)
+    return mask.getbbox()
+
+
+def _perspective_mouth(image: Image.Image, view: str) -> Image.Image:
+    """Front mouth in three-quarter: the far side is shorter and lifts along the cheek."""
+    drawn = image.convert("RGBA")
+    ink = _ink_box(drawn)
+    if ink is not None:
+        drawn = drawn.crop(ink)
+    src = np.asarray(drawn)
+    height, width = src.shape[:2]
+    pad = 8
+    canvas = np.zeros((height + 2 * pad, width + 2 * pad, 4), np.uint8)
+    canvas[pad:pad + height, pad:pad + width] = src
+    inset = height * (1.0 - MOUTH_FAR) / 2.0
+    rise = height * MOUTH_RISE
+    if view == "left":
+        corners = np.float32([
+            [pad, pad],
+            [pad + width, pad + inset - rise],
+            [pad + width, pad + height - inset - rise],
+            [pad, pad + height],
+        ])
+    else:
+        corners = np.float32([
+            [pad, pad + inset - rise],
+            [pad + width, pad],
+            [pad + width, pad + height],
+            [pad, pad + height - inset - rise],
+        ])
+    source = np.float32([[pad, pad], [pad + width, pad], [pad + width, pad + height], [pad, pad + height]])
+    matrix = cv2.getPerspectiveTransform(source, corners)
+    premul = canvas.astype(np.float32)
+    premul[..., :3] *= premul[..., 3:4] / 255.0
+    warped = cv2.warpPerspective(premul, matrix, (canvas.shape[1], canvas.shape[0]), flags=cv2.INTER_LINEAR)
+    alpha = warped[..., 3:4]
+    rgb = np.divide(warped[..., :3], np.maximum(alpha / 255.0, 1e-6))
+    out = np.dstack([np.clip(rgb, 0, 255), np.clip(warped[..., 3], 0, 255)]).astype(np.uint8)
+    out[out[..., 3] < 8] = 0
+    shaped = Image.fromarray(out, "RGBA")
+    box = shaped.getchannel("A").point(lambda value: 255 if value > 8 else 0).getbbox()
+    return shaped.crop(box) if box else shaped
+
+
+def _painted_lip(side: ActorView, x0: int, x1: int) -> int | None:
+    """Canvas row of the lip painted under the mustache, or None when the face has none."""
+    if "head" not in side.parts or "mustache" not in side.parts or x1 - x0 < 8:
+        return None
+    head, (hx, hy) = side.parts["head"]
+    mustache, (mx, my) = side.parts["mustache"]
+    head_px = np.asarray(head)
+    must_a = np.asarray(mustache.getchannel("A"))
+    ink = np.where(must_a > _ALPHA)
+    if ink[0].size == 0:
+        return None
+    must_bottom = my + int(ink[0].max())
+    best: tuple[float, int] | None = None
+    for y in range(must_bottom, must_bottom + 15):
+        values = []
+        for x in range(x0, x1):
+            hy0, hx0 = y - hy, x - hx
+            if not (0 <= hy0 < head_px.shape[0] and 0 <= hx0 < head_px.shape[1]):
+                continue
+            if head_px[hy0, hx0, 3] < 128:
+                continue
+            my0, mx0 = y - my, x - mx
+            if 0 <= my0 < must_a.shape[0] and 0 <= mx0 < must_a.shape[1] and must_a[my0, mx0] > _ALPHA:
+                continue
+            values.append(float(head_px[hy0, hx0, :3].mean()))
+        if len(values) < 8:
+            continue
+        lum = float(np.mean(values))
+        if best is None or lum < best[0]:
+            best = (lum, y)
+    return None if best is None else best[1]
+
+
+def _shape_mouths(
+    front: ActorView,
+    side: ActorView,
+    view: str,
+    store: dict[str, tuple[Image.Image, tuple[int, int]]],
+    source: dict[str, tuple[Image.Image, tuple[int, int]]],
+) -> None:
+    """Replace a side mouth with the front drawing, sized and seated on the three-quarter face."""
+    face = side.fit[0] / max(front.fit[0], 1e-6)
+    mustache = side.parts.get("mustache")
+    front_mustache = front.parts.get("mustache")
+    for code, (side_image, side_xy) in list(store.items()):
+        if code not in source:
+            continue
+        src, (front_x, front_y) = source[code]
+        src_ink = _ink_box(src)
+        side_ink = _ink_box(side_image)
+        if src_ink is None or side_ink is None:
+            continue
+        warped = _perspective_mouth(src, view)
+        warped_ink = _ink_box(warped, alpha=8)
+        if warped_ink is None:
+            continue
+        target_w = MOUTH_SQUASH * (src_ink[2] - src_ink[0]) * front.fit[0] / max(side.fit[0], 1e-6)
+        scale_x = target_w / max(1, warped_ink[2] - warped_ink[0])
+        size = (max(1, int(round(warped.width * scale_x))), max(1, int(round(warped.height * face))))
+        shaped = warped.resize(size, Image.Resampling.LANCZOS)
+        pixels = np.array(shaped)
+        pixels[pixels[..., 3] < 8] = 0
+        shaped = Image.fromarray(pixels, "RGBA")
+        ink = _ink_box(shaped, alpha=8)
+        if ink is None:
+            continue
+        centre_x = side_xy[0] + (side_ink[0] + side_ink[2]) / 2.0
+        centre_y = side_xy[1] + (side_ink[1] + side_ink[3]) / 2.0
+        x = int(round(centre_x - (ink[0] + ink[2]) / 2.0))
+        y = int(round(centre_y - (ink[1] + ink[3]) / 2.0))
+        if mustache is not None and front_mustache is not None:
+            must_image, (must_x, must_y) = mustache
+            front_must, (front_must_x, front_must_y) = front_mustache
+            must_ink = _ink_box(must_image)
+            front_must_ink = _ink_box(front_must)
+            front_mouth_ink = _ink_box(src)
+            if must_ink and front_must_ink and front_mouth_ink:
+                overhang = ((front_y + front_mouth_ink[3]) - (front_must_y + front_must_ink[3])) * face
+                need_bottom = must_y + must_ink[3] + overhang
+                if y + ink[3] < need_bottom:
+                    y = int(round(need_bottom - ink[3]))
+        # A short closed mouth sits on the lip painted under the mustache. A taller viseme already covers it.
+        if ink[3] - ink[1] <= 12:
+            lip = _painted_lip(side, x + ink[0], x + ink[2])
+            if lip is not None and not (y + ink[1] <= lip <= y + ink[3]):
+                y += lip - (y + ink[1] + y + ink[3]) // 2
+        store[code] = (shaped, (x, y))
+
+
 class Actor:
     """Every view of one puppet, brought to one eye line, one face size and one torso width."""
 
@@ -443,8 +584,22 @@ class Actor:
         target = sum(widths.values()) / len(widths)
         for name, view in views.items():
             view.body_sx = target / max(1.0, widths[name])
+        self._shape_side_mouths()
         first = next(iter(views.values()))
         self.canvas = first.canvas
+
+    def _shape_side_mouths(self) -> None:
+        """Three-quarter mouths keep the front lip and teeth, compressed and narrower on the far side."""
+        front = self.views.get("front")
+        if front is None:
+            return
+        for name in ("left", "right"):
+            side = self.views.get(name)
+            if side is None:
+                continue
+            _shape_mouths(front, side, name, side.mouths, front.mouths)
+            _shape_mouths(front, side, name, side.expressions, front.expressions)
+            side._measure_box()
 
     @staticmethod
     def _torso_width(view: ActorView) -> float:
