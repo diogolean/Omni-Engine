@@ -1,45 +1,78 @@
-"""Hosted BiRefNet matte adapters for Animind CORE.
+"""Hosted and fallback matte adapters for Animind CORE.
 
 ``ANIMIND_MATTE_PROVIDER`` selects the backend:
 
-- ``local`` (default): in-process / isolated rembg BiRefNet, same as before.
+- unset or ``auto`` (default): fal if ``FAL_KEY`` is set, else Replicate if
+  ``REPLICATE_API_TOKEN`` is set, else Gemini segmentation if
+  ``GEMINI_API_KEY`` / ``GOOGLE_API_KEY`` is set, else the existing chroma
+  cut-out. Auto never loads local BiRefNet.
 - ``fal``: ``POST https://fal.run/fal-ai/birefnet`` with ``FAL_KEY``.
 - ``replicate``: Replicate ``men1scus/birefnet`` with ``REPLICATE_API_TOKEN``.
+- ``gemini``: Gemini Flash image segmentation with ``GEMINI_API_KEY``.
+- ``chroma``: the existing non-BiRefNet chroma key.
+- ``local``: in-process / isolated rembg BiRefNet, only when asked.
 
-Hosted calls use standard HTTP, a strict timeout, and the fail-closed spend
-guard. A missing key is a named error. There is no chroma fallback and no
-silent switch back to the 16 GiB local worker.
+Paid calls use standard HTTP or the guarded Gemini client, a strict timeout,
+and the fail-closed spend guard. Spend denials are not swallowed into chroma.
 """
 from __future__ import annotations
 
 import base64
 import io
 import os
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
-PROVIDERS = ("fal", "replicate", "local")
+PROVIDERS = ("auto", "fal", "replicate", "gemini", "chroma", "local")
 FAL_ENDPOINT = "https://fal.run/fal-ai/birefnet"
 FAL_MODEL = "fal-ai/birefnet"
 REPLICATE_PREDICTIONS = "https://api.replicate.com/v1/predictions"
 REPLICATE_MODEL = "men1scus/birefnet"
 # Pinned version from the official Replicate model page for men1scus/birefnet.
 REPLICATE_VERSION = "f74986db0355b58403ed20963af156525e2891ea3c2d499bfbfb2a28cd87c5d7"
+GEMINI_MODEL = "gemini-2.5-flash-image"
+GEMINI_SEGMENT_PROMPT = (
+    "Segment the foreground subject in this image. Return a PNG the same size. "
+    "Keep the subject pixels unchanged. Replace every background pixel with pure black #000000. "
+    "Do not add text, borders, or a new backdrop colour."
+)
 _DEFAULT_TIMEOUT_S = 180.0
 _POLL_S = 0.4
+_PROVIDER_HELP = "ANIMIND_MATTE_PROVIDER must be auto, fal, replicate, gemini, chroma, or local"
 
 
 class MatteError(RuntimeError):
     """Hosted or local matte failed. The message names the missing setting or the provider fault."""
 
 
-def provider_name() -> str:
-    raw = (os.getenv("ANIMIND_MATTE_PROVIDER") or "local").strip().lower()
+def configured_provider() -> str:
+    raw = (os.getenv("ANIMIND_MATTE_PROVIDER") or "auto").strip().lower()
+    return raw or "auto"
+
+
+def resolve_provider() -> str:
+    """Pick the backend that will actually run. Auto never selects local BiRefNet."""
+    raw = configured_provider()
     if raw not in PROVIDERS:
-        raise MatteError("ANIMIND_MATTE_PROVIDER must be fal, replicate, or local")
-    return raw
+        raise MatteError(_PROVIDER_HELP)
+    if raw != "auto":
+        return raw
+    if _fal_key():
+        return "fal"
+    if _replicate_token():
+        return "replicate"
+    if _gemini_key():
+        return "gemini"
+    return "chroma"
+
+
+def provider_name() -> str:
+    """Resolved backend name, for health and callers that used to read the env default."""
+    return resolve_provider()
 
 
 def timeout_s() -> float:
@@ -55,11 +88,15 @@ def timeout_s() -> float:
 
 def open_matte() -> Any:
     """Return the matte callable selected by ``ANIMIND_MATTE_PROVIDER``."""
-    name = provider_name()
+    name = resolve_provider()
     if name == "local":
         from .rig import BiRefNetMatte  # noqa: PLC0415
 
         return BiRefNetMatte()
+    if name == "gemini":
+        return GeminiMatte()
+    if name == "chroma":
+        return ChromaMatte()
     return HostedMatte(name)
 
 
@@ -68,7 +105,7 @@ class HostedMatte:
 
     def __init__(self, provider: str) -> None:
         if provider not in {"fal", "replicate"}:
-            raise MatteError("ANIMIND_MATTE_PROVIDER must be fal, replicate, or local")
+            raise MatteError(_PROVIDER_HELP)
         self.provider = provider
         self._require_key()
 
@@ -90,12 +127,40 @@ class HostedMatte:
             raise MatteError("REPLICATE_API_TOKEN is not set")
 
 
+class GeminiMatte:
+    """Callable RGBA matte that asks Gemini Flash image to segment the subject."""
+
+    def __init__(self) -> None:
+        if not _gemini_key():
+            raise MatteError("GEMINI_API_KEY is not set")
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        return _gemini_cut(image).convert("RGBA")
+
+    def close(self) -> None:
+        return None
+
+
+class ChromaMatte:
+    """Existing non-BiRefNet chroma key. Used when auto has no hosted key."""
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        return _chroma_cut(image).convert("RGBA")
+
+    def close(self) -> None:
+        return None
+
+
 def _fal_key() -> str:
     return (os.getenv("FAL_KEY") or "").strip()
 
 
 def _replicate_token() -> str:
     return (os.getenv("REPLICATE_API_TOKEN") or "").strip()
+
+
+def _gemini_key() -> str:
+    return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 
 
 def _png_bytes(image: Image.Image) -> bytes:
@@ -164,6 +229,64 @@ def _replicate_cut(png: bytes) -> Image.Image:
     if not url:
         raise MatteError("Replicate BiRefNet returned no output url")
     return _image_from_url(str(url), timeout=timeout, headers=None)
+
+
+def _gemini_cut(image: Image.Image) -> Image.Image:
+    if not _gemini_key():
+        raise MatteError("GEMINI_API_KEY is not set")
+    from products.aiwake.animator.factory.create_puppet import generate_character_image  # noqa: PLC0415
+
+    from .spend.guard import billable  # noqa: PLC0415
+
+    source = image.convert("RGB")
+    with tempfile.TemporaryDirectory(prefix="animind-matte-") as tmp:
+        ref = Path(tmp) / "source.png"
+        dest = Path(tmp) / "mask.png"
+        source.save(ref, format="PNG")
+        with billable(
+            provider="google",
+            model=GEMINI_MODEL,
+            operation="matte",
+            prompt=GEMINI_SEGMENT_PROMPT,
+            images=1,
+        ) as attempt:
+            attempt.mark_sent()
+            generate_character_image(
+                GEMINI_SEGMENT_PROMPT,
+                dest,
+                aspect_ratio="1:1",
+                reference_path=ref,
+                external_spend_guard=True,
+            )
+            attempt.observe(images=1, input_tokens=None)
+        if not dest.is_file():
+            raise MatteError("Gemini segmentation returned no image")
+        with Image.open(dest) as painted:
+            mask = painted.convert("RGB")
+    return _apply_black_mask(source, mask)
+
+
+def _apply_black_mask(source: Image.Image, mask: Image.Image) -> Image.Image:
+    """Keep source RGB. Alpha comes from the Gemini plate: near-black is background."""
+    import numpy as np  # noqa: PLC0415
+
+    rgb = source.convert("RGB")
+    if mask.size != rgb.size:
+        mask = mask.resize(rgb.size, Image.Resampling.BILINEAR)
+    luma = np.asarray(mask.convert("L"))
+    alpha = np.where(luma > 12, 255, 0).astype(np.uint8)
+    out = rgb.convert("RGBA")
+    out.putalpha(Image.fromarray(alpha))
+    return out
+
+
+def _chroma_cut(image: Image.Image) -> Image.Image:
+    from animation.parametric.factory.rigger import chroma_key_cutout  # noqa: PLC0415
+
+    from .spend.guard import admit_unpriced  # noqa: PLC0415
+
+    with admit_unpriced(provider="local", model="chroma_key_cutout", operation="cutout"):
+        return chroma_key_cutout(image.convert("RGBA"))
 
 
 def _replicate_wait(payload: dict[str, Any], *, headers: dict[str, str], timeout: float) -> dict[str, Any]:

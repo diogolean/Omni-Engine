@@ -12,4 +12,6 @@ def test_health_lists_scenarios_and_templates(monkeypatch, tmp_path):
     assert h["scenarios"] == list(scene.SCENARIOS)
     assert "agora" in h["scenarios"]
     assert {"debate", "lesson", "solo"} <= set(h["templates"])
-    assert h["matteProvider"] == "local"
+    from products.animind_core.hosted_matte import resolve_provider
+
+    assert h["matteProvider"] == resolve_provider()

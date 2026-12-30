@@ -116,6 +116,8 @@ no in-memory fallback.
 | Together / OpenRouter images | image count | unavailable unless the operator table has the model |
 | DashScope and fal adapters | no socket; the guard refuses when a request frame is active | unavailable |
 | Hosted BiRefNet matte (`fal-ai/birefnet`, `men1scus/birefnet`) | one image per cut | unavailable unless the operator table has the model |
+| Gemini segmentation matte (`gemini-2.5-flash-image`) | one image per cut | official composite rate |
+| Chroma fallback matte | local cut-out, cost null | not a keyed API |
 | edge-tts retries | attempt count, cost null, reason `unpriced_transport` | not a keyed API |
 | Local script cache | `not_charged`, tokens null, reason `cache` | no provider call |
 | `POST /v1/plan` | no provider call | planner is local |
