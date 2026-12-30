@@ -89,6 +89,26 @@ def test_a_copied_front_is_replaced_by_the_real_front(tmp_path):
     assert Path(left_head["url"]).read_bytes() != Path(front_head["url"]).read_bytes()
 
 
+def test_the_master_is_at_least_1080_lines():
+    assert isolated.H >= 1080
+    assert (isolated.W, isolated.H) in {(1920, 1080), (1080, 1920)}
+
+
+def test_a_hard_view_cut_fails_the_silhouette_gate():
+    held = {
+        "view": "front", "speaking": False, "head": [10, 10, 40, 40], "defects": [],
+        "lids": "closed", "turning": False, "blend": 0.0, "silhouetteIou": 0.99, "edgePx": 2.0,
+    }
+    cut = {
+        **held, "view": "left", "turning": False, "silhouetteIou": 0.83, "edgePx": 47.0,
+    }
+    rows = [held, held, cut, {**cut, "silhouetteIou": 0.99, "edgePx": 2.0}]
+    report = isolated.judge(rows)
+    assert not report["pass"]
+    assert "silhouette_jump" in report["defects"]
+    assert "silhouette_iou" in report["defects"]
+
+
 def test_the_approval_sequence_returns_to_front_between_the_sides():
     lines = isolated.script_for(20.0)
     assert [line["view"] for line in lines] == ["front", "left", "front", "right", "front"]
@@ -100,8 +120,12 @@ def test_the_library_set_is_not_a_flat_card():
     assert plate.shape == (isolated.H, isolated.W, 3)
     assert plate.std() > 12
     # Shelves on both sides, a darker board in the middle, a lighter floor.
-    assert plate[80, 40].mean() < plate[80, 640].mean() + 40
-    assert plate[600, 640].mean() > plate[200, 40].mean()
+    shelf = plate[int(isolated.H * 80 / 720), int(isolated.W * 40 / 1280)].mean()
+    wall = plate[int(isolated.H * 80 / 720), int(isolated.W * 640 / 1280)].mean()
+    floor = plate[int(isolated.H * 600 / 720), int(isolated.W * 640 / 1280)].mean()
+    board = plate[int(isolated.H * 200 / 720), int(isolated.W * 40 / 1280)].mean()
+    assert shelf < wall + 40
+    assert floor > board
 
 
 def test_talking_does_not_move_the_isolated_head(tmp_path):
@@ -129,6 +153,38 @@ def test_the_views_share_one_torso_width():
         xs = np.flatnonzero(np.asarray(puppet)[row, :, 3] > 32)
         widths.append(int(xs[-1] - xs[0] + 1))
     assert max(widths) - min(widths) <= 8, widths
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_a_view_change_walks_the_silhouette():
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    script = [
+        {"speaker": 0, "text": "a", "startMs": 0, "endMs": 1500, "view": "front", "emotion": "neutral"},
+        {"speaker": 0, "text": "b", "startMs": 2700, "endMs": 4200, "view": "left", "emotion": "neutral"},
+    ]
+    performance = puppet_actor.Performance(actor, script, 0)
+    at, _old, _new = performance.turns[0]
+    scale, origin = isolated.place(actor)
+    background = isolated.library()
+    previous = None
+    worst_edge = 0.0
+    worst_iou = 1.0
+    steps = int(puppet_actor.MORPH_S * 2 * isolated.FPS) + 2
+    start = at - puppet_actor.MORPH_S
+    for index in range(steps):
+        pose = performance.pose(start + index / isolated.FPS, "X")
+        puppet, info = actor.draw(pose, scale, origin, (isolated.W, isolated.H))
+        canvas = background.convert("RGBA")
+        canvas.alpha_composite(puppet)
+        mask = isolated.silhouette(canvas.convert("RGB"), background)
+        step = isolated.swap_step(previous, mask, int(info["head"][3]))
+        if previous is not None:
+            worst_edge = max(worst_edge, step["edgePx"])
+            worst_iou = min(worst_iou, step["silhouetteIou"])
+        previous = mask
+    assert worst_edge <= isolated.EDGE_PX, worst_edge
+    assert worst_iou >= isolated.IOU_MIN, worst_iou
 
 
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")

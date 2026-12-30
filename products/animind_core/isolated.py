@@ -21,7 +21,10 @@ from PIL import Image, ImageDraw
 
 from . import puppet_actor
 
-W, H, FPS = 1280, 720, 24
+W, H, FPS = 1920, 1080, 24
+# The approval clip is a 1080-line master. Edge travel is judged in these pixels.
+EDGE_PX = 8
+IOU_MIN = 0.96
 # Approval order. Each hold is one spoken stretch; the turn sits in the pause before the next.
 SEQUENCE = ("front", "left", "front", "right", "front")
 EMOTIONS = ("neutral", "thoughtful", "surprised", "happy", "neutral")
@@ -31,6 +34,7 @@ QUOTE = "Everything should be made as simple as possible, but not simpler."
 def library(size: tuple[int, int] = (W, H)) -> Image.Image:
     """A warm cartoon study: shelves, books, a chalkboard, a wooden floor."""
     width, height = size
+    sx, sy = width / 1280, height / 720
     image = Image.new("RGB", size, (92, 62, 40))
     draw = ImageDraw.Draw(image)
     for y in range(height):
@@ -38,46 +42,61 @@ def library(size: tuple[int, int] = (W, H)) -> Image.Image:
         draw.line((0, y, width, y), fill=(shade + 18, shade, shade - 16))
     floor = int(height * 0.78)
     draw.rectangle((0, floor, width, height), fill=(122, 82, 46))
-    for x in range(0, width, 46):
-        draw.line((x, floor, x + 18, height), fill=(104, 68, 38), width=2)
-    _shelf(draw, 18, 36, 250, floor - 8)
-    _shelf(draw, width - 268, 36, width - 18, floor - 8)
-    board = (292, 48, width - 292, int(height * 0.46))
-    draw.rounded_rectangle(board, 8, fill=(86, 54, 32))
-    draw.rounded_rectangle((board[0] + 12, board[1] + 12, board[2] - 12, board[3] - 12), 4, fill=(32, 58, 46))
+    plank = max(2, int(46 * sx))
+    for x in range(0, width, plank):
+        draw.line((x, floor, x + int(18 * sx), height), fill=(104, 68, 38), width=max(2, int(2 * sy)))
+    _shelf(draw, int(18 * sx), int(36 * sy), int(250 * sx), floor - int(8 * sy), sx, sy)
+    _shelf(draw, width - int(268 * sx), int(36 * sy), width - int(18 * sx), floor - int(8 * sy), sx, sy)
+    board = (int(292 * sx), int(48 * sy), width - int(292 * sx), int(height * 0.46))
+    draw.rounded_rectangle(board, max(4, int(8 * sy)), fill=(86, 54, 32))
+    inset = max(6, int(12 * sx))
+    draw.rounded_rectangle((board[0] + inset, board[1] + inset, board[2] - inset, board[3] - inset), 4, fill=(32, 58, 46))
     chalk = (214, 220, 206)
-    draw.arc((board[0] + 70, board[1] + 36, board[0] + 150, board[1] + 110), 200, 40, fill=chalk, width=2)
-    draw.line((board[0] + 180, board[1] + 70, board[0] + 280, board[1] + 70), fill=chalk, width=2)
-    draw.line((board[0] + 180, board[1] + 92, board[0] + 250, board[1] + 92), fill=chalk, width=2)
-    draw.rectangle((board[0] + 16, board[3] - 22, board[2] - 16, board[3] - 14), fill=(120, 78, 44))
+    draw.arc(
+        (board[0] + int(70 * sx), board[1] + int(36 * sy), board[0] + int(150 * sx), board[1] + int(110 * sy)),
+        200, 40, fill=chalk, width=max(2, int(2 * sy)),
+    )
+    draw.line(
+        (board[0] + int(180 * sx), board[1] + int(70 * sy), board[0] + int(280 * sx), board[1] + int(70 * sy)),
+        fill=chalk, width=max(2, int(2 * sy)),
+    )
+    draw.line(
+        (board[0] + int(180 * sx), board[1] + int(92 * sy), board[0] + int(250 * sx), board[1] + int(92 * sy)),
+        fill=chalk, width=max(2, int(2 * sy)),
+    )
+    draw.rectangle(
+        (board[0] + int(16 * sx), board[3] - int(22 * sy), board[2] - int(16 * sx), board[3] - int(14 * sy)),
+        fill=(120, 78, 44),
+    )
     # A ledge the bust stands behind, so the cut of the torso is not hanging in the air.
     draw.rectangle((0, int(height * 0.86), width, height), fill=(96, 62, 36))
     draw.rectangle((0, int(height * 0.86), width, int(height * 0.875)), fill=(148, 102, 58))
     return image
 
 
-def _shelf(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int) -> None:
+def _shelf(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int, sx: float, sy: float) -> None:
     draw.rectangle((x0, y0, x1, y1), fill=(74, 46, 28))
-    draw.rectangle((x0 + 8, y0 + 8, x1 - 8, y1 - 8), fill=(58, 36, 24))
+    pad_x, pad_y = max(4, int(8 * sx)), max(4, int(8 * sy))
+    draw.rectangle((x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y), fill=(58, 36, 24))
     colours = ((146, 62, 48), (62, 86, 112), (168, 132, 64), (84, 104, 72), (120, 72, 96), (176, 156, 112))
-    shelf_h = 78
-    y = y0 + 16
+    shelf_h = max(24, int(78 * sy))
+    y = y0 + max(8, int(16 * sy))
     tone = 0
-    while y + shelf_h < y1 - 10:
-        draw.rectangle((x0 + 8, y + shelf_h - 8, x1 - 8, y + shelf_h), fill=(96, 62, 36))
-        x = x0 + 14
-        while x < x1 - 22:
-            tall = 46 + (tone * 7) % 18
-            wide = 12 + (tone * 5) % 10
-            draw.rectangle((x, y + shelf_h - 10 - tall, x + wide, y + shelf_h - 10), fill=colours[tone % len(colours)])
-            x += wide + 3
+    while y + shelf_h < y1 - max(6, int(10 * sy)):
+        draw.rectangle((x0 + pad_x, y + shelf_h - max(4, int(8 * sy)), x1 - pad_x, y + shelf_h), fill=(96, 62, 36))
+        x = x0 + max(8, int(14 * sx))
+        while x < x1 - max(12, int(22 * sx)):
+            tall = int((46 + (tone * 7) % 18) * sy)
+            wide = max(6, int((12 + (tone * 5) % 10) * sx))
+            draw.rectangle((x, y + shelf_h - max(4, int(10 * sy)) - tall, x + wide, y + shelf_h - max(4, int(10 * sy))), fill=colours[tone % len(colours)])
+            x += wide + max(2, int(3 * sx))
             tone += 1
         y += shelf_h
 
 
 def place(actor: puppet_actor.Actor, size: tuple[int, int] = (W, H)) -> tuple[float, tuple[float, float]]:
     """Scale and origin that put the eye line in the upper third and the bust on the ledge."""
-    scale = 0.56
+    scale = 0.56 * size[1] / 720
     eye = actor.eye_y * scale
     origin = ((size[0] - actor.canvas[0] * scale) / 2, size[1] * 0.40 - eye)
     return scale, origin
@@ -85,7 +104,7 @@ def place(actor: puppet_actor.Actor, size: tuple[int, int] = (W, H)) -> tuple[fl
 
 def script_for(duration_s: float) -> list[dict[str, Any]]:
     """Five holds in ``SEQUENCE``, with a pause long enough to turn."""
-    gap = 0.48
+    gap = 1.16  # long enough for the closed-eye morph, half before the next line and half after
     hold = (duration_s - gap * (len(SEQUENCE) - 1)) / len(SEQUENCE)
     lines = []
     cursor = 0.0
@@ -139,6 +158,7 @@ class Isolated:
         self.scale, self.origin = place(actor)
         self.background = library().convert("RGBA")
         self.frames: list[dict[str, Any]] = []
+        self._prev_mask: np.ndarray | None = None
 
     def frame(self, t: float) -> Image.Image:
         speaking = any(line["startMs"] <= t * 1000 <= line["endMs"] for line in self.script)
@@ -147,9 +167,14 @@ class Isolated:
         puppet, info = self.actor.draw(pose, self.scale, self.origin, (W, H))
         canvas = self.background.copy()
         canvas.alpha_composite(puppet)
-        row = inspect(canvas, pose, info, t, speaking)
+        rgb = canvas.convert("RGB")
+        row = inspect(rgb, pose, info, t, speaking)
+        mask = silhouette(rgb, self.background)
+        row.update(swap_step(self._prev_mask, mask, int(info["head"][3])))
+        row["turning"] = bool(pose.blend_to)
+        self._prev_mask = mask
         self.frames.append(row)
-        return canvas.convert("RGB")
+        return rgb
 
 
 def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t: float, speaking: bool) -> dict[str, Any]:
@@ -172,7 +197,7 @@ def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t
         defects.append("eyes_incomplete")
     if not mouth_inside:
         defects.append("mouth_off_face")
-    if opening > 46:
+    if opening > 46 * H / 720:
         defects.append("mouth_too_open")
     if mouth[2] <= mouth[0] or mouth[3] <= mouth[1]:
         defects.append("mouth_missing")
@@ -187,38 +212,93 @@ def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t
         "browPixels": int(brow_dark.sum()),
         "scleraPixels": int(sclera.sum()),
         "mouthOpening": opening,
+        "blend": round(pose.blend, 3),
         "defects": defects,
     }
 
 
+def silhouette(frame: Image.Image, background: Image.Image) -> np.ndarray:
+    """Pixels that are not the library set. Same threshold the swap check uses."""
+    drawn = np.asarray(frame.convert("RGB"), dtype=np.int16)
+    plate = np.asarray(background.convert("RGB"), dtype=np.int16)
+    return np.abs(drawn - plate).max(axis=2) > 18
+
+
+def _edges(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    present = mask.any(axis=1)
+    left = np.argmax(mask, axis=1).astype(np.float32)
+    right = (mask.shape[1] - 1 - np.argmax(mask[:, ::-1], axis=1)).astype(np.float32)
+    left[~present] = np.nan
+    right[~present] = np.nan
+    return left, right
+
+
+def swap_step(previous: np.ndarray | None, mask: np.ndarray, chin: int) -> dict[str, float | None]:
+    """IoU and shoulder/torso edge travel against the previous frame."""
+    if previous is None:
+        return {"silhouetteIou": None, "edgePx": None}
+    union = np.logical_or(previous, mask).sum()
+    iou = float(np.logical_and(previous, mask).sum() / union) if union else 1.0
+    left_a, right_a = _edges(previous)
+    left_b, right_b = _edges(mask)
+    both = ~np.isnan(left_a) & ~np.isnan(left_b)
+    rows = np.arange(mask.shape[0])
+    body = both & (rows >= max(0, chin))
+    if not body.any():
+        edge = 0.0
+    else:
+        edge = float(np.nanmax(np.maximum(np.abs(left_a[body] - left_b[body]), np.abs(right_a[body] - right_b[body]))))
+    return {"silhouetteIou": round(iou, 4), "edgePx": round(edge, 2)}
+
+
 def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Fail the clip when a held view lets the head bounce, or a frame lost a part."""
+    """Fail the clip when a held view lets the head bounce, a frame lost a part, or a view jumps."""
     defects = [defect for row in rows for defect in row["defects"]]
     bounce = 0.0
     previous = None
-    for row in rows:
+    swaps = []
+    for index, row in enumerate(rows):
         head = row["head"]
         cy = (head[1] + head[3]) / 2
         if previous and previous["view"] == row["view"] and row["speaking"] and previous["speaking"]:
             bounce = max(bounce, abs(cy - previous["cy"]))
-        previous = {"view": row["view"], "speaking": row["speaking"], "cy": cy}
+        turning = bool(row.get("turning") or (previous and previous.get("turning")))
+        changed = bool(previous and previous["view"] != row["view"])
+        if previous and (turning or changed) and row.get("edgePx") is not None:
+            if row["silhouetteIou"] < IOU_MIN:
+                defects.append("silhouette_iou")
+            if row["edgePx"] > EDGE_PX:
+                defects.append("silhouette_jump")
+            if changed or (previous.get("turning") and not row.get("turning")):
+                swaps.append({
+                    "frame": index,
+                    "iou": row["silhouetteIou"],
+                    "edgePx": row["edgePx"],
+                })
+        previous = {"view": row["view"], "speaking": row["speaking"], "cy": cy, "turning": row.get("turning")}
     views = []
     for row in rows:
         if not views or views[-1] != row["view"]:
             views.append(row["view"])
     if views[:5] != list(SEQUENCE):
         defects.append("view_sequence")
-    if bounce > 2.5:
+    if bounce > 2.5 * H / 720:
         defects.append("head_bounce")
     blinks = sum(1 for row in rows if row["lids"] != "open")
     if blinks < 2:
         defects.append("no_blink")
+    turn_rows = [row for row in rows if row.get("edgePx") is not None and (row.get("turning") or row.get("blend"))]
     return {
         "pass": not defects,
         "frames": len(rows),
+        "width": W,
+        "height": H,
         "views": views,
         "headBouncePx": round(bounce, 3),
         "blinkFrames": blinks,
+        "swapIouMin": min((row["silhouetteIou"] for row in turn_rows), default=None),
+        "swapEdgePx": max((row["edgePx"] for row in turn_rows), default=None),
+        "swaps": swaps,
         "defects": sorted(set(defects)),
         "badFrames": [row for row in rows if row["defects"]][:12],
     }
@@ -299,7 +379,10 @@ def main(argv: list[str] | None = None) -> None:
         if local.is_file():
             os.environ["RHUBARB_PATH"] = str(local)
     report = render(args.pack, args.audio, args.out)
-    print(json.dumps({key: report[key] for key in ("pass", "views", "headBouncePx", "blinkFrames", "defects", "video", "contact", "qa")}))
+    print(json.dumps({key: report[key] for key in (
+        "pass", "width", "height", "views", "headBouncePx", "blinkFrames",
+        "swapIouMin", "swapEdgePx", "defects", "video", "contact", "qa",
+    )}))
     if not report["pass"]:
         raise SystemExit(1)
 
