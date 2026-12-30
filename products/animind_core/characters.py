@@ -87,23 +87,26 @@ def _owner_library(owner: str) -> Path:
     return settings.data_dir() / "users" / owner / "puppets"
 
 
-def local_characters(owner: str | None) -> list[dict[str, Any]]:
+def local_characters(owner: str | None) -> list[dict[str, str]]:
     """Ready local records only. Owner IDs shadow shared IDs, without Blob restores."""
     roots = [_owner_library(owner), puppets_dir()] if owner else [puppets_dir()]
-    found = {}
+    found = []
+    seen = set()
     for root in roots:
         for path in sorted(root.glob("*/character.json")):
             key = path.parent.name
-            if key in found or not re.fullmatch(r"[a-z0-9_]{1,48}", key):
+            if key in seen or not re.fullmatch(r"[a-z0-9_]{1,48}", key):
                 continue
+            seen.add(key)
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if (isinstance(record, dict) and record.get("id") == key and record.get("name")
+            if (isinstance(record, dict) and record.get("id") == key
+                    and isinstance(record.get("name"), str) and record["name"].strip()
                     and record.get("status") == "ready" and record.get("ready") is not False):
-                found[key] = record
-    return list(found.values())
+                found.append({"id": key, "name": record["name"]})
+    return found
 
 
 def _import_views(stage: Path, files_url: str) -> dict[str, Any]:
@@ -123,7 +126,7 @@ def _import_views(stage: Path, files_url: str) -> dict[str, Any]:
         if not doc or not isinstance(doc.get("visemes"), dict):
             raise ValueError(f"incomplete puppet view: {view}")
         layers = {part.get("name") for part in doc["layers"] if isinstance(part, dict)}
-        mouths = doc.get("visemes") or {}
+        mouths = doc["visemes"]
         if (not {"head", "eyes", "brows"} <= layers or not layers.intersection({"torso", "body"})
                 or not all(isinstance(mouths.get(code), dict) for code in rig.VISEMES)):
             raise ValueError(f"incomplete puppet layers: {view}")
@@ -138,19 +141,21 @@ def import_puppet(
     """Install a trusted local layered cut. Never accept a server path from an HTTP body.
 
     ``owner`` is the result of owner.accept_user. For an archived data directory,
-    pick up the matching personas/en-US/<id>.yaml alongside assets/puppets.
+    pick up the matching personas/en-US/<name>.yaml alongside assets/puppets.
     """
     root = _owner_library(owner)
     source = Path(source).resolve()
     if root.resolve().is_relative_to(source):
         raise ValueError("puppet source contains owner library")
     key = personas.slug(source.name)
+    # CORE-generated directories append an eight-digit hex suffix to the name.
+    persona_key = re.sub(r"_[0-9a-f]{8}$", "", key)
     if persona_path is None and source.parent.parts[-2:] == ("assets", "puppets"):
-        bundled = source.parents[2] / "personas" / "en-US" / f"{key}.yaml"
+        bundled = source.parents[2] / "personas" / "en-US" / f"{persona_key}.yaml"
         if bundled.is_file():
             persona_path = bundled
     bio = personas.read_persona_file(persona_path) if persona_path else None
-    display = bio["name"] if bio else name or source.name.replace("_", " ").title()
+    display = bio["name"] if bio else name or persona_key.replace("_", " ").title()
     destination = root / key
     files_url = f"{base_url.rstrip('/')}/v1/files/users/{owner}/puppets/{key}"
     root.mkdir(parents=True, exist_ok=True)

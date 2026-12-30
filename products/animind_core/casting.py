@@ -79,7 +79,7 @@ GENDER_ALIASES = {
 PUBLIC_GENDER = {"m": "male", "f": "female"}
 
 
-def select_characters(names: list[str], library: list[dict[str, Any]]) -> list[dict[str, str]]:
+def select_characters(names: list[str], library: list[dict[str, str]]) -> list[dict[str, str]]:
     """Resolve IDs, full names or unambiguous surnames, in requested speaker order.
 
     Selection is local: a script preview needs neither Wikidata nor a TTS catalog.
@@ -87,9 +87,10 @@ def select_characters(names: list[str], library: list[dict[str, Any]]) -> list[d
     selected = []
     seen = set()
     for name in names:
-        matches = [ch for ch in library if ch["id"] == personas.slug(name)]
+        key = personas.fold(name)
+        matches = [ch for ch in library if ch["id"] == name.casefold()]
         if not matches:
-            matches = [ch for ch in library if personas.fold(ch["name"]) == personas.fold(name)]
+            matches = [ch for ch in library if personas.fold(ch["name"]) == key]
         if not matches:
             matches = [ch for ch in library if personas.title_matches(name, ch["name"])]
         if len(matches) != 1:

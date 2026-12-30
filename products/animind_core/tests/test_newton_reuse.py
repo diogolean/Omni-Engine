@@ -113,10 +113,7 @@ def test_incomplete_import_leaves_no_ready_record_or_persona(archive, missing):
 
 def test_einstein_vs_newton_dry_run(archive, client, monkeypatch):
     characters.import_puppet(archive / NEWTON, OWNER)
-    characters.import_puppet(
-        archive / rig.EINSTEIN_PLATE_ID, OWNER,
-        persona_path=archive.parents[1] / "personas/en-US/albert_einstein.yaml",
-    )
+    characters.import_puppet(archive / rig.EINSTEIN_PLATE_ID, OWNER)
     shutil.rmtree(archive.parents[1])
     monkeypatch.setattr(objects, "restore", lambda *_: pytest.fail("dry run tried remote storage"))
     body = {"prompt": "Einstein vs Newton", "theme": "gravity", "dryRun": True}
@@ -140,15 +137,29 @@ def test_einstein_vs_newton_dry_run(archive, client, monkeypatch):
     assert client.post("/v1/debates", json=body, headers={"X-Animind-User": "other"}).status_code == 404
     assert client.get(f"/v1/debates/{result['id']}", headers={"X-Animind-User": "other"}).status_code == 404
     assert "users/" not in response.text
+    minimal = client.post("/v1/debates", json={"prompt": "Einstein vs Newton", "dryRun": True})
+    assert minimal.json()["characters"] == result["characters"]
 
 
 def test_explicit_ids_and_missing_or_duplicate_cast(archive, client):
     characters.import_puppet(archive / NEWTON, OWNER)
     request = {"personas": [NEWTON, rig.EINSTEIN_PLATE_ID], "theme": "time", "language": "en", "dryRun": True}
     assert client.post("/v1/debates", json=request).status_code == 404
+    (archive.parents[1] / "personas/en-US/albert_einstein.yaml").unlink()
     characters.import_puppet(archive / rig.EINSTEIN_PLATE_ID, OWNER, name="Albert Einstein")
     result = client.post("/v1/debates", json=request).json()
     assert result["personas"] == ["Isaac Newton", "Albert Einstein"]
     assert all(line["kind"] == "fixture" and line["text"] is None for line in result["lines"])
     duplicate = {**request, "personas": ["Newton", NEWTON]}
     assert client.post("/v1/debates", json=duplicate).status_code == 400
+
+
+def test_ambiguous_surname_needs_an_explicit_choice(archive, client):
+    characters.import_puppet(archive / NEWTON, OWNER)
+    characters.import_puppet(archive / rig.EINSTEIN_PLATE_ID, OWNER)
+    second = shutil.copytree(archive / NEWTON, archive / "another_newton")
+    characters.import_puppet(second, OWNER)
+    body = {"prompt": "Einstein vs Newton", "dryRun": True}
+    assert client.post("/v1/debates", json=body).status_code == 404
+    full = client.post("/v1/debates", json={**body, "prompt": "Einstein vs Isaac Newton"})
+    assert full.json()["characters"][1]["id"] == NEWTON

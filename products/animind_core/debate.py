@@ -74,10 +74,6 @@ def create(body: dict[str, Any], owner_id: str | None) -> dict[str, Any]:
         sheets = [personas.load(name, tag, fetch=not dry and settings.personas_online()) for name in names]
     if not dry and any(sheet.get("found") is False for sheet in sheets):
         raise SheetDenied()
-    # A ready puppet without a quote sheet still gets a labeled fixture turn.
-    # No model dispatch (including the fixture provider) is needed to preview it.
-    spoken = [] if dry else _room(theme, len(names))
-    lines = _lines(names, sheets, theme)
     debate_id = uuid.uuid4().hex[:12]
     record = {
         "id": debate_id,
@@ -86,13 +82,18 @@ def create(body: dict[str, Any], owner_id: str | None) -> dict[str, Any]:
         "personas": names,
         "writer": "fixture",
         "llm": {"provider": "fixture", "model": "fixture", "live": False},
-        "lines": lines,
         "_owner": owner_id,
-        "_engine": {"room": "products.aiwake.room.DebateRoom", "provider": "fixture", "spoken": spoken},
         "usage": _usage(owner_id, debate_id),
     }
     if dry:
+        # A ready puppet without a quote sheet still gets a labeled fixture turn.
+        # Previewing it needs no dispatch, even to the fixture provider.
         record.update(dryRun=True, characters=cast, providerCalls=0, qa={"costUsd": None})
+    else:
+        record["_engine"] = {
+            "room": "products.aiwake.room.DebateRoom", "provider": "fixture", "spoken": _room(theme, len(names)),
+        }
+    record["lines"] = _lines(names, sheets, theme)
     _write(record)
     with _LOCK:
         _DEBATES[debate_id] = record
@@ -155,6 +156,8 @@ def _speakable(quote: dict[str, Any]) -> bool:
 
 
 def _support(sheet: dict[str, Any], theme: str, previous: str) -> dict[str, Any] | None:
+    if sheet.get("found") is False:
+        return None
     pool = [
         quote for quote in sheet.get("quotes") or []
         if _speakable(quote) and script.topic_score(quote, theme) > 0
