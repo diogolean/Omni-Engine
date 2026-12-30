@@ -434,6 +434,159 @@ def _ahead_of_lip(view: View, drawn: np.ndarray) -> bool:
     return bool(gap) and float(np.median(gap)) > 0.16 * view.face.height
 
 
+def mouth_halo(view: View) -> Check:
+    """Skin around the mouth stays the cheek hue. A pale or green inpaint halo fails."""
+    face = view.face
+    if face is None or face.mouth is None:
+        return Check("mouth_halo", view.name, False, None, LIMITS.mouth_halo, "no mouth seat")
+    head = view.head_canvas
+    mx, my = face.mouth
+    unit = face.height
+    y0, y1 = max(0, int(my - 0.22 * unit)), min(head.shape[0], int(my + 0.22 * unit))
+    x0, x1 = max(0, int(mx - 0.34 * unit)), min(head.shape[1], int(mx + 0.34 * unit))
+    patch = head[y0:y1, x0:x1]
+    if patch.size == 0:
+        return Check("mouth_halo", view.name, False, None, LIMITS.mouth_halo, "no mouth neighbourhood")
+    inner_y, inner_x = int(0.10 * unit), int(0.16 * unit)
+    ring = np.ones(patch.shape[:2], bool)
+    ring[inner_y:max(inner_y, patch.shape[0] - inner_y), inner_x:max(inner_x, patch.shape[1] - inner_x)] = False
+    core = ~ring
+    ring &= patch[..., 3] >= INK
+    core &= patch[..., 3] >= INK
+    if int(ring.sum()) < 30 or int(core.sum()) < 30:
+        return Check("mouth_halo", view.name, False, None, LIMITS.mouth_halo, "no skin around the mouth")
+    ref = np.median(patch[..., :3][ring], axis=0)
+    core_med = np.median(patch[..., :3][core], axis=0)
+    ref_lab = cv2.cvtColor(np.uint8([[ref]]), cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
+    core_lab = cv2.cvtColor(np.uint8([[core_med]]), cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
+    delta = float(np.linalg.norm(core_lab - ref_lab))
+    pix = patch[..., :3][core].astype(np.int16)
+    green = float(((pix[:, 1] - pix[:, 0]) > (ref[1] - ref[0] + 3)).mean())
+    notes = []
+    if delta > LIMITS.mouth_halo:
+        notes.append(f"mouth skin is {delta:.1f} Lab off the cheek")
+    if green > 0.35:
+        notes.append("green or pale halo around the mouth")
+    return Check(
+        "mouth_halo", view.name, not notes, [_round(delta), _round(green)],
+        LIMITS.mouth_halo, "; ".join(notes),
+    )
+
+
+def _lip_share(sprite: Sprite) -> float:
+    ink = _ink_pixels(sprite)
+    if ink.size == 0:
+        return 0.0
+    rgb = ink.astype(np.int16)
+    lip = (rgb[:, 0] > rgb[:, 1] + 8) & (rgb[:, 0] > 70) & (rgb[:, 0] < 220) & (rgb[:, 0] > rgb[:, 2])
+    return float(lip.mean())
+
+
+def _stroke_jump(sprite: Sprite) -> float:
+    """Share of stroke rows whose left or right edge jumps by 2px or more."""
+    drawn = sprite.array[..., 3] >= INK
+    rows = np.nonzero(drawn.any(axis=1))[0]
+    if rows.size < 3:
+        return 0.0
+    left, right = [], []
+    for y in rows:
+        xs = np.nonzero(drawn[int(y)])[0]
+        left.append(int(xs[0]))
+        right.append(int(xs[-1]))
+    jump = (np.abs(np.diff(left)) >= 2) | (np.abs(np.diff(right)) >= 2)
+    return float(jump.mean())
+
+
+def _flat_fill(sprite: Sprite) -> bool:
+    ink = _ink_pixels(sprite)
+    if ink.size == 0:
+        return True
+    rgb = ink.astype(np.int16)
+    return float((rgb.max(axis=1) < 50).mean()) >= 0.80 and float((rgb.max(axis=1) > 140).mean()) < 0.02
+
+
+def mouth_lip(view: View) -> Check:
+    """A mouth keeps lip colour. A flat fill, a bare line, or a profile sticker on the lip fails."""
+    face = view.face
+    marks, notes = [], []
+    worst = 1.0
+    for mark, _key, sprite in _mouths(view):
+        share = _lip_share(sprite)
+        worst = min(worst, share)
+        flat = _flat_fill(sprite)
+        thin = sprite.box is not None and face is not None and (sprite.box[3] - sprite.box[1]) < 0.06 * face.height
+        sticker = False
+        if view.name == "profile" and face is not None and sprite.box is not None and not thin:
+            drawn = sprite.mask(view.size)
+            gaps = []
+            for row in np.nonzero(drawn.any(axis=1))[0]:
+                edge = lip_edge(view, float(row))
+                xs = np.nonzero(drawn[int(row)])[0]
+                if edge is None or xs.size == 0:
+                    sticker = True
+                    break
+                gaps.append((int(xs.min()) - edge) if view.look < 0 else (edge - int(xs.max())))
+            sticker = bool(gaps) and float(np.median(gaps)) < 0.06 * face.height
+        jagged = thin and _stroke_jump(sprite) >= 0.18
+        if flat or share < LIMITS.mouth_lip or sticker or jagged:
+            marks.append(mark)
+            if sticker:
+                notes.append(f"{mark} is a sticker on the lip")
+            elif flat:
+                notes.append(f"{mark} is a flat mouth")
+            elif jagged:
+                notes.append(f"{mark} is a jagged line")
+            else:
+                notes.append(f"{mark} has no lip colour")
+    return Check(
+        "mouth_lip", view.name, not marks, _round(worst if worst < 1 else 0.0),
+        LIMITS.mouth_lip, "; ".join(notes), marks,
+    )
+
+
+def _jaw_stair(view: View) -> float | None:
+    """Share of chin-contour steps that jump by 2px or more, both sides."""
+    face = view.face
+    if face is None or face.mouth is None:
+        return None
+    alpha = view.head_canvas[..., 3] >= INK
+    shares = []
+    y0, y1 = int(face.mouth[1]), min(alpha.shape[0] - 1, int(face.chin) + 2)
+    for side in ("left", "right"):
+        xs = []
+        for y in range(y0, y1):
+            row = np.nonzero(alpha[y])[0]
+            if row.size >= 4:
+                xs.append(float(row[0] if side == "left" else row[-1]))
+        if len(xs) < 8:
+            continue
+        step = np.abs(np.diff(np.asarray(xs)))
+        shares.append(float((step >= 2).mean()))
+    return None if not shares else max(shares)
+
+
+def jaw_edge(pack: Pack, reference: Pack | None = None) -> list[Check]:
+    """The chin contour stays as smooth as the front jaw and as the original head sprite."""
+    front = pack.views.get("front")
+    front_stair = None if front is None else _jaw_stair(front)
+    checks = []
+    for name, view in pack.views.items():
+        stair = _jaw_stair(view)
+        if stair is None:
+            checks.append(Check("jaw_edge", name, False, None, LIMITS.jaw_stair, "no chin contour"))
+            continue
+        notes = []
+        if stair > LIMITS.jaw_stair:
+            notes.append(f"chin contour jumps on {stair:.2f} of its steps")
+        if front_stair is not None and name != "front" and stair > front_stair + 0.05:
+            notes.append(f"chin contour is rougher than the front jaw ({stair:.2f} vs {front_stair:.2f})")
+        original = None if reference is None or name not in reference.views else _jaw_stair(reference.views[name])
+        if original is not None and stair > original + 0.04:
+            notes.append(f"chin contour is rougher than the original sprite ({stair:.2f} vs {original:.2f})")
+        checks.append(Check("jaw_edge", name, not notes, _round(stair), LIMITS.jaw_stair, "; ".join(notes)))
+    return checks
+
+
 def mouth_style(pack: Pack) -> list[Check]:
     """Each mouth keeps the front set's palette and drawing: lip, teeth, tongue."""
     front = pack.views.get("front")
@@ -943,7 +1096,7 @@ def skin(pack: Pack) -> list[Check]:
     return checks
 
 
-PER_VIEW = (completeness, anchors, mouth_anchor, mouth_inside, single_mouth, mouth_open, mouth_range, erased_mouth, brows, eyes, cutout)
+PER_VIEW = (completeness, anchors, mouth_anchor, mouth_inside, mouth_halo, mouth_lip, single_mouth, mouth_open, mouth_range, erased_mouth, brows, eyes, cutout)
 
 
 def _same_pixels(left: Sprite | None, right: Sprite | None) -> bool:
@@ -1023,7 +1176,7 @@ def views_complete(pack: Pack) -> Check:
     )
 
 
-def run(pack: Pack) -> list[Check]:
+def run(pack: Pack, reference: Pack | None = None) -> list[Check]:
     checks: list[Check] = [views_complete(pack)]
     for name in contract.REQUIRED_VIEWS:
         if name not in pack.views:
@@ -1037,6 +1190,7 @@ def run(pack: Pack) -> list[Check]:
     checks.append(true_front(pack))
     checks.append(side_mouths(pack))
     checks += mouth_style(pack)
+    checks += jaw_edge(pack, reference)
     pair = mirrored_mouths(pack)
     if pair is not None:
         checks.append(pair)

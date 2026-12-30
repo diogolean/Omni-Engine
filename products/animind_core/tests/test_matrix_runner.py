@@ -472,6 +472,34 @@ def test_after_generation_keeps_a_settle_error(tmp_path, monkeypatch):
     assert "repair refused" in report["note"]
 
 
+def test_newton_anchor_fails_halo_lip_and_jaw():
+    folder = Path("/tmp/matrix-qa/newton_anchor")
+    if not (folder / "views" / "front" / "view.json").is_file():
+        folder = NEWTON
+    if not folder.is_dir():
+        pytest.skip("Newton pack is not in this checkout")
+    record = settle.settle(folder, do_repair=False, write=False)
+    failed = set(record["failedGates"])
+    assert {"mouth_halo", "mouth_lip", "jaw_edge"} <= failed
+
+
+def test_mouth_generation_dry_run_counts_cost_without_a_paid_call(tmp_path, monkeypatch):
+    from products.animind_core.matrix import generate
+
+    pack_dir = _write_pack(tmp_path / "plan", head=True, open_eye=True)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("dry-run must not call the image factory")
+
+    monkeypatch.setattr("products.aiwake.animator.factory.create_puppet.generate_character_image", boom)
+    record = generate.plan(pack_dir)
+    assert record["paid"] is False
+    assert record["usd"] == round(record["images"] * generate.IMAGE_USD, 3)
+    monkeypatch.delenv("ANIMIND_AVATAR_SPEND_APPROVED", raising=False)
+    with pytest.raises(PermissionError, match="ANIMIND_AVATAR_SPEND_APPROVED"):
+        generate.generate(pack_dir, tmp_path / "paid")
+
+
 def test_missing_open_eye_fails_the_eyes_gate(tmp_path):
     pack_dir = _write_pack(tmp_path / "no_open_eye", head=True, open_eye=False)
     record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)

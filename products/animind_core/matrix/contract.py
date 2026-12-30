@@ -177,6 +177,12 @@ class Limits:
     mouth_edge: float = 0.04
     # Lab distance from the same front mouth. Flat black and a missing tooth row also fail.
     mouth_palette: float = 14.0
+    # Mouth neighbourhood vs the skin ring around it. A pale or green inpaint halo fails above this Lab delta.
+    mouth_halo: float = 5.0
+    # Share of chin-contour steps that jump by 2px or more. Compared with the front jaw of the same pack.
+    jaw_stair: float = 0.08
+    # Share of mouth ink that reads as lip. A flat fill or a mouth with no lip colour fails below this.
+    mouth_lip: float = 0.04
     ghost_ink: float = 0.012
     ghost_smear: float = 0.08
     brow_raise: float = 0.09
@@ -201,7 +207,7 @@ class Limits:
 LIMITS = Limits()
 
 GATES = (
-    "completeness", "views_complete", "anchors", "mouth_anchor", "mouth_inside", "mouth_style", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
+    "completeness", "views_complete", "anchors", "mouth_anchor", "mouth_inside", "mouth_halo", "mouth_lip", "mouth_style", "jaw_edge", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
     "brows", "eyes", "true_front", "scale", "skin", "cutout", "side_mouths", "body",
 )
 

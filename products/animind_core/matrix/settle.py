@@ -88,6 +88,7 @@ def settle(
     do_repair: bool = False,
     eyes_track: bool | None = None,
     write: bool = True,
+    reference: Path | None = None,
 ) -> dict[str, Any]:
     """Score ``folder``. With ``do_repair``, write the repaired pack under ``out`` and score that."""
     folder = Path(folder)
@@ -104,7 +105,7 @@ def settle(
         if out is not None and write:
             for name, view in found.views.items():
                 repair.save_view(view, Path(out) / "views" / name)
-    checks = gates.run(found)
+    checks = gates.run(found, None if reference is None else pack.load(reference))
     record = _record(found, checks, steps)
     problems = contract.problems(record)
     if problems:
