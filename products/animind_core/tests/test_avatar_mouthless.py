@@ -628,7 +628,8 @@ def _seat_side(skin: Path, name: str, *, anchor_view: str) -> Path:
 
 
 def _seat_cached_sides(root: Path) -> Path:
-    skin = root / "albert_einstein"
+    # A draft. The folder ``albert_einstein`` is the validated pack, which is never cut again.
+    skin = root / "einstein_draft"
     skin.mkdir(parents=True)
     _head(mouth=False).save(skin / "source_mouthless.png")
     front_plate = _head(mouth=False)
@@ -752,7 +753,7 @@ def test_rerig_no_edit_cuts_the_side_once_when_the_plate_is_newer(tmp_path, monk
 
     built = avatar.rerig_from_plate(
         skin, description="Albert Einstein, bushy white moustache",
-        url=url, character_id="albert_einstein", name="Albert Einstein",
+        url=url, character_id="einstein_draft", name="Albert Einstein",
         edit=False,
     )
     assert calls["n"] == 1
@@ -792,7 +793,7 @@ def test_rerig_no_edit_still_cuts_when_a_side_view_is_missing_or_incomplete(tmp_
         return calls["n"]
 
     missing = tmp_path / "missing"
-    skin = missing / "albert_einstein"
+    skin = missing / "einstein_draft"
     skin.mkdir(parents=True)
     _head(mouth=False).save(skin / "source_mouthless.png")
     assert run(skin) == 1

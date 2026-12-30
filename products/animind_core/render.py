@@ -10,9 +10,11 @@ placeholders from the app) are drawn as a neutral silhouette.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -28,9 +30,14 @@ from . import (
     casting,
     characters,
     frameqa,
+    job_rows,
     languages,
+    objects,
+    owner,
+    personas,
     rig,
     scene,
+    serverless,
     settings,
     styles,
     telemetry,
@@ -45,8 +52,10 @@ SAMPLE_RATE = 24000
 GAP_S = 0.3
 ENV_FPS = 100
 _JOBS: dict[str, dict[str, Any]] = {}
+_JOB_ID = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 _LOCK = threading.Lock()
 _RENDER_LOCK = threading.Lock()
+_WORKER = threading.Lock()  # a serverless instance has the CPU and memory for one render
 
 
 FAST_PCT = 15  # re-voice a line that overruns its beat budget (on top of the cast pace)
@@ -57,14 +66,37 @@ MEASURED_TOLERANCE_S = 2.0
 CAMERA_BEATS = ("gancho", "virada", "fechamento", "resumo", "síntese")
 
 
-def line_view(template: str, speaker: int, index: int, beat: str = "") -> str:
+def line_view(
+    template: str,
+    speaker: int,
+    index: int,
+    beat: str = "",
+    available: set[str] | tuple[str, ...] | None = None,
+) -> str:
     """Hook, the debate's turn and closing lines address the camera (front view); otherwise debate speakers face
-    each other and solo/lesson turn on every other line."""
+    each other and solo/lesson turn between front and a 3/4 view on every other line.
+
+    When ``available`` is given, a missing wanted view falls back to another view that exists on the rig.
+    """
     if beat in CAMERA_BEATS:
-        return "front"
-    if template in {"debate", "dialogue"}:
-        return "right" if speaker == 0 else "left"
-    return "front" if index % 2 == 0 else "right"
+        wanted = "front"
+    elif template in {"debate", "dialogue"}:
+        wanted = "right" if speaker == 0 else "left"
+    else:
+        wanted = "front" if index % 2 == 0 else "right"
+    return _pick_view(wanted, available)
+
+
+def _pick_view(wanted: str, available: set[str] | tuple[str, ...] | None) -> str:
+    if not available:
+        return wanted
+    present = {name for name in available if name}
+    if wanted in present:
+        return wanted
+    for name in ("front", "right", "left"):
+        if name in present:
+            return name
+    return wanted
 
 
 def role_line(char: dict[str, Any], template: str, topic: str, lang: str) -> str:
@@ -92,20 +124,81 @@ def _tts_attempts() -> int:
 
 
 def _tts_retryable(exc: BaseException) -> bool:
-    """edge-tts ``NoAudioReceived`` is transient: the same call succeeds on a later try."""
+    """edge-tts ``NoAudioReceived`` is transient: the same call succeeds on a later try.
+
+    ``ConnectionClosedBeforeAudio`` is not retried here. edge-tts already did, for about ten
+    seconds, and the voice can stay down for minutes: see ``_voice_down``.
+    """
     name = type(exc).__name__.lower()
     text = str(exc).lower()
-    return "noaudioreceived" in name or "no audio" in text or "noaudioreceived" in text
+    return "noaudioreceived" in name or "incompleteaudio" in name or "no audio" in text or "noaudioreceived" in text
+
+
+VOICE_SWAPS = 4  # voices given up per job; each costs about 10 s of edge-tts retries
+
+
+class VoiceUnavailable(RuntimeError):
+    """Edge answered with no voice this job could use."""
+
+
+def _voice_down(exc: BaseException) -> bool:
+    """Edge gave no usable audio in this voice. Matched by name so edge-tts stays a lazy import."""
+    return bool({"NoAudioReceived", "IncompleteAudio"} & {cls.__name__ for cls in type(exc).__mro__})
+
+
+def _recast(voices: list[dict[str, Any]], speaker: int, lang: str, down: set[str], exc: Exception) -> str:
+    """Replace a speaker's dead voice in ``voices`` and return the note for the job's warnings."""
+    lost = voices[speaker]
+    down.add(lost["voice"])
+    others = {pick["voice"] for i, pick in enumerate(voices) if i != speaker}
+    spare = casting.understudy(lost, lang, down, others) if len(down) <= VOICE_SWAPS else None
+    if spare is None:
+        raise VoiceUnavailable(f"no Edge voice answered ({', '.join(sorted(down))}): {exc}") from exc
+    voices[speaker] = spare
+    _LOG.warning("edge-tts %s: %s replaced by %s", type(exc).__name__, lost["voice"], spare["voice"])
+    return f"voice {lost['label']} is not answering; {spare['label']} was used instead"
+
+
+def _probe_voices(voices: list[dict[str, Any]], lang: str, work: Path, down: set[str]) -> tuple[float, list[str]]:
+    """Hear every cast voice once, replacing the ones that are down. Returns the first speaker's words per second.
+
+    This runs before the script, so a voice outage cannot waste a paid text call.
+    """
+    text = "Keep the facts and leave room to daydream."
+    notes: list[str] = []
+    heard: dict[str, float] = {}
+    for speaker in range(len(voices)):
+        while voices[speaker]["voice"] not in heard:
+            try:
+                pcm, _rate = _voice_line(text, voices[speaker], work / "probe.mp3", work / "probe.wav", 8.0, 0)
+            except Exception as exc:  # noqa: BLE001 — only a dead voice is replaced
+                if not _voice_down(exc):
+                    raise
+                notes.append(_recast(voices, speaker, lang, down, exc))
+                continue
+            heard[voices[speaker]["voice"]] = len(pcm) / SAMPLE_RATE
+    return scripts.measured_rate(text, heard[voices[0]["voice"]]), notes
+
+
+def _failure_code(exc: BaseException) -> str:
+    from .spend.guard import SpendDenied  # noqa: PLC0415
+
+    if isinstance(exc, SpendDenied):
+        return exc.block
+    return "voice_unavailable" if isinstance(exc, VoiceUnavailable) or _voice_down(exc) else "render_failed"
 
 
 async def _tts(text: str, voice: str, out: Path, rate: str = "+0%", pitch: str = "+0Hz") -> None:
     import edge_tts  # noqa: PLC0415
 
+    from .spend.guard import admit_unpriced  # noqa: PLC0415
+
     attempts = _tts_attempts()
     last: BaseException | None = None
     for attempt in range(attempts):
         try:
-            await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(out))
+            with admit_unpriced(provider="edge-tts", model=voice, operation="speech", attempt=attempt + 1):
+                await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(out))
             return
         except Exception as exc:  # noqa: BLE001 — only the transient audio miss is retried
             last = exc
@@ -394,6 +487,7 @@ def smooth_visemes(cues: list[dict[str, Any]], frame_s: float = 1 / 24) -> list[
 def _set(job_id: str, **kw: Any) -> None:
     with _LOCK:
         _JOBS[job_id].update(kw)
+        _save(_JOBS[job_id])
 
 
 def settle_frame_qa(video: Path, report: dict[str, Any], *, repaired: list[str] | None = None) -> dict[str, Any]:
@@ -415,27 +509,26 @@ def settle_frame_qa(video: Path, report: dict[str, Any], *, repaired: list[str] 
     raise RuntimeError(summary.replace("frame mouth QA:", "frame mouth QA failed:", 1))
 
 
-def _repair_cast_mouths(cast: list[dict[str, Any]]) -> list[str]:
+def _repair_cast_mouths(skins: list[Path | None]) -> list[str]:
     notes: list[str] = []
-    for character in cast:
-        root = characters.puppets_dir() / str(character.get("id") or "") / "views"
+    for skin in filter(None, skins):
         for view_name in ("front", "left", "right"):
-            notes.extend(frameqa.repair_black_bar_visemes(root / view_name))
-            notes.extend(frameqa.repair_closed_visemes(root / view_name))
+            notes.extend(frameqa.repair_black_bar_visemes(skin / "views" / view_name))
+            notes.extend(frameqa.repair_closed_visemes(skin / "views" / view_name))
     return notes
 
 
-def _rig_views(char: dict[str, Any], template: str, idx: int, scenario: str = "studio") -> dict[str, scene.RigView] | None:
-    saved = characters.load(str(char.get("id") or ""))
-    if not saved:
+def _rig_views(skin: Path | None, template: str, idx: int, scenario: str = "studio") -> dict[str, scene.RigView] | None:
+    if skin is None:
         return None
-    skin = characters.puppets_dir() / saved["id"]
     out = {}
     for view in ("front", "left", "right"):
+        if not (skin / "views" / view / "view.json").is_file():
+            continue
         data = rig.load_view(skin, view)
         out[view] = scene.load_rig_view(data, scene.fit_scale(data["canvas"]["h"], template, idx),
                                          scene.light(scenario, template, idx))
-    return out
+    return out or None
 
 
 def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
@@ -462,7 +555,8 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
             else "AI"
         )
         topic = (req.get("topic") or default_topic).strip()[:200]
-        work = settings.data_dir() / "jobs" / job_id
+        owner_id = req.get("owner") if isinstance(req.get("owner"), str) else None
+        work = settings.data_dir() / owner.job_rel(owner_id, job_id)
         work.mkdir(parents=True, exist_ok=True)
         mode = "deep" if req.get("personaMode") == "deep" else "quick"
         art = styles.pick(req.get("style") or (chars[0].get("artStyle") if chars else None))
@@ -475,18 +569,17 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         fmt = "9:16" if req.get("format") == "9:16" else "16:9"
         n = len(chars) if template == "dialogue" else (2 if template == "debate" else 1)
         cast = [chars[min(i, len(chars) - 1)] for i in range(n)]
+        skins = [characters.find_skin(str(c.get("id") or ""), owner_id) for c in cast]
         voices = casting.cast(cast, lang, req.get("voices"))
         # One short take measures this cast's real pace so the beat plan is not
         # built on a word-count guess that runs long.
-        probe = "Keep the facts and leave room to daydream."
-        probe_pcm, _probe_rate = _voice_line(
-            probe, voices[0], work / "probe.mp3", work / "probe.wav", 8.0, 0,
-        )
-        words_per_s = scripts.measured_rate(probe, len(probe_pcm) / SAMPLE_RATE)
-        written = scripts.write(
-            template, topic, [str(c.get("name") or "") for c in chars], language.script, mode=mode,
-            tone=tone, objective=objective, duration=target_duration, words_per_s=words_per_s,
-        )
+        voices_down: set[str] = set()
+        words_per_s, voice_notes = _probe_voices(voices, lang, work, voices_down)
+        with personas.user_scope(req.get("personaUser") if isinstance(req.get("personaUser"), str) else None):
+            written = scripts.write(
+                template, topic, [str(c.get("name") or "") for c in chars], language.script, mode=mode,
+                tone=tone, objective=objective, duration=target_duration, words_per_s=words_per_s,
+            )
         lines = written["lines"]
         script_dump = {
             "lines": lines,
@@ -508,18 +601,29 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         # Silence for the film titles: a cold open before the first line, a beat before each new act
         # (the dip and its chapter card) and the end card after the last line (see titles.py).
         silence = lambda s: np.zeros(int(s * SAMPLE_RATE), dtype=np.int16)  # noqa: E731
-        voiced: list[dict[str, Any]] = []
-        for i, planned in enumerate(lines):
-            speaker, text = planned["speaker"], planned["text"]
+        # A line keeps the index of its own take. Two lines can share a text and still be
+        # voiced at different rates, so the text does not identify the audio.
+        slots = [min(int(planned["speaker"]), len(voices) - 1) for planned in lines]
+        spoken: dict[int, dict[str, Any]] = {}
+        while len(spoken) < len(lines):
+            i = next(k for k in range(len(lines)) if k not in spoken)
+            planned = lines[i]
             mp3, clip = work / f"line_{i}.mp3", work / f"line_{i}.wav"
-            pcm, rate = _voice_line(text, voices[min(speaker, len(voices) - 1)], mp3, clip, planned["maxS"],
-                                    int(planned.get("rateAdj", 0)))
-            voiced.append({"pcm": pcm, "rate": rate})
-            _set(job_id, progress=0.1 + 0.2 * (i + 1) / max(1, len(lines)))
-
-        takes: dict[tuple[int, str], dict[str, Any]] = {}
-        for planned, item in zip(lines, voiced):
-            takes[(int(planned["speaker"]), planned["text"])] = item
+            try:
+                pcm, rate = _voice_line(planned["text"], voices[slots[i]], mp3, clip, planned["maxS"],
+                                        int(planned.get("rateAdj", 0)))
+            except Exception as exc:  # noqa: BLE001 — only a dead voice is replaced
+                if not _voice_down(exc):
+                    raise
+                voice_notes.append(_recast(voices, slots[i], lang, voices_down, exc))
+                # A character keeps one voice: its earlier lines are spoken again.
+                spoken = {k: take for k, take in spoken.items() if slots[k] != slots[i]}
+                continue
+            spoken[i] = {"pcm": pcm, "rate": rate}
+            _set(job_id, progress=0.1 + 0.2 * len(spoken) / max(1, len(lines)))
+        takes: list[dict[str, Any]] = [spoken[i] for i in range(len(lines))]
+        for i, planned in enumerate(lines):
+            planned["_take"] = i
 
         def _respeak(text: str, line: dict[str, Any]) -> float:
             speaker = int(line["speaker"])
@@ -529,20 +633,20 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
                 text, voices[min(speaker, len(voices) - 1)], mp3, clip,
                 float(line.get("maxS") or 8.0), int(line.get("rateAdj", 0)),
             )
-            takes[(speaker, text)] = {"pcm": pcm, "rate": rate}
+            line["_take"] = slot
+            takes.append({"pcm": pcm, "rate": rate})
             return len(pcm) / SAMPLE_RATE
 
         lines, speech = fit_measured_duration(
-            lines, [len(item["pcm"]) / SAMPLE_RATE for item in voiced], target_duration, _respeak,
+            lines, [len(item["pcm"]) / SAMPLE_RATE for item in takes], target_duration, _respeak,
             rewrite=scripts.rewrite_for_duration if written.get("writer") in {"deepseek", "gemini"} else None,
         )
-        voiced = []
+        voiced: list[dict[str, Any]] = []
         for planned, seconds in zip(lines, speech):
-            item = takes[(int(planned["speaker"]), planned["text"])]
-            pcm = item["pcm"]
+            item = takes[int(planned.pop("_take"))]
             # The take is the whole sentence. A shorter clock only happens when
             # that sentence was synthesized again, never by slicing the waveform.
-            if abs(len(pcm) / SAMPLE_RATE - seconds) > 0.05:
+            if abs(len(item["pcm"]) / SAMPLE_RATE - seconds) > 0.05:
                 raise RuntimeError("duration fit returned a take that was not re-synthesized")
             voiced.append(item)
         sync_line_takes(work, [item["pcm"] for item in voiced])
@@ -558,8 +662,17 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
             cues, src = line_visemes(clip, planned["text"], t, language.rhubarb)
             sources.add(src)
             gap_s = planned.get("pauseAfterS", GAP_S)
+            skin = skins[min(int(speaker), len(skins) - 1)]
+            available = None
+            if skin is not None:
+                available = tuple(
+                    name for name in ("front", "left", "right")
+                    if (skin / "views" / name / "view.json").is_file()
+                )
             script.append({**planned, "startMs": int(t * 1000), "endMs": int((t + dur) * 1000),
-                           "visemes": cues, "view": line_view(template, speaker, i, planned.get("beat", "")), "ttsRate": rate})
+                           "visemes": cues, "view": line_view(
+                               template, speaker, i, planned.get("beat", ""), available=available,
+                           ), "ttsRate": rate})
             pcm_parts += [pcm, np.zeros(int(gap_s * SAMPLE_RATE), dtype=np.int16)]
             t += dur + gap_s
             _set(job_id, progress=0.3 + 0.2 * (i + 1) / max(1, len(lines)))
@@ -567,7 +680,7 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         audio = work / "voice.wav"
         _write_pcm(audio, track)
         duration = len(track) / SAMPLE_RATE
-        rigs = [_rig_views(c, scene_template, i, scenario) for i, c in enumerate(cast)]
+        rigs = [_rig_views(skin, scene_template, i, scenario) for i, skin in enumerate(skins)]
         disclaimer = (
             PARODY_DISCLAIMER if language.script == "pt-BR"
             else PARODY_DISCLAIMER_EN if language.script == "en-US"
@@ -582,17 +695,15 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         qa_warnings: list[str] = []
         mouth_problems = [
             problem
-            for character in cast
+            for skin in filter(None, skins)
             for view_name in ("front", "left", "right")
-            if (problem := frameqa.preflight_happy(
-                characters.puppets_dir() / str(character.get("id") or "") / "views" / view_name
-            ))
+            if (problem := frameqa.preflight_happy(skin / "views" / view_name))
         ]
         if mouth_problems:
-            repaired = _repair_cast_mouths(cast)
+            repaired = _repair_cast_mouths(skins)
             qa_warnings.extend(repaired or [f"mouth preflight: {problem}" for problem in mouth_problems[:3]])
             if repaired:
-                rigs = [_rig_views(c, scene_template, i, scenario) for i, c in enumerate(cast)]
+                rigs = [_rig_views(skin, scene_template, i, scenario) for i, skin in enumerate(skins)]
                 sc = scene.Scene(template=scene_template, scenario=scenario, rigs=rigs, script=script, envelope=envelope(track),
                                  env_fps=ENV_FPS, duration_s=duration, disclaimer=disclaimer,
                                  names=[str(c.get("name") or "") for c in cast], roles=[role_line(c, template, written["topic"], lang) for c in cast], lang=lang, fmt=fmt, style=art,
@@ -614,10 +725,10 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         (work / "frames.json").write_text(json.dumps(trace))
         frame_qa = frameqa.check(video, trace)
         if not frame_qa["pass"]:
-            repaired = _repair_cast_mouths(cast)
+            repaired = _repair_cast_mouths(skins)
             if repaired:
                 qa_warnings.extend(repaired)
-                rigs = [_rig_views(c, scene_template, i, scenario) for i, c in enumerate(cast)]
+                rigs = [_rig_views(skin, scene_template, i, scenario) for i, skin in enumerate(skins)]
                 sc = scene.Scene(template=scene_template, scenario=scenario, rigs=rigs, script=script, envelope=envelope(track),
                                  env_fps=ENV_FPS, duration_s=duration, disclaimer=disclaimer,
                                  names=[str(c.get("name") or "") for c in cast], roles=[role_line(c, template, written["topic"], lang) for c in cast], lang=lang, fmt=fmt, style=art,
@@ -629,7 +740,7 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
                 frame_qa = frameqa.check(video, trace)
         frame_qa = settle_frame_qa(video, frame_qa, repaired=qa_warnings)
         (work / "frame_qa.json").write_text(json.dumps(frame_qa, indent=2))
-        files = f"{base_url}/v1/files/jobs/{job_id}"
+        files = f"{base_url}/v1/files/{owner.job_rel(owner_id, job_id)}"
         result = {
             "template": template, "scenario": scenario, "characters": chars,
             "script": script, "durationMs": int(duration * 1000), "audioUrl": f"{files}/voice.wav",
@@ -660,10 +771,13 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
             "cameraPlan": sc.camera_plan(),
             "frameQa": frame_qa,
             "frameQaUrl": f"{files}/frame_qa.json",
-            "warnings": list(frame_qa.get("warnings") or []),
+            "warnings": [*req.get("hostNotes", []), *voice_notes, *(frame_qa.get("warnings") or [])],
             "language": lang,
             "rhubarbRecognizer": language.rhubarb,
         }
+        # Another instance answers the next poll, so the files go out before "done" does.
+        for name in ("preview.mp4", "voice.wav", "frame_qa.json"):
+            objects.push_file(work / name)
         _set(job_id, status="done", progress=1.0, result=result, warnings=result.get("warnings") or [])
         telemetry.record(
             "render",
@@ -678,24 +792,245 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         )
     except Exception as exc:  # noqa: BLE001 — surfaced on the job
         _LOG.exception("render job %s failed", job_id)
-        _set(job_id, status="failed", error=str(exc)[:500])
+        _set(job_id, status="failed", code=_failure_code(exc), error=(str(exc) or type(exc).__name__)[:500])
         telemetry.record(
             "render", latency_ms=(time.perf_counter() - started) * 1000,
             status="failed", metadata={"jobId": job_id, "errorType": type(exc).__name__},
         )
 
 
+def _fit_host(req: dict[str, Any]) -> dict[str, Any]:
+    """Shorten an episode this host could not finish in one invocation, and say so."""
+    limit = serverless.max_duration_s()
+    try:
+        asked = float(req.get("duration") or 45)
+    except (TypeError, ValueError):
+        return req
+    if limit is None or asked <= limit:
+        return req
+    return req | {"duration": limit, "hostNotes": [f"duration limited to {limit:g}s on this host ({asked:g}s requested)"]}
+
+
 def submit(req: dict[str, Any], base_url: str) -> dict[str, Any]:
     if not shutil.which("ffmpeg"):
         raise RuntimeError("ffmpeg is not installed")
+    from .spend.guard import current, pack_frame  # noqa: PLC0415
+
+    req = _fit_host({key: value for key, value in req.items() if key != "hostNotes"})
+
     job_id = uuid.uuid4().hex[:12]
+    frame = current()
+    if frame is not None:
+        frame.job_id = job_id
+    owner_id = req.get("owner") if isinstance(req.get("owner"), str) else None
+    job: dict[str, Any] = {"id": job_id, "status": "queued", "progress": 0.0, "_owner": owner_id}
+    if serverless.enabled():
+        if frame is None or owner_id is None:
+            raise RuntimeError("a serverless render needs an owner and a spend frame")
+        job_rows.create(_public_job(job), owner_id, {"request": req, "baseUrl": base_url, "frame": pack_frame(frame)})
+        _offer(job_id, base_url)
+        return _public_job(job)
+    if frame is not None:
+        job["_frame"] = frame
     with _LOCK:
-        _JOBS[job_id] = {"id": job_id, "status": "queued", "progress": 0.0}
-    threading.Thread(target=_run, args=(job_id, req, base_url), daemon=True).start()
-    return dict(_JOBS[job_id])
+        _JOBS[job_id] = job
+        _save(job)
+    ctx = contextvars.copy_context()
+    threading.Thread(target=ctx.run, args=(_run, job_id, req, base_url), daemon=True).start()
+    return _public_job(job)
 
 
-def get(job_id: str) -> dict[str, Any] | None:
+def _offer(job_id: str, base_url: str) -> None:
+    if job_rows.take_dispatch(job_id):
+        serverless.dispatch(job_id, base_url)
+
+
+def run_queued(job_id: str) -> str:
+    """Render one queued job inside the current request. ``busy`` leaves it queued."""
+    from .spend.guard import frame_scope, reopen_frame  # noqa: PLC0415
+
+    if not _WORKER.acquire(blocking=False):
+        return "busy"
+    try:
+        claimed = job_rows.claim(job_id)
+        if claimed is None:
+            return "skipped"
+        job, task = claimed
+        frame = reopen_frame(task["frame"])
+        with _LOCK:
+            _JOBS[job_id] = job | {"status": "running", "_owner": task["request"]["owner"], "_frame": frame}
+        try:
+            with frame_scope(frame):
+                _run(job_id, task["request"], task["baseUrl"])
+        finally:
+            with _LOCK:
+                _JOBS.pop(job_id, None)
+        return "ran"
+    finally:
+        _WORKER.release()
+
+
+def _get_row(job_id: str, owner_id: str | None) -> dict[str, Any] | None:
+    from .spend import contract  # noqa: PLC0415
+
+    if owner_id is None or not _JOB_ID.match(job_id or ""):
+        return None
+    found = job_rows.read(job_id, owner_id)
+    if found is None:
+        return None
+    job, task = found
+    if job["status"] == "queued":
+        _offer(job_id, task["baseUrl"])
+    job.setdefault("usage", contract.empty(task["frame"]["request_id"], owner_id, job_id))
+    _point_at_owner(job, owner_id)
+    return job
+
+
+def get(job_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
+    """The job for this owner, including usage when a spend frame or ledger row exists."""
+    if serverless.enabled():
+        return _get_row(job_id, owner_id)
+    from .spend import contract, ledger  # noqa: PLC0415
+    from .spend.guard import ref_hash, user_hash  # noqa: PLC0415
+
     with _LOCK:
         job = _JOBS.get(job_id)
-        return dict(job) if job else None
+        if job is not None and job.get("_owner") != owner_id:
+            job = None
+        if job is None:
+            job = _load(owner_id, job_id)
+            if job is not None:
+                _JOBS[job_id] = job
+        stored = None if job is None else dict(job)
+    if stored is not None:
+        frame = stored.pop("_frame", None)
+        public = _public_job(stored)
+        if frame is not None:
+            public["usage"] = contract.document(frame, job_id)
+        elif "usage" not in public:
+            public["usage"] = contract.empty("unknown", owner_id or "unknown", job_id)
+        _point_at_owner(public, owner_id)
+        _hide_missing_preview(public, _job_dir(owner_id, job_id))
+        return public
+    rows = ledger.rows_for_job(ref_hash(job_id) or "")
+    if not rows:
+        return None
+    expected = owner_id if owner_id is not None else user_hash("anonymous")
+    if str(rows[0].get("user_id") or "") != expected:
+        return None
+    return {
+        "id": job_id,
+        "status": "unknown",
+        "progress": 0.0,
+        "usage": contract.from_rows(
+            rows,
+            request_id=str(rows[0].get("request_id") or "unknown"),
+            user_ref=str(rows[0].get("user_id") or "unknown"),
+            job_id=job_id,
+        ),
+    }
+
+
+def _public(job_id: str) -> dict[str, Any]:
+    with _LOCK:
+        job = _JOBS.get(job_id) or {}
+        return _public_job(job)
+
+
+def keep_usage(owner_id: str | None, job_id: str, usage: dict[str, Any]) -> dict[str, Any]:
+    """Store usage once, on the owner's job file."""
+    if serverless.enabled():  # the worker request stores it with the result
+        return usage
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        if job is None or job.get("_owner") != owner_id:
+            job = _load(owner_id, job_id)
+            if job is None:
+                return usage
+            _JOBS[job_id] = job
+        if not isinstance(job.get("usage"), dict):
+            job["usage"] = usage
+            _save(job)
+        return job["usage"]
+
+
+def _job_dir(owner_id: str | None, job_id: str) -> Path | None:
+    if not isinstance(job_id, str) or not _JOB_ID.match(job_id):
+        return None
+    return settings.data_dir() / owner.job_rel(owner_id, job_id)
+
+
+def _save(job: dict[str, Any]) -> None:
+    if serverless.enabled():
+        from .spend import contract  # noqa: PLC0415
+
+        usage = contract.publish(contract.document(job["_frame"], job["id"]), job_id=job["id"])
+        job_rows.save(_public_job(job) | {"usage": usage})
+        return
+    owner_id = job.get("_owner") if isinstance(job.get("_owner"), str) else None
+    directory = _job_dir(owner_id, str(job.get("id") or ""))
+    if directory is None:
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "job.json").write_text(
+        json.dumps(_public_job(job), ensure_ascii=False), encoding="utf-8",
+    )
+
+
+def _load(owner_id: str | None, job_id: str) -> dict[str, Any] | None:
+    directory = _job_dir(owner_id, job_id)
+    if directory is None:
+        return None
+    path = directory / "job.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("id") != job_id:
+        return None
+    data["_owner"] = owner_id
+    _hide_missing_preview(data, directory)
+    return data
+
+
+def _point_at_owner(job: dict[str, Any], owner_id: str | None) -> None:
+    """An owned preview URL stays under that user's tree, never loose ``jobs/``."""
+    if not isinstance(owner_id, str) or not owner_id:
+        return
+    result = job.get("result")
+    if not isinstance(result, dict):
+        return
+    rel = owner.job_rel(owner_id, str(job.get("id") or ""))
+    for key in ("videoUrl", "audioUrl", "frameQaUrl"):
+        url = result.get(key)
+        if not isinstance(url, str) or "/v1/files/" not in url:
+            continue
+        head, tail = url.split("/v1/files/", 1)
+        name = tail.rsplit("/", 1)[-1]
+        if not name or name in {".", ".."} or "/" in name or "\\" in name:
+            result.pop(key, None)
+            continue
+        result[key] = f"{head}/v1/files/{rel}/{name}"
+
+
+def _hide_missing_preview(job: dict[str, Any], directory: Path | None) -> None:
+    """A poll with no MP4 is not a finished preview."""
+    if directory is None:
+        return
+    video = directory / "preview.mp4"
+    if video.is_file() and video.stat().st_size > 0:
+        return
+    result = job.get("result")
+    if isinstance(result, dict):
+        result.pop("videoUrl", None)
+        result.pop("audioUrl", None)
+        result.pop("frameQaUrl", None)
+    if job.get("status") == "done":
+        job["status"] = "failed"
+        job["error"] = "preview missing"
+
+
+def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in job.items() if not str(key).startswith("_")}

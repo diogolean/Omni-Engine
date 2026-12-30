@@ -82,12 +82,24 @@ class IllustratedScene:
         return cls(image=image, width=width, height=height, faces=faces)
 
 
+def preview_plates(scenario: str, template: str, places: list[float]):
+    """Offline illustrated set. Same parallax plates the compositor already grades.
+
+    Generation stays off: this never downloads, paints with a provider, or
+    opens a spend frame. A later renderer can swap in a painted plate.
+    """
+    from . import look  # noqa: PLC0415
+
+    return look.plates(scenario, template, places)
+
+
 def capability() -> dict[str, Any]:
     """Public schema summary; generation deliberately remains disabled."""
     return {
         "mode": "illustrated-scene",
         "status": "contract-only",
         "generation": False,
+        "preview": True,
         "plate": {"required": ["image", "width", "height", "faces"]},
         "faceAnchor": {
             "coordinates": "normalized",

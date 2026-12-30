@@ -33,7 +33,7 @@ from typing import Any
 from babel import Locale
 from babel.core import UnknownLocaleError
 
-from . import languages
+from . import languages, personas
 
 # voice -> (label, median F0 in Hz measured on a pt-BR line with pyin). Native voices first.
 VOICE_INFO: dict[str, tuple[str, float]] = {
@@ -77,6 +77,30 @@ GENDER_ALIASES = {
     "f": "f", "female": "f", "feminino": "f", "woman": "f",
 }
 PUBLIC_GENDER = {"m": "male", "f": "female"}
+
+
+def select_characters(names: list[str], library: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Resolve IDs, full names or unambiguous surnames, in requested speaker order.
+
+    Selection is local: a script preview needs neither Wikidata nor a TTS catalog.
+    """
+    selected = []
+    seen = set()
+    for name in names:
+        key = personas.fold(name)
+        matches = [ch for ch in library if ch["id"] == name.casefold()]
+        if not matches:
+            matches = [ch for ch in library if personas.fold(ch["name"]) == key]
+        if not matches:
+            matches = [ch for ch in library if personas.title_matches(name, ch["name"])]
+        if len(matches) != 1:
+            raise LookupError("character")
+        character = matches[0]
+        if character["id"] in seen:
+            raise ValueError("duplicate character")
+        seen.add(character["id"])
+        selected.append({"id": character["id"], "name": character["name"]})
+    return selected
 
 
 @lru_cache(maxsize=256)
@@ -302,11 +326,37 @@ def cast(chars: list[dict[str, Any]], lang: str, overrides: list[Any] | None = N
             if out[i]["auto"]:
                 out[i]["pitchHz"] += 9 * k if k % 2 else -9 * k
     for p in out:
-        p["label"] = VOICE_INFO.get(p["voice"], (re.sub(r"^[a-z]{2}-[A-Z]{2}-|(Multilingual)?Neural$", "", p["voice"]),))[0]
+        p["label"] = _label(p["voice"])
         p["voiceId"] = p["voice"]
         p["gender"] = PUBLIC_GENDER[p["traits"]["gender"]]
         p["language"] = languages.normalize(lang)
     return out
+
+
+def _label(voice: str) -> str:
+    return VOICE_INFO.get(voice, (re.sub(r"^[a-z]{2}-[A-Z]{2}-|(Multilingual)?Neural$", "", voice),))[0]
+
+
+def understudy(pick: dict[str, Any], lang: str, down: set[str], others: set[str]) -> dict[str, Any] | None:
+    """The same character in another voice of the same gender, for when Edge stops serving the cast one.
+
+    A voice nobody else in ``others`` uses comes first, then the locale's own pool, then the
+    Multilingual voices, which read any language. ``None`` when every candidate is in ``down``.
+    """
+    gender = next((g for pool in POOL.values() for g in pool if pick["voice"] in pool[g]), pick["traits"]["gender"])
+    try:
+        native = voice_pool(lang)[gender]
+    except ValueError:
+        native = []
+    multilingual = [voice for voice in POOL["pt-BR"][gender] if "Multilingual" in voice]
+    left = [voice for voice in dict.fromkeys([*native, *multilingual]) if voice not in down]
+    if not left:
+        return None
+    voice = min(left, key=lambda v: (
+        v in others, v not in native, any(frozenset((v, other)) in CLOSE for other in others),
+        _cost("", pick["traits"], v),
+    ))
+    return {**pick, "voice": voice, "voiceId": voice, "label": _label(voice)}
 
 
 def edge_args(pick: dict[str, Any], extra_rate: int = 0) -> dict[str, str]:

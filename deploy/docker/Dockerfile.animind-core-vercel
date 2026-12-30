@@ -1,0 +1,51 @@
+# Animind CORE as a Vercel container function. vercel.json points here.
+# Build from the repository root:
+#   docker build -f deploy/docker/Dockerfile.animind-core-vercel -t animind-core-vercel .
+# Local BiRefNet is not installed. Setup and limits: products/animind_core/docs/deploy.md
+
+FROM python:3.12-slim-bookworm AS rhubarb
+ARG RHUBARB_VERSION=1.14.0
+ARG RHUBARB_SHA256=a9a9074862cff47b2d59b8bf399a678a3b0b74f9452ad6ad94cb292913dd8667
+ADD https://github.com/DanielSWolf/rhubarb-lip-sync/releases/download/v${RHUBARB_VERSION}/Rhubarb-Lip-Sync-${RHUBARB_VERSION}-Linux.zip /tmp/rhubarb.zip
+RUN echo "${RHUBARB_SHA256}  /tmp/rhubarb.zip" | sha256sum -c - \
+    && python -m zipfile -e /tmp/rhubarb.zip /tmp \
+    && mkdir -p /opt/rhubarb \
+    && cd /tmp/Rhubarb-Lip-Sync-${RHUBARB_VERSION}-Linux \
+    && cp -r rhubarb res LICENSE.md /opt/rhubarb/ \
+    && chmod 755 /opt/rhubarb/rhubarb
+
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONUTF8=1 \
+    PORT=80 \
+    ANIMIND_SERVERLESS=1 \
+    ANIMIND_DATA_DIR=/tmp/animind-core \
+    OUTPUT_PATH=/tmp/omni-outputs \
+    ANIMIND_MATTE_PROVIDER=auto \
+    RHUBARB_PATH=/opt/rhubarb/rhubarb
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rhubarb /opt/rhubarb /opt/rhubarb
+
+WORKDIR /opt/omni-engine
+COPY products/animind_core/requirements-serverless.txt ./
+RUN pip install --no-cache-dir -r requirements-serverless.txt
+
+# Only what the core imports. The rest of the engine would slow a cold start.
+COPY Fonts ./Fonts
+COPY animation ./animation
+COPY production ./production
+COPY shared ./shared
+COPY products/__init__.py ./products/
+COPY products/aiwake ./products/aiwake
+COPY products/animind_core ./products/animind_core
+RUN python -m compileall -q animation production shared products
+
+# Vercel routes to port 80 and gives each instance its own sandbox, so this runs as root
+# instead of depending on an unprivileged process being allowed to bind that port.
+CMD ["sh", "-c", "exec uvicorn products.animind_core.app:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]

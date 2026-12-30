@@ -13,7 +13,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -248,8 +248,13 @@ def generate_character_image(
     *,
     aspect_ratio: str = "9:16",
     reference_path: Path | None = None,
+    external_spend_guard: bool = False,
+    on_usage: Callable[[Any], None] | None = None,
 ) -> str:
-    """Generate one image on the fast Gemini Flash image tier."""
+    """Generate one image on the fast Gemini Flash image tier.
+
+    ``on_usage`` receives the response's token usage, for a caller that keeps its own ledger.
+    """
     key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
     if not key:
         raise RuntimeError("GEMINI_API_KEY is required when --image-path is omitted")
@@ -282,7 +287,11 @@ def generate_character_image(
         config=config,
         kind="image",
         source="factory.create_puppet",
+        max_attempts=1,
+        enforce_budget=not external_spend_guard,
     )
+    if on_usage is not None:
+        on_usage(getattr(response, "usage_metadata", None))
     if not _save_generated_response(response, destination):
         raise RuntimeError(f"{model} response contained no image payload")
     return model
