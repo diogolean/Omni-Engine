@@ -33,6 +33,7 @@ import math
 import multiprocessing
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -164,8 +165,12 @@ def _png(src: Path, dest: Path, size: tuple[int, int] | None = None) -> Path:
 def _budget_left() -> float:
     from .spend.guard import current  # noqa: PLC0415
 
-    if current() is not None:
-        return float("inf")
+    frame = current()
+    if frame is not None:
+        # The ledger owns the money. This only stops optional redraws and views, so a
+        # host with a time limit still has time to cut and store what was paid for.
+        late = frame.image_deadline is not None and time.monotonic() >= frame.image_deadline
+        return 0.0 if late or frame.images >= max_image_calls() else float("inf")
     from production.cost.google_guardrail import get_google_cost_tracker, max_google_cost_usd  # noqa: PLC0415
     return max_google_cost_usd() - get_google_cost_tracker().total_usd()
 
@@ -181,14 +186,24 @@ def _paid_image(prompt: str, destination: Path, **kwargs: Any) -> str:
 
     from .spend.guard import billable  # noqa: PLC0415
 
+    # Several views share one edit prompt. The picture being edited is part of the call's
+    # identity, or the fourth view would count as a third retry of the first.
+    reference = kwargs.get("reference_path")
+    edited = hashlib.sha256(reference.read_bytes()).hexdigest() if reference is not None else "none"
     with billable(
-        provider="google", model="gemini-2.5-flash-image", operation="image", prompt=prompt, images=1,
+        provider="google", model="gemini-2.5-flash-image", operation="image",
+        prompt=f"{prompt}\nreference-sha256:{edited}", images=1,
     ) as attempt:
         attempt.mark_sent()
+
+        def observe(usage: Any) -> None:
+            attempt.observe(images=1, input_tokens=getattr(usage, "prompt_token_count", None))
+
         return generate_character_image(
             prompt,
             destination,
             external_spend_guard=True,
+            on_usage=observe,
             **kwargs,
         )
 
@@ -377,8 +392,16 @@ FRONT_LANDMARKS = (
 MAX_RETRIES = 3  # per asset (sheet, front); each retry still needs budget left under the cap
 MAX_IMAGE_CALLS = 18
 MAX_DETECT_CALLS = 6
+# Master, its mouthless edit, the front view and that view's mouthless edit.
+MIN_IMAGE_CALLS = 4
 FRONT_MAX_OFFSET = 0.04  # eyes/mouth centre off the face centre, as a share of face width (3/4 views: >= 0.065)
 FRONT_MIN_EYE_RATIO = 0.8  # narrower eye / wider eye
+
+
+def max_image_calls() -> int:
+    """Images one character may use. ``ANIMIND_AVATAR_MAX_IMAGES`` lowers the full plan."""
+    raw = (os.getenv("ANIMIND_AVATAR_MAX_IMAGES") or "").strip()
+    return min(MAX_IMAGE_CALLS, max(MIN_IMAGE_CALLS, int(raw))) if raw.isdigit() else MAX_IMAGE_CALLS
 
 
 def call_plan() -> dict[str, Any]:
@@ -386,7 +409,7 @@ def call_plan() -> dict[str, Any]:
     return {
         "image": {
             "model": "gemini-2.5-flash-image",
-            "maximum": MAX_IMAGE_CALLS,
+            "maximum": max_image_calls(),
             "stages": {
                 "master": 1,
                 "mouthless": 2,
@@ -2252,7 +2275,8 @@ def build_rig(subject: str, skin: Path, url: Callable[[Path], str], *, raw_promp
     return {"views": views, "viewStatus": status, "mouthShots": {"sheet": gen["notes"].get("sheet", "none"), "sheetFront": gen["notes"].get("sheet_front", "none")},
             "frontShot": gen["notes"].get("front", "skipped"),
             "qa": {"score": report["score"], "costUsd": report["costUsd"], "attempts": attempts,
-                   "failed": [k for k, g in report["gates"].items() if not g["pass"]]}}
+                   "failed": [k for k, g in report["gates"].items() if not g["pass"]]},
+            "matte": matte.report() if hasattr(matte, "report") else {"provider": "local", "warnings": []}}
 
 
 def build_mock_rig(name: str, skin: Path, url: Callable[[Path], str]) -> dict[str, Any]:
