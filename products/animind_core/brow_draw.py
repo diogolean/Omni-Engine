@@ -415,6 +415,101 @@ def repair_stain(plate: Image.Image, boxes: list[tuple[int, int, int, int]]) -> 
     return fill_forehead(plate, hole)
 
 
+def _warm(rgb: np.ndarray) -> np.ndarray:
+    """Skin and lip pixels. A loose hair crumb is gray, not warm."""
+    red = rgb[..., 0].astype(np.int16)
+    green = rgb[..., 1].astype(np.int16)
+    blue = rgb[..., 2].astype(np.int16)
+    return (red > 140) & (red > green + 12) & (red > blue + 20)
+
+
+def clean_fringe(sprite: Image.Image) -> Image.Image:
+    """Drop cutout fringe and small crumbs that sit off the solid silhouette.
+
+    A hair strand stays attached to the head. A detached dash, and a dark
+    low-alpha bridge that only looks joined below the solid edge, go.
+    """
+    arr = np.array(sprite.convert("RGBA"))
+    alpha = arr[..., 3]
+    lum = arr[..., :3].astype(np.float32).mean(axis=2)
+    warm = _warm(arr[..., :3])
+    solid = alpha >= 128
+    if int(solid.sum()) < 32:
+        return sprite.convert("RGBA")
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(solid.astype(np.uint8), 8)
+    main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    body = labels == main
+    halo = cv2.dilate(body.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    drop = (alpha > 0) & (alpha < 128) & (lum < 90) & ~warm & ~halo
+    for index in range(1, count):
+        if index == main:
+            continue
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        blob = labels == index
+        if area <= 64 and float(np.median(lum[blob])) < 150 and float(warm[blob].mean()) < 0.3:
+            drop |= blob
+    if drop.any():
+        arr[drop, 3] = 0
+    return Image.fromarray(arr)
+
+
+def fringe_blobs(frame: np.ndarray, background: np.ndarray) -> list[np.ndarray]:
+    """Small gray crumbs that sit off the silhouette, disconnected from the head."""
+    drawn = np.asarray(frame)
+    plate = np.asarray(background)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    if plate.ndim == 3 and plate.shape[2] == 4:
+        plate = plate[..., :3]
+    mask = np.abs(drawn.astype(np.int16) - plate.astype(np.int16)).max(axis=2) > 16
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    if count <= 1:
+        return []
+    main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    body = labels == main
+    halo = cv2.dilate(body.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    near = cv2.dilate(body.astype(np.uint8), np.ones((47, 47), np.uint8)).astype(bool)
+    warm = _warm(drawn)
+    lum = drawn.astype(np.float32).mean(axis=2)
+    loose = mask & ~halo & near
+    found, blobs, sizes, _ = cv2.connectedComponentsWithStats(loose.astype(np.uint8), 8)
+    scale = drawn.shape[0] / 1080.0
+    gray_limit = max(8, int(round(180 * scale * scale)))
+    dark_limit = max(8, int(round(240 * scale * scale)))
+    hits = []
+    for index in range(1, found):
+        area = int(sizes[index, cv2.CC_STAT_AREA])
+        blob = blobs == index
+        median = float(np.median(lum[blob]))
+        if median >= 150 or float(np.median(warm[blob].astype(np.float32))) >= 0.5:
+            continue
+        limit = dark_limit if median < 36 else gray_limit
+        if area > limit:
+            continue
+        # The near band can clip a dash. Take the whole disconnected crumb, not the clipped half.
+        seed = labels[blob]
+        parent = int(seed[0]) if seed.size else 0
+        whole = labels == parent if parent and parent != main else blob
+        if int(whole.sum()) <= limit:
+            hits.append(whole)
+        else:
+            hits.append(blob)
+    return hits
+
+
+def scrub_fringe(frame: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """Paint the background back over loose crumbs. The silhouette itself stays."""
+    out = np.array(frame, copy=True)
+    plate = np.asarray(background)
+    if plate.ndim == 3 and plate.shape[2] == 4:
+        plate = plate[..., :3]
+    warm = _warm(out)
+    for blob in fringe_blobs(out, plate):
+        paint = blob & ~warm
+        out[paint] = plate[paint]
+    return out
+
+
 def drop_stain_skin(sprite: Image.Image) -> Image.Image:
     """Drop a skin blob the brow sprite carries beside the stroke.
 

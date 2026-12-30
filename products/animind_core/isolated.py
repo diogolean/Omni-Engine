@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import puppet_actor
+from . import brow_draw, puppet_actor
 
 W, H, FPS = 1920, 1080, 24
 # The approval clip is a 1080-line master. Edge travel is judged in these pixels.
@@ -168,7 +168,7 @@ class Isolated:
         puppet, info = self.actor.draw(pose, self.scale, self.origin, (W, H))
         canvas = self.background.copy()
         canvas.alpha_composite(puppet)
-        rgb = canvas.convert("RGB")
+        rgb = Image.fromarray(brow_draw.scrub_fringe(np.asarray(canvas.convert("RGB")), np.asarray(self.background.convert("RGB"))))
         row = inspect(rgb, pose, info, t, speaking)
         mask = silhouette(rgb, self.background)
         row.update(swap_step(self._prev_mask, mask, int(info["head"][3])))
@@ -181,6 +181,9 @@ class Isolated:
         row.update(brow_stain_score(np.asarray(rgb), brow_boxes(self.actor, pose, self.scale, self.origin)))
         if row["browStain"]:
             row["defects"].append("brow_stain")
+        row.update(hair_fringe_score(np.asarray(rgb), self.background))
+        if row["hairFringe"]:
+            row["defects"].append("hair_fringe")
         if pose.blend_to:
             row.update(self._ghost(np.asarray(rgb), pose, info))
             if row["ghost"]:
@@ -199,7 +202,8 @@ class Isolated:
     def _composite(self, puppet: np.ndarray) -> np.ndarray:
         canvas = self.background.copy()
         canvas.alpha_composite(Image.fromarray(puppet, "RGBA"))
-        return np.asarray(canvas.convert("RGB"))
+        plate = np.asarray(self.background.convert("RGB"))
+        return brow_draw.scrub_fringe(np.asarray(canvas.convert("RGB")), plate)
 
     def _smear_sprites(self, pose: puppet_actor.Pose) -> list[np.ndarray]:
         """Held paintings of the views this frame may still be carrying."""
@@ -546,6 +550,15 @@ def brow_stain_score(frame: np.ndarray, boxes: list[tuple[float, float, float, f
     }
 
 
+def hair_fringe_score(frame: np.ndarray, background: Image.Image | np.ndarray) -> dict[str, Any]:
+    """Fail a small gray crumb that sits off the silhouette, disconnected from the head."""
+    drawn = np.asarray(frame)
+    plate = np.asarray(background.convert("RGB") if isinstance(background, Image.Image) else background)
+    blobs = brow_draw.fringe_blobs(drawn, plate)
+    area = int(sum(int(blob.sum()) for blob in blobs))
+    return {"hairFringe": bool(blobs), "hairFringeCount": len(blobs), "hairFringeArea": area}
+
+
 def smear_score(
     frame: np.ndarray, background: Image.Image | np.ndarray, sprites: list[np.ndarray] | tuple[()] = (),
 ) -> dict[str, Any]:
@@ -635,6 +648,9 @@ def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "browStainLum": max((row.get("browStainLum") or 0.0 for row in rows), default=0.0),
         "browStainHue": max((row.get("browStainHue") or 0.0 for row in rows), default=0.0),
         "browStainArea": max((row.get("browStainArea") or 0 for row in rows), default=0),
+        "hairFringeFrames": sum(1 for row in rows if row.get("hairFringe")),
+        "hairFringeCount": max((row.get("hairFringeCount") or 0 for row in rows), default=0),
+        "hairFringeArea": max((row.get("hairFringeArea") or 0 for row in rows), default=0),
         "swaps": swaps,
         "defects": sorted(set(defects)),
         "badFrames": [row for row in rows if row["defects"]][:12],
@@ -660,7 +676,8 @@ def contact_sheet(show: Isolated) -> Image.Image:
             puppet, _info = show.actor.draw(pose, show.scale, show.origin, (W, H))
             canvas = show.background.copy()
             canvas.alpha_composite(puppet)
-            tile = canvas.convert("RGB").resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+            cleaned = brow_draw.scrub_fringe(np.asarray(canvas.convert("RGB")), np.asarray(show.background.convert("RGB")))
+            tile = Image.fromarray(cleaned).resize((cell_w, cell_h), Image.Resampling.LANCZOS)
             sheet.paste(tile, (col * cell_w, row * cell_h))
             draw.text((col * cell_w + 8, row * cell_h + 6), f"{view} {viseme} {lids} {emotion}", fill=(255, 236, 210))
     return sheet
@@ -720,6 +737,7 @@ def main(argv: list[str] | None = None) -> None:
         "pass", "width", "height", "views", "headBouncePx", "blinkFrames",
         "swapIouMin", "swapEdgePx", "smearFrames", "smearJump", "smearBack",
         "browStainFrames", "browStainLum", "browStainHue", "browStainArea",
+        "hairFringeFrames", "hairFringeCount", "hairFringeArea",
         "defects", "video", "contact", "qa",
     )}))
     if not report["pass"]:

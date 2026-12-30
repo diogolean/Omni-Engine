@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
-from . import dock, eyes, frameqa, languages, look, styles, titles
+from . import brow_draw, dock, eyes, frameqa, languages, look, styles, titles
 from .look import Light, Shot
 
 W, H, FPS = look.W, look.H, 24
@@ -1144,7 +1144,17 @@ class Scene:
         bottom = H * BUST_BOTTOM * SS
         origin = (cx - actor.canvas[0] * scale / 2, bottom - canvas_h * scale)
         puppet, info = actor.draw(pose, scale, origin, stage.size)
+        before = stage.copy()
         stage.alpha_composite(puppet)
+        cleaned = brow_draw.scrub_fringe(
+            np.asarray(stage.convert("RGB")), np.asarray(before.convert("RGB")),
+        )
+        drawn = np.asarray(stage.convert("RGB"))
+        changed = np.any(cleaned != drawn, axis=2)
+        if changed.any():
+            restored = np.array(stage)
+            restored[changed] = np.asarray(before)[changed]
+            stage.paste(Image.fromarray(restored), (0, 0))
         self._face_log.append({
             "char": idx, "blink": pose.lids, "emotion": self.performances[idx].mood(t)[1],
             "view": pose.view, "gaze": [round(pose.gaze[0], 3), round(pose.gaze[1], 3)],

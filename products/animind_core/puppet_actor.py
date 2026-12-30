@@ -485,8 +485,10 @@ class Actor:
         head and the mouth landed.
         """
         if pose.blend_from and pose.blend_to and 0.0 < pose.blend < 1.0:
-            return self._draw_blend(pose, scale, origin, size)
-        return self._draw_view(pose, scale, origin, size)
+            puppet, info = self._draw_blend(pose, scale, origin, size)
+        else:
+            puppet, info = self._draw_view(pose, scale, origin, size)
+        return brow_draw.clean_fringe(puppet), info
 
     def _draw_view(
         self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
@@ -534,8 +536,8 @@ class Actor:
         outline = _outline_blend(pose.blend)
         chin = int(info["head"][3])
         return (
-            _warp_to_blend(start_a, start_a, end_a, outline, chin),
-            _warp_to_blend(end_a, start_a, end_a, outline, chin),
+            np.asarray(brow_draw.clean_fringe(Image.fromarray(_warp_to_blend(start_a, start_a, end_a, outline, chin), "RGBA"))),
+            np.asarray(brow_draw.clean_fringe(Image.fromarray(_warp_to_blend(end_a, start_a, end_a, outline, chin), "RGBA"))),
         )
 
     def _turn_paint(

@@ -408,6 +408,59 @@ def test_the_erased_brow_stain_fails_the_brow_gate():
         assert not show.frames[-1]["browStain"], (index, show.frames[-1])
 
 
+FRINGE_CLIP = Path("/tmp/work/einstein_mesh/einstein_isolated.mp4")
+
+
+def test_loose_hair_crumbs_fail_the_fringe_gate():
+    """A dark dash off the silhouette fails. The same dash is gone after the scrub, and skin stays."""
+    from products.animind_core import brow_draw
+
+    plate = np.zeros((isolated.H, isolated.W, 3), np.uint8)
+    plate[:] = (32, 58, 46)
+    frame = plate.copy()
+    frame[360:700, 700:1100] = (176, 176, 170)
+    frame[340:348, 1108:1124] = (36, 40, 38)
+    score = isolated.hair_fringe_score(frame, plate)
+    assert score["hairFringe"] and score["hairFringeCount"] == 1
+    cleaned = brow_draw.scrub_fringe(frame, plate)
+    assert not isolated.hair_fringe_score(cleaned, plate)["hairFringe"]
+    assert np.array_equal(cleaned[340:348, 1108:1124], plate[340:348, 1108:1124])
+    skin = plate.copy()
+    skin[360:700, 700:1100] = (176, 176, 170)
+    skin[420:428, 1108:1116] = (196, 150, 128)
+    assert not isolated.hair_fringe_score(skin, plate)["hairFringe"]
+    kept = brow_draw.scrub_fringe(skin, plate)
+    assert np.array_equal(kept[420:428, 1108:1116], skin[420:428, 1108:1116])
+
+
+@pytest.mark.skipif(
+    not FRINGE_CLIP.is_file() or not (PACK / "views" / "left" / "view.json").is_file(),
+    reason="the rejected clip or the validated pack is not on this machine",
+)
+def test_the_rejected_hair_fringe_fails_the_fringe_gate():
+    """The 5b43e9e master still carries loose hair crumbs. The repaired frame does not."""
+    import subprocess
+
+    background = isolated.library()
+
+    def frame_at(index: int) -> np.ndarray:
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(FRINGE_CLIP),
+            "-vf", f"select=eq(n\\,{index})", "-vsync", "0", "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ])
+        return np.frombuffer(raw, np.uint8).reshape(isolated.H, isolated.W, 3)
+
+    for index in (150, 202):
+        score = isolated.hair_fringe_score(frame_at(index), background)
+        assert score["hairFringe"], (index, score)
+
+    show = isolated.Isolated(PACK, Path("/tmp/work/voice.wav"), cues=[{"t": 0.0, "v": "X"}])
+    for index in (150, 202, 350, 411):
+        show.frame(index / isolated.FPS)
+        assert not show.frames[-1]["hairFringe"], (index, show.frames[-1])
+
+
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
 def test_the_validated_front_is_not_the_left_view():
     actor = puppet_actor.load(PACK)
