@@ -14,11 +14,13 @@ painted. No image call. ``generator`` says which one ran.
 """
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import json
 import logging
 import re
 import shutil
+import tempfile
 import threading
 import time
 import unicodedata
@@ -27,7 +29,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import avatar, casting, objects, portrait, qa, rig, settings, sheet, stick, styles, telemetry
+from . import (
+    avatar,
+    casting,
+    objects,
+    personas,
+    portrait,
+    qa,
+    rig,
+    settings,
+    sheet,
+    stick,
+    styles,
+    telemetry,
+)
 from .image_models import BudgetExceeded
 
 _LOG = logging.getLogger("animind_core")
@@ -64,6 +79,119 @@ def _slug(text: str) -> str:
 
 def puppets_dir() -> Path:
     return settings.data_dir() / "assets" / "puppets"
+
+
+def _owner_library(owner: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", owner or ""):
+        raise ValueError("owner")
+    return settings.data_dir() / "users" / owner / "puppets"
+
+
+def local_characters(owner: str | None) -> list[dict[str, Any]]:
+    """Ready local records only. Owner IDs shadow shared IDs, without Blob restores."""
+    roots = [_owner_library(owner), puppets_dir()] if owner else [puppets_dir()]
+    found = {}
+    for root in roots:
+        for path in sorted(root.glob("*/character.json")):
+            key = path.parent.name
+            if key in found or not re.fullmatch(r"[a-z0-9_]{1,48}", key):
+                continue
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (isinstance(record, dict) and record.get("id") == key and record.get("name")
+                    and record.get("status") == "ready" and record.get("ready") is not False):
+                found[key] = record
+    return list(found.values())
+
+
+def _import_views(stage: Path, files_url: str) -> dict[str, Any]:
+    from . import puppet_v3  # noqa: PLC0415
+
+    def url(path: Path) -> str:
+        return f"{files_url}/{path.relative_to(stage).as_posix()}"
+
+    views = {}
+    for view in ("front", "left", "right", "profile"):
+        folder = stage / "views" / view
+        if view == "profile" and not folder.exists():
+            continue
+        if not puppet_v3.saved_view_ready(folder):
+            raise ValueError(f"incomplete puppet view: {view}")
+        doc = puppet_v3.publish_view(folder, url)
+        if not doc or not isinstance(doc.get("visemes"), dict):
+            raise ValueError(f"incomplete puppet view: {view}")
+        layers = {part.get("name") for part in doc["layers"] if isinstance(part, dict)}
+        mouths = doc.get("visemes") or {}
+        if (not {"head", "eyes", "brows"} <= layers or not layers.intersection({"torso", "body"})
+                or not all(isinstance(mouths.get(code), dict) for code in rig.VISEMES)):
+            raise ValueError(f"incomplete puppet layers: {view}")
+        views[view] = doc
+    return views
+
+
+def import_puppet(
+    source: Path, owner: str, base_url: str = "", *, persona_path: Path | None = None,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Install a trusted local layered cut. Never accept a server path from an HTTP body.
+
+    ``owner`` is the result of owner.accept_user. For an archived data directory,
+    pick up the matching personas/en-US/<id>.yaml alongside assets/puppets.
+    """
+    root = _owner_library(owner)
+    source = Path(source).resolve()
+    if root.resolve().is_relative_to(source):
+        raise ValueError("puppet source contains owner library")
+    key = personas.slug(source.name)
+    if persona_path is None and source.parent.parts[-2:] == ("assets", "puppets"):
+        bundled = source.parents[2] / "personas" / "en-US" / f"{key}.yaml"
+        if bundled.is_file():
+            persona_path = bundled
+    bio = personas.read_persona_file(persona_path) if persona_path else None
+    display = bio["name"] if bio else name or source.name.replace("_", " ").title()
+    destination = root / key
+    files_url = f"{base_url.rstrip('/')}/v1/files/users/{owner}/puppets/{key}"
+    root.mkdir(parents=True, exist_ok=True)
+    with _BUILD_LOCK, tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+        stage = Path(tmp) / key
+        # Only copy artwork and rig metadata. Never publish a donor's character
+        # record, owner, usage, or links. Retarget URLs on the copy, not the source.
+        for path in source.rglob("*"):
+            if path.is_symlink():
+                raise ValueError("puppet symlink")
+            if path.is_file() and (path.suffix == ".png" or path.name in {"view.json", "rig.json", "puppet.json"}):
+                target = stage / path.relative_to(source)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+        manifest = stage / "rig.json"
+        if not manifest.exists():
+            manifest = stage / "puppet.json"
+        if not manifest.is_file() or not isinstance(json.loads(manifest.read_text(encoding="utf-8")), dict):
+            raise ValueError("puppet manifest")
+        views = _import_views(stage, files_url)
+        character = {
+            "schema": "animind.puppet.v3", "id": key, "name": display, "type": "rig", "style": "rig",
+            "status": "ready", "ready": True, "generator": "imported", "reused": True,
+            "views": views, "viewStatus": dict.fromkeys(views, "ready (reused)"),
+            "qa": {"costUsd": None}, "providerCalls": 0,
+        }
+        if (stage / "character.png").is_file():
+            character["imageUrl"] = f"{files_url}/character.png"
+        if bio:
+            character.update(persona=bio["persona"], language=bio["lang"])
+        (stage / "character.json").write_text(json.dumps(character, indent=2), encoding="utf-8")
+        if destination.exists():
+            for path in stage.rglob("*"):
+                saved = destination / path.relative_to(stage)
+                if path.is_file() and (not saved.is_file() or not filecmp.cmp(path, saved, shallow=False)):
+                    raise ValueError("puppet id already in use")
+        else:
+            stage.rename(destination)
+        if bio:
+            personas.save_local(bio, owner)
+    return character
 
 
 def find_skin(character_id: str, owner: str | None = None) -> Path | None:

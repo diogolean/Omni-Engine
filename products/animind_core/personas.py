@@ -45,7 +45,7 @@ from typing import Any, Iterator
 
 import yaml
 
-from . import settings
+from . import languages, settings
 
 _LOG = logging.getLogger("animind_core")
 UA = "AnimindCore/1.0 (github.com/diogolean/animind; persona quotes)"
@@ -491,11 +491,42 @@ def cache_path(name: str, lang: str, user: str | None = None) -> Path:
     return root / lang / f"{slug(name)}.yaml"
 
 
+def read_persona_file(path: Path, lang: str = "en-US") -> dict[str, Any]:
+    """Read a local puppet bio or a full CORE quote sheet, without fetching."""
+    return _local_sheet(yaml.safe_load(path.read_text(encoding="utf-8")), lang)
+
+
+def _local_sheet(data: Any, lang: str) -> dict[str, Any]:
+    if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+        raise ValueError("persona name")
+    name = persona_name(data["name"])
+    tag = languages.normalize(data.get("language") or data.get("lang") or lang)
+    if not name or tag not in SITES or tag != languages.normalize(lang):
+        raise ValueError("persona name or language")
+    bio = data.get("persona") or data.get("bio") or data.get("description") or data.get("title") or name
+    if not isinstance(bio, str) or not isinstance(data.get("quotes", []), list):
+        raise ValueError("persona")
+    return {
+        **data, "name": name, "persona": " ".join(bio.split()), "language": tag, "lang": tag,
+        "found": data.get("found", True), "quotes": data.get("quotes", []),
+    }
+
+
+def save_local(sheet: dict[str, Any], owner: str) -> None:
+    """Keep a bundled persona private and never overwrite an owner's existing sheet."""
+    path = cache_path(sheet["name"], sheet["lang"], owner)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(yaml.safe_dump(sheet, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
 def load(name: str, lang: str = "pt-BR", *, fetch: bool = True) -> dict[str, Any]:
     """Cached sheet for ``name``; fetches on a miss (or an expired negative)."""
     path = cache_path(name, lang)
     if path.is_file():
         sheet = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if sheet.get("persona") and sheet.get("name"):
+            return _local_sheet(sheet, lang)
         fresh = sheet.get("version") == SHEET_VERSION
         if (fresh and sheet.get("found")) or not fetch or (fresh and time.time() - float(sheet.get("fetchedAt") or 0) < NEGATIVE_TTL_S):
             return sheet
