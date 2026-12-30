@@ -224,6 +224,8 @@ class ActorView:
         self._brow_cache: dict[tuple[str, int, int], tuple[Image.Image, tuple[int, int]]] = {}
         # Set by ``Actor``: one scale and place for all views, so a turn does not resize the head.
         self.fit = (1.0, 0.0, 0.0)
+        # Horizontal torso scale. Face fit matches the head; this matches the shoulders.
+        self.body_sx = 1.0
 
     # -------------------------------------------------------------- eyes
     def _load_eyes(self) -> None:
@@ -403,7 +405,7 @@ def _iris_disc(iris: np.ndarray) -> np.ndarray:
 
 
 class Actor:
-    """Every view of one puppet, brought to one eye line and one face size."""
+    """Every view of one puppet, brought to one eye line, one face size and one torso width."""
 
     def __init__(self, views: dict[str, ActorView]) -> None:
         self.views = views
@@ -415,8 +417,22 @@ class Actor:
         for name, view in views.items():
             scale = mean / reach[name]
             view.fit = (scale, self.pivot_x - view.pivot[0] * scale, self.eye_y - view.eye_y * scale)
+        # Face reach alone left the front torso wider than the sides (fit 1.0596 vs 0.9726).
+        widths = {name: self._torso_width(view) for name, view in views.items()}
+        target = sum(widths.values()) / len(widths)
+        for name, view in views.items():
+            view.body_sx = target / max(1.0, widths[name])
         first = next(iter(views.values()))
         self.canvas = first.canvas
+
+    @staticmethod
+    def _torso_width(view: ActorView) -> float:
+        """Shoulder width in actor pixels, after the face fit and before the torso correction."""
+        row = min(view.canvas[1] - 1, int(view.pivot[1] + 0.12 * view.canvas[1]))
+        xs = np.flatnonzero(view.body[row, :, 3] > _ALPHA)
+        if xs.size < 2:
+            return 1.0
+        return float(xs[-1] - xs[0] + 1) * view.fit[0]
 
     def look_x(self, view: str) -> float:
         """How far the eyes sit from the neck: the yaw of a drawn head, in canvas px."""
@@ -437,7 +453,12 @@ class Actor:
         px, py = view.pivot
         turn = np.vstack([cv2.getRotationMatrix2D((px, py), -pose.rot, 1.0), [0, 0, 1]])
         nod = np.array([[1, 0, pose.dx], [0, 1, pose.dy + (py - floor) * pose.breath], [0, 0, 1]], np.float64)
-        return fit @ lungs, fit @ nod @ turn
+        # Squeeze or widen the torso around the neck, after the face fit, so the head stays put.
+        fitted_x = px * scale + ox
+        wide = np.array(
+            [[view.body_sx, 0, fitted_x * (1.0 - view.body_sx)], [0, 1, 0], [0, 0, 1]], np.float64,
+        )
+        return wide @ fit @ lungs, fit @ nod @ turn
 
     def draw(
         self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],

@@ -117,6 +117,21 @@ def test_talking_does_not_move_the_isolated_head(tmp_path):
 
 
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_the_views_share_one_torso_width():
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    scale, origin = isolated.place(actor)
+    widths = []
+    for view in ("front", "left", "right"):
+        pose = puppet_actor.Pose(view=view, lids="closed", viseme="X")
+        puppet, _info = actor.draw(pose, scale, origin, (isolated.W, isolated.H))
+        row = int(isolated.H * 520 / 720)
+        xs = np.flatnonzero(np.asarray(puppet)[row, :, 3] > 32)
+        widths.append(int(xs[-1] - xs[0] + 1))
+    assert max(widths) - min(widths) <= 8, widths
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
 def test_the_validated_front_is_not_the_left_view():
     actor = puppet_actor.load(PACK)
     assert actor is not None and set(actor.views) == {"front", "left", "right"}
