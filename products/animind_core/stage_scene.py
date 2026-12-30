@@ -62,6 +62,23 @@ def fixture(body: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def preview_plates(
+    body: dict[str, Any] | None,
+    *,
+    template: str = "solo",
+    places: list[float] | None = None,
+):
+    """Parallax plates for a preview render. Fixture scenery only: no painter."""
+    from . import illustrated_scene  # noqa: PLC0415
+
+    payload = body if isinstance(body, dict) else {}
+    scenario = str(payload.get("scenario") or "")
+    if scenario not in {"studio", "classroom", "arena", "space", "agora"}:
+        scenario = str(fixture(payload).get("scenario") or "studio")
+    spots = places if places else [0.5]
+    return illustrated_scene.preview_plates(scenario, template, spots)
+
+
 def resolve(body: dict[str, Any] | None, *, admin: bool) -> dict[str, Any]:
     """Fixture unless this process is allowed to paint."""
     if not admin or not gemini_ready() or not image_price_published() or not ledger_open():
