@@ -83,7 +83,8 @@ def test_monologue_squints_and_looks_with_the_mood_while_the_viseme_stays(skins:
         assert face["emotion"] == emotion
         assert mouth["v"] == "C"
         assert face["blink"] == brow_draw.eye_lids(emotion)
-        base_x, base_y = scene.gaze(0, t, "front")
+        view = scene.script[next(i for i, beat in enumerate(approval.BEATS) if beat[0] == start)]["view"]
+        base_x, base_y = scene.gaze(0, t, view)
         _name, blend = scene._emotion(0, t)
         bias_x, bias_y = brow_draw.gaze_bias(emotion)
         assert face["gaze"][0] == round(max(-1.0, min(1.0, base_x + bias_x * blend)), 3)

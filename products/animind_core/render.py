@@ -62,14 +62,37 @@ MEASURED_TOLERANCE_S = 2.0
 CAMERA_BEATS = ("gancho", "virada", "fechamento", "resumo", "síntese")
 
 
-def line_view(template: str, speaker: int, index: int, beat: str = "") -> str:
+def line_view(
+    template: str,
+    speaker: int,
+    index: int,
+    beat: str = "",
+    available: set[str] | tuple[str, ...] | None = None,
+) -> str:
     """Hook, the debate's turn and closing lines address the camera (front view); otherwise debate speakers face
-    each other and solo/lesson turn on every other line."""
+    each other and solo/lesson turn between front and a 3/4 view on every other line.
+
+    When ``available`` is given, a missing wanted view falls back to another view that exists on the rig.
+    """
     if beat in CAMERA_BEATS:
-        return "front"
-    if template in {"debate", "dialogue"}:
-        return "right" if speaker == 0 else "left"
-    return "front" if index % 2 == 0 else "right"
+        wanted = "front"
+    elif template in {"debate", "dialogue"}:
+        wanted = "right" if speaker == 0 else "left"
+    else:
+        wanted = "front" if index % 2 == 0 else "right"
+    return _pick_view(wanted, available)
+
+
+def _pick_view(wanted: str, available: set[str] | tuple[str, ...] | None) -> str:
+    if not available:
+        return wanted
+    present = {name for name in available if name}
+    if wanted in present:
+        return wanted
+    for name in ("front", "right", "left"):
+        if name in present:
+            return name
+    return wanted
 
 
 def role_line(char: dict[str, Any], template: str, topic: str, lang: str) -> str:
@@ -441,10 +464,12 @@ def _rig_views(char: dict[str, Any], template: str, idx: int, scenario: str = "s
     skin = characters.puppets_dir() / saved["id"]
     out = {}
     for view in ("front", "left", "right"):
+        if not (skin / "views" / view / "view.json").is_file():
+            continue
         data = rig.load_view(skin, view)
         out[view] = scene.load_rig_view(data, scene.fit_scale(data["canvas"]["h"], template, idx),
                                          scene.light(scenario, template, idx))
-    return out
+    return out or None
 
 
 def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
@@ -569,8 +594,18 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
             cues, src = line_visemes(clip, planned["text"], t, language.rhubarb)
             sources.add(src)
             gap_s = planned.get("pauseAfterS", GAP_S)
+            saved = characters.load(str(cast[min(int(speaker), len(cast) - 1)].get("id") or ""))
+            available = None
+            if saved:
+                skin = characters.puppets_dir() / saved["id"]
+                available = tuple(
+                    name for name in ("front", "left", "right")
+                    if (skin / "views" / name / "view.json").is_file()
+                )
             script.append({**planned, "startMs": int(t * 1000), "endMs": int((t + dur) * 1000),
-                           "visemes": cues, "view": line_view(template, speaker, i, planned.get("beat", "")), "ttsRate": rate})
+                           "visemes": cues, "view": line_view(
+                               template, speaker, i, planned.get("beat", ""), available=available,
+                           ), "ttsRate": rate})
             pcm_parts += [pcm, np.zeros(int(gap_s * SAMPLE_RATE), dtype=np.int16)]
             t += dur + gap_s
             _set(job_id, progress=0.3 + 0.2 * (i + 1) / max(1, len(lines)))
