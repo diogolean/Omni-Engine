@@ -53,7 +53,23 @@ def _inside(child: Path, parent: Path) -> bool:
     return True
 
 
-def _record(found: pack.Pack, checks: list[gates.Check], steps: dict[str, list[str]]) -> dict[str, Any]:
+def _anchor(view: pack.View, tune: dict | None) -> dict[str, Any] | None:
+    marks = gates.face_landmarks(view)
+    if marks is None:
+        return None
+    scale, offset = repair.tune_of(tune, view.name)
+    return {
+        "nose": [round(marks["noseX"], 1), round(marks["noseY"], 1)],
+        "chin": [round(marks["chinX"], 1), round(marks["chinY"], 1)],
+        "seat": [round(marks["seatX"], 1), round(marks["seatY"], 1)],
+        "width": round(marks["width"], 1),
+        "tilt": round(marks["tilt"], 2),
+        "scale": scale,
+        "offset": [round(offset[0], 3), round(offset[1], 3)],
+    }
+
+
+def _record(found: pack.Pack, checks: list[gates.Check], steps: dict[str, list[str]], tune: dict | None = None) -> dict[str, Any]:
     failed = [check for check in checks if not check.passed]
     views = {}
     for name, view in found.views.items():
@@ -65,6 +81,9 @@ def _record(found: pack.Pack, checks: list[gates.Check], steps: dict[str, list[s
             "face": None if face is None else round(face.height, 1),
             "mouth": None if face is None or face.mouth is None else [round(face.mouth[0], 1), round(face.mouth[1], 1)],
             "eyes": [] if face is None else [list(box) for box in face.eyes],
+            "mouthAnchor": _anchor(view, tune),
+            "mouthScale": repair.tune_of(tune, name)[0],
+            "mouthOffset": list(repair.tune_of(tune, name)[1]),
         }
     return {
         "schema": contract.SCHEMA,
@@ -89,6 +108,7 @@ def settle(
     eyes_track: bool | None = None,
     write: bool = True,
     reference: Path | None = None,
+    tune: dict | None = None,
 ) -> dict[str, Any]:
     """Score ``folder``. With ``do_repair``, write the repaired pack under ``out`` and score that."""
     folder = Path(folder)
@@ -101,12 +121,12 @@ def settle(
     found = pack.load(folder, eyes_track=eyes_track)
     steps: dict[str, list[str]] = {}
     if do_repair:
-        found, steps = repair.repair(found)
+        found, steps = repair.repair(found, tune)
         if out is not None and write:
             for name, view in found.views.items():
                 repair.save_view(view, Path(out) / "views" / name)
     checks = gates.run(found, None if reference is None else pack.load(reference))
-    record = _record(found, checks, steps)
+    record = _record(found, checks, steps, tune)
     problems = contract.problems(record)
     if problems:
         record["ready"] = False
@@ -116,6 +136,7 @@ def settle(
         target.mkdir(parents=True, exist_ok=True)
         (target / "matrix.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
         sheet.build(found, checks, target / "matrix_sheet.png")
+        sheet.mouth_zooms(found, target)
     return record
 
 
@@ -130,7 +151,7 @@ def generation_failures(report: dict[str, Any] | None) -> list[str]:
 
 
 def after_generation(skin: Path, *, validated: bool = False) -> dict[str, Any]:
-    """One-click QA. Validated art is scored as filed. A new pack is repaired beside the skin."""
+    """One-click QA. Validated art is scored as filed. A new pack is placed and repaired beside the skin."""
     skin = Path(skin)
     if not skin.is_dir():
         return {

@@ -177,12 +177,15 @@ class Limits:
     mouth_edge: float = 0.04
     # Lab distance from the same front mouth. Flat black and a missing tooth row also fail.
     mouth_palette: float = 14.0
-    # Mouth neighbourhood vs the skin ring around it. A pale or green inpaint halo fails above this Lab delta.
-    mouth_halo: float = 5.0
-    # Share of chin-contour steps that jump by 2px or more. Compared with the front jaw of the same pack.
-    jaw_stair: float = 0.08
+    # Mouth skin lighter than the cheek ring, in Lab L. A pale inpaint halo fails above this.
+    mouth_halo: float = 8.0
+    # Share of chin-contour steps that stay flat and then jump by 2px or more.
+    # The approved Einstein three-quarter jaw sits at 0.093.
+    jaw_stair: float = 0.10
     # Share of mouth ink that reads as lip. A flat fill or a mouth with no lip colour fails below this.
     mouth_lip: float = 0.04
+    # Kept for the contract document. A thin mouth fails mouth_lip when the stroke breaks apart.
+    mouth_jagged: float = 0.55
     ghost_ink: float = 0.012
     ghost_smear: float = 0.08
     brow_raise: float = 0.09

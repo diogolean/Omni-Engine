@@ -124,7 +124,28 @@ def _wide_mouth(sprite: Sprite | None) -> bool:
         return False
     width = sprite.box[2] - sprite.box[0]
     height = sprite.box[3] - sprite.box[1]
+    # A thin profile line turns into a jagged stair if it is resampled.
+    if height <= 3:
+        return False
     return width >= 2.0 * max(height, 1)
+
+
+SCALE_RANGE = (0.7, 1.3)
+
+
+def checked_scale(scale: float) -> float:
+    scale = float(scale)
+    if not SCALE_RANGE[0] <= scale <= SCALE_RANGE[1]:
+        raise ValueError(f"mouth_scale {scale} is outside {SCALE_RANGE[0]}-{SCALE_RANGE[1]}")
+    return scale
+
+
+def tune_of(tune: dict | None, view: str) -> tuple[float, tuple[float, float]]:
+    """``mouth_scale`` and ``mouth_offset`` for one pack view. Offset is a percent of face width."""
+    row = (tune or {}).get(view) or (tune or {}).get(contract.web_view(view)) or {}
+    scale = checked_scale(row.get("scale", 1.0))
+    offset = row.get("offset", (0.0, 0.0))
+    return scale, (float(offset[0]), float(offset[1]))
 
 
 def align_mouth(view: View) -> View | None:
@@ -141,7 +162,8 @@ def align_mouth(view: View) -> View | None:
             return sprite
         # mouth_angle is positive when the right side drops. PIL turns the other way.
         turn = angle - marks["tilt"]
-        if abs(turn) <= 2:
+        # The anchor gate allows 8 degrees. A smaller turn only resamples the stroke.
+        if abs(turn) <= 8:
             return sprite
         # A small turn squares the mouth to the face. A larger one would redraw the pose.
         turn = float(np.clip(turn, -20.0, 20.0))
@@ -169,15 +191,18 @@ def align_mouth(view: View) -> View | None:
     return changed(view, visemes=one_canvas(visemes), expressions=expressions)
 
 
-def seat_mouth(view: View) -> View | None:
+def seat_mouth(view: View, offset: tuple[float, float] = (0.0, 0.0)) -> View | None:
     """Move every mouth onto the nose-tip seat of this view."""
     face = view.face
     if face is None or face.mouth is None:
         return None
-    seat = _mouth_seat(view)
-    if seat is None:
+    marks = gates.face_landmarks(view)
+    if marks is None:
         return None
-    want = seat
+    want = (
+        marks["seatX"] + offset[0] / 100.0 * marks["width"],
+        marks["seatY"] + offset[1] / 100.0 * marks["width"],
+    )
     dx, dy = round(want[0] - face.mouth[0]), round(want[1] - face.mouth[1])
     if not dx and not dy:
         return None
@@ -623,6 +648,41 @@ def inside_face(view: View) -> View | None:
     return changed(view, visemes=visemes, expressions=expressions) if moved else None
 
 
+def scale_mouth(view: View, scale: float) -> View | None:
+    """Uniform scale of every mouth about its own centre. Scale 1 leaves the pixels untouched."""
+    scale = checked_scale(scale)
+    if abs(scale - 1.0) < 1e-6:
+        return None
+
+    def scaled(sprite: Sprite) -> Sprite:
+        if not sprite.drawn or sprite.box is None:
+            return sprite
+        return _scaled(sprite, scale, scale)
+
+    visemes = {name: scaled(sprite) for name, sprite in view.visemes.items()}
+    expressions = {name: scaled(sprite) for name, sprite in view.expressions.items()}
+    return changed(view, visemes=visemes, expressions=expressions)
+
+
+def place_mouth(view: View, scale: float = 1.0, offset: tuple[float, float] = (0.0, 0.0)) -> View:
+    """Seat the mouths already drawn on this view. No redraw, and no resample at scale 1."""
+    scaled = scale_mouth(view, scale)
+    if scaled is not None:
+        view = scaled
+    for step in (
+        align_mouth,
+        lambda item: seat_mouth(item, offset),
+        fit_mouth,
+        lambda item: seat_mouth(item, offset),
+        fit_mouth,
+        same_mouth_canvas,
+    ):
+        trial = step(view)
+        if trial is not None:
+            view = trial
+    return view
+
+
 def fit_mouth(view: View) -> View | None:
     """Uniform scale, only when a seated mouth leaves the skin. The drawing stays the original."""
     face = view.face
@@ -642,6 +702,9 @@ def fit_mouth(view: View) -> View | None:
 
     def fitted(sprite: Sprite) -> Sprite:
         if not sprite.drawn or sprite.box is None or inside(sprite):
+            return sprite
+        # A one-pixel line stays as drawn. Scaling it turns the stroke into stairs.
+        if sprite.box[3] - sprite.box[1] <= 3:
             return sprite
         centre = ((sprite.box[0] + sprite.box[2]) / 2, (sprite.box[1] + sprite.box[3]) / 2)
         best = sprite
@@ -928,7 +991,7 @@ def repair_view(view: View, rounds: int = 3) -> tuple[View, list[str]]:
     return view, done
 
 
-def repair(pack: Pack) -> tuple[Pack, dict[str, list[str]]]:
+def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[str]]]:
     """Every free fix, then the fixes that compare views. The source pack is not touched."""
     done: dict[str, list[str]] = {}
     views: dict[str, View] = {}
@@ -949,17 +1012,12 @@ def repair(pack: Pack) -> tuple[Pack, dict[str, list[str]]]:
             if cleaned is not None:
                 views[name] = view = cleaned
                 done.setdefault(name, []).append("clean_mouth")
-        for step_name, step in (
-            ("align_mouth", align_mouth), ("seat_mouth", seat_mouth), ("fit_mouth", fit_mouth),
-            ("seat_mouth", seat_mouth), ("inside_face", inside_face), ("seat_mouth", seat_mouth),
-            ("same_mouth_canvas", same_mouth_canvas),
-        ):
-            trial = step(view)
-            if trial is None:
-                continue
-            views[name] = view = trial
-            done.setdefault(name, []).append(step_name)
-    return Pack(pack.folder, pack.name, pack.eyes_track, views, "core"), done
+        scale, offset = tune_of(tune, name)
+        placed = place_mouth(view, scale, offset)
+        if placed is not view:
+            views[name] = placed
+            done.setdefault(name, []).append("place_mouth")
+    return Pack(pack.folder, pack.name, pack.eyes_track, views, pack.layout), done
 
 
 # ------------------------------------------------------------------ storage

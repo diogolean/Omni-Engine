@@ -98,3 +98,63 @@ def build(pack: Pack, checks: list[Check], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     sheet.convert("RGB").save(path, format="PNG", optimize=True)
     return path
+
+
+def mouth_zooms(pack: Pack, folder: Path) -> Path:
+    """2x crops of the seated mouth on every view, plus the mouth sprites of that view."""
+    from .compose import Compositor, face_box  # noqa: PLC0415
+
+    folder.mkdir(parents=True, exist_ok=True)
+    views = [name for name in contract.VIEWS if name in pack.views]
+    codes = [code for code in contract.MOUTHS]
+    tile = 220
+    width = 160 + tile + 24 + max(1, len(codes)) * 72
+    height = 28 + max(1, len(views)) * (tile + 80)
+    sheet = Image.new("RGBA", (width, height), PAPER)
+    draw = ImageDraw.Draw(sheet)
+    font = _font(14)
+    draw.text((8, 6), f"{pack.name} mouths 2x", fill=INK, font=font)
+    for row, name in enumerate(views):
+        view = pack.views[name]
+        y = 28 + row * (tile + 80)
+        draw.text((8, y + 8), contract.web_view(name), fill=INK, font=font)
+        face = view.face
+        if face is None or face.mouth is None:
+            draw.text((140, y + 40), "missing", fill=RED, font=font)
+            continue
+        origin = face_box(view)
+        cell = Compositor(view, origin, BACKDROP).cell("X", lid="open", expression="neutral")
+        unit = face.height
+        mx, my = face.mouth[0] - origin[0], face.mouth[1] - origin[1]
+        half = 0.42 * unit
+        box = (
+            max(0, int(mx - half)), max(0, int(my - 0.28 * unit)),
+            min(cell.width, int(mx + half)), min(cell.height, int(my + 0.36 * unit)),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            draw.text((140, y + 40), "missing", fill=RED, font=font)
+            continue
+        crop = cell.crop(box)
+        zoom = crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.NEAREST)
+        zoom.save(folder / f"zoom_{name}_2x.png")
+        preview = zoom.copy()
+        preview.thumbnail((tile, tile), Image.Resampling.NEAREST)
+        sheet.paste(preview, (140, y))
+        for index, code in enumerate(codes):
+            sprite = view.mouth(code)
+            slot = (140 + tile + 12 + index * 72, y)
+            if sprite is None or not sprite.drawn:
+                draw.rectangle((slot[0], slot[1], slot[0] + 64, slot[1] + 64), fill=RED)
+                continue
+            drawn = sprite.image.getchannel("A").point(lambda value: 255 if value >= 128 else 0).getbbox()
+            if drawn is None:
+                draw.rectangle((slot[0], slot[1], slot[0] + 64, slot[1] + 64), fill=RED)
+                continue
+            ink = sprite.image.crop(drawn)
+            grown = ink.resize((max(1, ink.width * 2), max(1, ink.height * 2)), Image.Resampling.NEAREST)
+            grown.thumbnail((64, 64), Image.Resampling.NEAREST)
+            sheet.paste(grown, slot, grown)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "zoom_mouths_2x.png"
+    sheet.convert("RGB").save(path, format="PNG", optimize=True)
+    return path

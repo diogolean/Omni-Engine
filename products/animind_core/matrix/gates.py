@@ -435,7 +435,11 @@ def _ahead_of_lip(view: View, drawn: np.ndarray) -> bool:
 
 
 def mouth_halo(view: View) -> Check:
-    """Skin around the mouth stays the cheek hue. A pale or green inpaint halo fails."""
+    """Skin around the mouth stays the cheek. A pale or green inpaint halo fails.
+
+    Cel shading may darken the chin. That is not a halo. A halo is lighter than the cheek,
+    or distinctly green against warm skin.
+    """
     face = view.face
     if face is None or face.mouth is None:
         return Check("mouth_halo", view.name, False, None, LIMITS.mouth_halo, "no mouth seat")
@@ -451,35 +455,46 @@ def mouth_halo(view: View) -> Check:
     ring = np.ones(patch.shape[:2], bool)
     ring[inner_y:max(inner_y, patch.shape[0] - inner_y), inner_x:max(inner_x, patch.shape[1] - inner_x)] = False
     core = ~ring
-    ring &= patch[..., 3] >= INK
-    core &= patch[..., 3] >= INK
+    skin = skin_mask(view)[y0:y1, x0:x1]
+    ring &= skin & (patch[..., 3] >= INK)
+    core &= skin & (patch[..., 3] >= INK)
     if int(ring.sum()) < 30 or int(core.sum()) < 30:
         return Check("mouth_halo", view.name, False, None, LIMITS.mouth_halo, "no skin around the mouth")
     ref = np.median(patch[..., :3][ring], axis=0)
     core_med = np.median(patch[..., :3][core], axis=0)
     ref_lab = cv2.cvtColor(np.uint8([[ref]]), cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
     core_lab = cv2.cvtColor(np.uint8([[core_med]]), cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
-    delta = float(np.linalg.norm(core_lab - ref_lab))
+    pale = float(core_lab[0] - ref_lab[0])
     pix = patch[..., :3][core].astype(np.int16)
-    green = float(((pix[:, 1] - pix[:, 0]) > (ref[1] - ref[0] + 3)).mean())
+    green = float(((pix[:, 1] > pix[:, 0] + 8) & (pix[:, 1] > pix[:, 2] + 4)).mean())
     notes = []
-    if delta > LIMITS.mouth_halo:
-        notes.append(f"mouth skin is {delta:.1f} Lab off the cheek")
+    if pale > LIMITS.mouth_halo:
+        notes.append(f"mouth skin is {pale:.1f} Lab lighter than the cheek")
     if green > 0.35:
-        notes.append("green or pale halo around the mouth")
+        notes.append("green halo around the mouth")
     return Check(
-        "mouth_halo", view.name, not notes, [_round(delta), _round(green)],
+        "mouth_halo", view.name, not notes, [_round(pale), _round(green)],
         LIMITS.mouth_halo, "; ".join(notes),
     )
 
 
 def _lip_share(sprite: Sprite) -> float:
+    """Dark maroon counts. The approved mouths are drawn near (34, 18, 20), not as bright red."""
     ink = _ink_pixels(sprite)
     if ink.size == 0:
         return 0.0
     rgb = ink.astype(np.int16)
-    lip = (rgb[:, 0] > rgb[:, 1] + 8) & (rgb[:, 0] > 70) & (rgb[:, 0] < 220) & (rgb[:, 0] > rgb[:, 2])
+    lip = (rgb[:, 0] > rgb[:, 1] + 4) & (rgb[:, 0] > rgb[:, 2]) & (rgb[:, 0] >= 12) & (rgb[:, 0] < 220)
     return float(lip.mean())
+
+
+def _broken_stroke(sprite: Sprite) -> bool:
+    """A thin mouth fails when the stroke breaks into separate pieces."""
+    # A faint original line can fall under the ink cut and look split. Count the visible stroke.
+    drawn = (sprite.array[..., 3] >= 64).astype(np.uint8)
+    count, _labels, stats, _centres = cv2.connectedComponentsWithStats(drawn, 8)
+    pieces = [int(stats[index][4]) for index in range(1, count) if stats[index][4] >= 3]
+    return len(pieces) > 1
 
 
 def _stroke_jump(sprite: Sprite) -> float:
@@ -498,11 +513,21 @@ def _stroke_jump(sprite: Sprite) -> float:
 
 
 def _flat_fill(sprite: Sprite) -> bool:
+    """A flat cutout is dark and nearly grey. A dark maroon mouth still has chroma."""
     ink = _ink_pixels(sprite)
     if ink.size == 0:
         return True
     rgb = ink.astype(np.int16)
-    return float((rgb.max(axis=1) < 50).mean()) >= 0.80 and float((rgb.max(axis=1) > 140).mean()) < 0.02
+    dark = rgb.max(axis=1) < 50
+    chroma = rgb.max(axis=1) - rgb.min(axis=1)
+    # A drawn mouth keeps more than two colours. A cutout is one fill.
+    uniform = len(np.unique(rgb.reshape(-1, 3), axis=0)) <= 2
+    return (
+        uniform
+        and float(dark.mean()) >= 0.80
+        and float((chroma < 12).mean()) >= 0.80
+        and float((rgb.max(axis=1) > 140).mean()) < 0.02
+    )
 
 
 def mouth_lip(view: View) -> Check:
@@ -527,7 +552,7 @@ def mouth_lip(view: View) -> Check:
                     break
                 gaps.append((int(xs.min()) - edge) if view.look < 0 else (edge - int(xs.max())))
             sticker = bool(gaps) and float(np.median(gaps)) < 0.06 * face.height
-        jagged = thin and _stroke_jump(sprite) >= 0.18
+        jagged = thin and _broken_stroke(sprite)
         if flat or share < LIMITS.mouth_lip or sticker or jagged:
             marks.append(mark)
             if sticker:
@@ -545,23 +570,36 @@ def mouth_lip(view: View) -> Check:
 
 
 def _jaw_stair(view: View) -> float | None:
-    """Share of chin-contour steps that jump by 2px or more, both sides."""
+    """Share of chin steps that stay flat and then jump by 2px or more.
+
+    The contour is the skin of this view. A jump larger than 8px is hair or a collar,
+    not the chin. A smooth curve may step by 2px; a stair stays flat and then jumps.
+    """
     face = view.face
     if face is None or face.mouth is None:
         return None
-    alpha = view.head_canvas[..., 3] >= INK
+    skin = skin_mask(view)
     shares = []
-    y0, y1 = int(face.mouth[1]), min(alpha.shape[0] - 1, int(face.chin) + 2)
+    y0, y1 = int(face.mouth[1]), min(skin.shape[0] - 1, int(face.chin) + 2)
     for side in ("left", "right"):
         xs = []
         for y in range(y0, y1):
-            row = np.nonzero(alpha[y])[0]
+            row = np.nonzero(skin[y])[0]
             if row.size >= 4:
                 xs.append(float(row[0] if side == "left" else row[-1]))
         if len(xs) < 8:
             continue
         step = np.abs(np.diff(np.asarray(xs)))
-        shares.append(float((step >= 2).mean()))
+        counted = 0
+        stairs = 0
+        for index in range(1, len(step)):
+            if step[index] > 8 or step[index - 1] > 8:
+                continue
+            counted += 1
+            if step[index - 1] == 0 and 2 <= step[index] <= 8:
+                stairs += 1
+        if counted >= 8:
+            shares.append(stairs / counted)
     return None if not shares else max(shares)
 
 

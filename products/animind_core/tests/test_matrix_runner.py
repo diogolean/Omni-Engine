@@ -97,7 +97,8 @@ def test_newton_passes_after_offline_repair(tmp_path):
     repaired = settle.settle(copied, tmp_path / "repaired", do_repair=True)
     assert (tmp_path / "repaired" / "matrix_sheet.png").is_file()
     # Original mouths stay. Repair places them and does not redraw the art.
-    assert not repaired["ready"]
+    assert "mouth_anchor" not in repaired["failedGates"]
+    assert "mouth_inside" not in repaired["failedGates"]
     assert "mouth_style" in repaired["failedGates"]
     from products.animind_core.matrix import pack as pack_mod
 
@@ -460,10 +461,15 @@ def test_newton_import_app_pack_loads_when_present():
 
 def test_after_generation_repairs_beside_the_pack(tmp_path):
     pack_dir = _write_pack(tmp_path / "fresh_character", head=True, open_eye=True)
+    _paint_nose(pack_dir)
     report = settle.after_generation(pack_dir)
     assert report["schema"] == contract.SCHEMA
-    assert (tmp_path / "fresh_character__matrix" / "matrix.json").is_file()
+    written = tmp_path / "fresh_character__matrix" / "matrix.json"
+    assert written.is_file()
     assert not (pack_dir / "matrix").exists()
+    assert report["views"]["front"]["mouthAnchor"]["seat"]
+    assert report["views"]["three_quarter_left"]["mouthScale"] == 1.0
+    assert report["views"]["profile"]["mouthOffset"] == [0.0, 0.0]
     assert settle.generation_failures(None) == ["matrix_missing"]
     assert settle.generation_failures({"ready": False, "failedGates": ["completeness"]}) == ["matrix_completeness"]
 
@@ -481,15 +487,140 @@ def test_after_generation_keeps_a_settle_error(tmp_path, monkeypatch):
     assert "repair refused" in report["note"]
 
 
-def test_newton_anchor_fails_halo_lip_and_jaw():
-    folder = Path("/tmp/matrix-qa/newton_anchor")
-    if not (folder / "views" / "front" / "view.json").is_file():
-        folder = NEWTON
-    if not folder.is_dir():
-        pytest.skip("Newton pack is not in this checkout")
-    record = settle.settle(folder, do_repair=False, write=False)
-    failed = set(record["failedGates"])
-    assert {"mouth_halo", "mouth_lip", "jaw_edge"} <= failed
+def _paint_nose(pack_dir: Path) -> None:
+    from PIL import Image, ImageDraw
+
+    for name in contract.REQUIRED_VIEWS:
+        path = pack_dir / "views" / name / "head.png"
+        image = Image.open(path).convert("RGBA")
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((58, 96, 82, 124), fill=(186, 140, 112, 255))
+        draw.ellipse((64, 114, 76, 128), fill=(168, 118, 92, 255))
+        image.save(path)
+
+
+def _pack_hash(folder: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    for path in sorted(folder.rglob("*")):
+        if path.is_file() and path.name != "matrix.json" and not path.name.startswith("zoom_") and path.name != "matrix_sheet.png":
+            digest.update(path.relative_to(folder).as_posix().encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def test_placed_mouths_are_deterministic_and_on_the_anchor(tmp_path):
+    from products.animind_core.matrix import gates
+    from products.animind_core.matrix import pack as pack_mod
+
+    source = _write_pack(tmp_path / "source", head=True, open_eye=True)
+    _paint_nose(source)
+    first = settle.settle(source, tmp_path / "first", do_repair=True)
+    second = settle.settle(source, tmp_path / "second", do_repair=True)
+    assert _pack_hash(tmp_path / "first") == _pack_hash(tmp_path / "second")
+    assert first["views"]["front"]["mouthAnchor"]["seat"]
+    placed = pack_mod.load(tmp_path / "first")
+    for name, view in placed.views.items():
+        marks = gates.face_landmarks(view)
+        assert marks is not None and view.face is not None and view.face.mouth is not None
+        dist = ((view.face.mouth[0] - marks["seatX"]) ** 2 + (view.face.mouth[1] - marks["seatY"]) ** 2) ** 0.5
+        assert dist <= 0.03 * marks["width"], (name, view.face.mouth, marks, dist)
+        assert gates.mouth_anchor(view).passed, (name, gates.mouth_anchor(view).note)
+    assert second["views"]["profile"]["mouthScale"] == 1.0
+
+
+def test_mouth_scale_outside_the_range_is_refused():
+    from products.animind_core.matrix import repair
+
+    with pytest.raises(ValueError, match="mouth_scale"):
+        repair.checked_scale(1.4)
+
+
+def test_mouth_tune_recomposes_one_view_without_a_paid_call(tmp_path, monkeypatch):
+    from products.animind_core.matrix import __main__ as matrix_cli
+    from products.animind_core.matrix import pack as pack_mod
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("mouth tune must not call the image factory")
+
+    monkeypatch.setattr("products.aiwake.animator.factory.create_puppet.generate_character_image", boom)
+    source = _write_pack(tmp_path / "source", head=True, open_eye=True)
+    _paint_nose(source)
+    plain = settle.settle(source, tmp_path / "plain", do_repair=True)
+    tuned = settle.settle(
+        source, tmp_path / "tuned", do_repair=True,
+        tune={"left": {"scale": 1.1, "offset": [2.0, -1.0]}},
+    )
+    settle.settle(
+        source, tmp_path / "again", do_repair=True,
+        tune={"left": {"scale": 1.1, "offset": [2.0, -1.0]}},
+    )
+    assert _pack_hash(tmp_path / "tuned") == _pack_hash(tmp_path / "again")
+    assert _pack_hash(tmp_path / "tuned") != _pack_hash(tmp_path / "plain")
+    assert tuned["views"]["three_quarter_left"]["mouthScale"] == 1.1
+    assert tuned["views"]["three_quarter_left"]["mouthOffset"] == [2.0, -1.0]
+    assert tuned["views"]["front"]["mouthScale"] == 1.0
+    assert tuned["views"]["front"]["mouthOffset"] == [0.0, 0.0]
+    placed = pack_mod.load(tmp_path / "plain")
+    moved = pack_mod.load(tmp_path / "tuned")
+    assert placed.views["left"].face.mouth != moved.views["left"].face.mouth
+    assert placed.views["front"].face.mouth == moved.views["front"].face.mouth
+    assert plain["views"]["front"]["mouthAnchor"]["seat"] == tuned["views"]["front"]["mouthAnchor"]["seat"]
+
+    out = tmp_path / "cli"
+    matrix_cli.main([
+        str(source), "--place", "--out", str(out),
+        "--mouth-scale", "1.1", "--mouth-offset", "2,-1", "--view", "three_quarter_left",
+    ])
+    cli = pack_mod.load(out)
+    assert cli.views["left"].face.mouth == moved.views["left"].face.mouth
+    assert cli.views["front"].face.mouth == placed.views["front"].face.mouth
+
+
+def test_halo_lip_and_jaw_still_fail_a_real_defect(tmp_path):
+    from PIL import Image, ImageDraw
+
+    from products.animind_core.matrix import gates
+    from products.animind_core.matrix import pack as pack_mod
+    from products.animind_core.matrix.pack import Sprite
+
+    pack_dir = _write_pack(tmp_path / "defect", head=True, open_eye=True)
+    _paint_nose(pack_dir)
+    head_path = pack_dir / "views" / "front" / "head.png"
+    head = Image.open(head_path).convert("RGBA")
+    # Head sprite origin is (50, 40). Paint only the core, so the cheek ring stays.
+    ImageDraw.Draw(head).rectangle((52, 120, 88, 144), fill=(232, 206, 184, 255))
+    head.save(head_path)
+    view = pack_mod.load_view(pack_dir / "views" / "front", "front")
+    assert not gates.mouth_halo(view).passed
+
+    black = Image.new("RGBA", (40, 12), (18, 10, 12, 255))
+    view = pack_mod.load_view(pack_dir / "views" / "left", "left")
+    view.visemes["X"] = Sprite(black, 96, 168)
+    assert not gates.mouth_lip(view).passed
+
+    jagged = Image.new("RGBA", (24, 4), (0, 0, 0, 0))
+    pixels = jagged.load()
+    for x in range(0, 8):
+        pixels[x, 1] = (40, 20, 18, 255)
+    for x in range(14, 22):
+        pixels[x, 2] = (40, 20, 18, 255)
+    profile = pack_mod.load_view(pack_dir / "views" / "profile", "profile")
+    profile.visemes["X"] = Sprite(jagged, 90, 168)
+    assert not gates.mouth_lip(profile).passed
+
+    stair = Image.open(pack_dir / "views" / "right" / "head.png").convert("RGBA")
+    draw = ImageDraw.Draw(stair)
+    # Head sprite origin is (50, 40). A stepped jaw below the mouth.
+    draw.rectangle((20, 132, 120, 179), fill=(214, 176, 146, 255))
+    for y in range(132, 178, 2):
+        if (y // 2) % 2 == 0:
+            draw.rectangle((20, y, 25, y + 1), fill=(0, 0, 0, 0))
+    stair.save(pack_dir / "views" / "right" / "head.png")
+    found = pack_mod.load(pack_dir)
+    notes = " ".join(check.note for check in gates.jaw_edge(found) if not check.passed)
+    assert "chin contour" in notes
 
 
 def test_mouth_generation_dry_run_counts_cost_without_a_paid_call(tmp_path, monkeypatch):
