@@ -1597,8 +1597,10 @@ def assemble(skin: Path, shots: dict[str, Path], boxes: dict[str, Box], url: Cal
         drawn = mouthset.draw_set(lw, cols, squeeze=1.0 if front else 0.85, open_cap={k: 0.95 * c * (face[3] - face[1]) for k, c in qa.OPEN_DRAWN.items()})
         from . import mouth_anchor as mouth_anchor_mod  # noqa: PLC0415
 
+        # An independent right shot is written as-is, unlike the mirrored left master.
+        side = "right" if view_name == "right" else "left"
         anchor = mouth_anchor_mod.place(
-            clean, face, boxes["left_eye"], boxes["right_eye"], view="front" if front else "left",
+            clean, face, boxes["left_eye"], boxes["right_eye"], view="front" if front else side,
         )
         placed = mouth_anchor_mod.seat(drawn, anchor)
         expressions = mouth_anchor_mod.seat(
