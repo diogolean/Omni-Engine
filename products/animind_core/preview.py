@@ -14,7 +14,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from . import scene, settings
+from . import objects, scene, settings
 
 _ACCENTS = ("hsl(218 75% 64%)", "hsl(275 67% 68%)", "hsl(163 61% 55%)", "hsl(30 80% 62%)")
 _CLASSICAL = (
@@ -117,8 +117,9 @@ def build_preview(body: dict[str, Any], base_url: str) -> dict[str, Any]:
     digest = hashlib.sha256(f"{name}\n{prompt}\n{kind}\n{index}".encode()).hexdigest()[:16]
     preview_id = f"preview_{digest}"
     path = settings.data_dir() / "previews" / f"{preview_id}.png"
-    if not path.is_file():
+    if not objects.restore(path):
         _png(int(digest[:8], 16), kind, path)
+        objects.push_file(path)
     return {
         "id": preview_id,
         "index": index,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -275,3 +276,36 @@ def test_owned_render_files_live_under_the_user_hash():
     digest = owner.accept_user("user_one")
     assert owner.job_rel(digest, "abc") == f"users/{digest}/jobs/abc"
     assert owner.job_rel(None, "abc") == "jobs/abc"
+
+
+def test_two_lines_with_the_same_words_keep_their_own_takes(tmp_path, monkeypatch):
+    """The template writer can repeat a sentence. Each copy has its own pace, so its own length."""
+    monkeypatch.setenv("ANIMIND_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANIMIND_FORCE_MOCK", "1")
+
+    def speak(_text, _pick, _mp3, clip, _max_s, rate=0):
+        pcm = np.zeros(int(render.SAMPLE_RATE * (2 - rate / 10)), dtype=np.int16)
+        render._write_pcm(clip, pcm)
+        return pcm, f"{rate:+d}%"
+
+    line = {"speaker": 0, "text": "It is the same sentence.", "maxS": 9.0, "kind": "paraphrase"}
+    monkeypatch.setattr(render, "_voice_line", speak)
+    monkeypatch.setattr(render, "line_visemes", lambda *_args: ([], "envelope"))
+    monkeypatch.setattr(render.scripts, "write", lambda *_args, **_kwargs: {
+        "lines": [line | {"rateAdj": 0}, line | {"rateAdj": 6}], "topic": "x", "writer": "template",
+    })
+    seen = {}
+
+    def stop(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("audio is ready")
+
+    monkeypatch.setattr(render.scene, "Scene", stop)
+    render._JOBS["sametext0001"] = {"id": "sametext0001", "status": "queued", "progress": 0.0, "_owner": None}
+    try:
+        render._run("sametext0001", {"characters": [{"id": "c1", "name": "Ada"}], "duration": 10}, "http://test")
+        assert render._JOBS["sametext0001"]["error"] == "audio is ready"
+    finally:
+        render._JOBS.pop("sametext0001", None)
+    assert [row["ttsRate"] for row in seen["script"]] == ["+0%", "+6%"]
+    assert [row["endMs"] - row["startMs"] for row in seen["script"]] == [2000, 1400]

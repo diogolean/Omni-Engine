@@ -15,7 +15,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import portrait, settings
+from . import objects, portrait, settings
 
 _USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _JOB_ID = re.compile(r"^[a-f0-9]{12}$")
@@ -290,7 +290,7 @@ def _read_owned(owner: str, job_id: str) -> dict[str, Any] | None:
     if not _USER_ID.fullmatch(owner) or not _JOB_ID.fullmatch(job_id or ""):
         return None
     path = settings.data_dir() / "users" / owner / "avatars" / job_id / "job.json"
-    if not path.is_file():
+    if not objects.restore(path):
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -381,3 +381,4 @@ def _save(job: dict[str, Any]) -> None:
     path = settings.data_dir() / "users" / job["_owner"] / "avatars" / job["id"] / "job.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(_public(job), ensure_ascii=False), encoding="utf-8")
+    objects.push_file(path)
