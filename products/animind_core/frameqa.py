@@ -10,6 +10,11 @@ When the trace carries ``speech`` spans (``{start, end, speaker}`` in seconds, o
 also fails a mouth that does not talk while its line is heard: the speaker's drawn mouth never changes
 shape, or its measured opening never reaches ``OPEN_MIN``; and a whole video with speech whose mouths
 never measure open at all (``maxOpen`` 0).
+
+It also fails an iris drawn outside its eye socket. A frame may carry ``eyes``, one row per drawn eye in
+output pixels like ``mouths``: ``{char, view, eye, socket: [[x, y], ...], irisR}``, where ``socket`` is the
+outline of the ``eye_socket`` layer. ``measure_eye`` then finds the iris in the decoded frame. Without those
+rows the check only has the rig-pixel ``humanEyes`` / ``eyes`` geometry of each face, and ``eyesMeasured`` is 0.
 """
 from __future__ import annotations
 
@@ -43,6 +48,19 @@ MIN_QA_REST_W = 28  # a side-view X upscaled a few times is narrower than this; 
 SPEECH_MIN_S = 0.4  # shorter voiced lines are not judged for a frozen mouth
 OPEN_MIN = 0.05  # measured cavity / mouth width that counts as a visibly open mouth
 MIN_MEASURED = 6  # measured frames of the speaker a line needs before its openness is judged
+# Share of an iris that may lie outside its socket. ``eye_control.fit_travel`` (and the web's eye-rig.ts)
+# keeps 75% inside, so the rest is the limit. Measured on the Einstein and stick rigs: 0.00 at rest, 0.20 at
+# the furthest single-axis gaze before clipping, 0.00 in the encoded frames of a correct render. The same
+# renders with the iris moved off the opening have a median between 0.50 and 1.00.
+IRIS_OUT_MAX = 0.25
+IRIS_ALPHA = 32  # layer alpha that counts as drawn, same as ``eye_control``
+NORM_IRIS_R = 16  # eye crops on the video are measured with the iris at this radius
+MIN_IRIS_R = 3.0  # px on the video; a smaller iris is a few blurred pixels after encoding
+IRIS_BLOB_MIN = 0.25  # x the iris disc; less than this is a lash, a wrinkle or a nostril
+IRIS_REACH = 2.5  # x the iris radius around the socket that is searched for an escaped iris
+EYE_DARK = 0.55  # x the sclera (inside) or the skin (outside), the ratio ``measure`` uses for a cavity
+EYE_BLANK = 0.8  # x the sclera; an open eye with nothing darker than this has no iris at all
+EYE_LUM_MIN = 32.0  # a sclera darker than this is a fade to black, not an eye that can be read
 BLINK_RATE_MIN = 8.0
 BLINK_RATE_MAX = 36.0
 
@@ -98,6 +116,127 @@ def measure(img: np.ndarray, box: Any, *, norm_w: int | None = None) -> dict[str
                 stacked += 1
     return {"cav": float(rows.sum()) / (x1 - x0), "blobs": 1 + stacked}
 
+
+
+def measure_eye(img: np.ndarray, socket: Any, iris_r: float) -> dict[str, float] | None:
+    """How far the iris of one open eye lies outside ``socket``, the opening's outline in px of ``img``.
+
+    ``out`` is the worst share of an iris-sized dark blob outside the opening, and is 1.0 when its centroid is
+    outside or when the opening is blank. Every blob is judged, not the one nearest the opening: a plate that
+    still has an iris painted in shows two when the moving one escapes. Thin lash and glasses lines are opened
+    away and a brow leaves through the crop edge. None when the eye cannot be read.
+    """
+    outline = np.asarray(socket, np.float64).reshape(-1, 2)
+    if len(outline) < 3 or iris_r < MIN_IRIS_R:
+        return None
+    reach = IRIS_REACH * iris_r
+    x0, y0 = (int(v) for v in np.floor(outline.min(axis=0) - reach))
+    x1, y1 = (int(v) for v in np.ceil(outline.max(axis=0) + reach) + 1)
+    if x0 < 0 or y0 < 0 or x1 > img.shape[1] or y1 > img.shape[0]:
+        return None
+    k = NORM_IRIS_R / iris_r
+    w, h = round((x1 - x0) * k), round((y1 - y0) * k)
+    crop = Image.fromarray(np.ascontiguousarray(img[y0:y1, x0:x1])).resize((w, h), Image.LANCZOS)
+    lum = np.asarray(crop).astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+    opening = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(opening, [np.round((outline - (x0, y0) + 0.5) * k).astype(np.int32)], 1)
+    rim = 2 * max(1, round(k)) + 1  # one video pixel of tolerance: chroma and scaling blur the edge
+    near = cv2.dilate(opening, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rim, rim))) > 0
+    if near.all():
+        return None
+    sclera, skin = float(np.percentile(lum[opening > 0], 80)), float(np.median(lum[~near]))
+    if sclera < EYE_LUM_MIN:
+        return None
+    dark = np.where(near, lum < EYE_DARK * sclera, lum < EYE_DARK * skin).astype(np.uint8)
+    pen = round(NORM_IRIS_R * 0.75) | 1
+    lines = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pen, pen))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, lines)
+    n, labels, stats, centres = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    disc = np.pi * NORM_IRIS_R ** 2
+    shares = []
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if x <= 0 or y <= 0 or x + bw >= w or y + bh >= h or area < IRIS_BLOB_MIN * disc:
+            continue
+        cx, cy = (int(round(v)) for v in centres[i])
+        # over one disc, so an escaped iris that touches the painted one is not diluted by it
+        share = float((~near[labels == i]).sum()) / min(area, disc)
+        shares.append(min(1.0, share) if near[cy, cx] else 1.0)
+    if shares:
+        return {"out": max(shares), "irises": len(shares)}
+    tinted = ((opening > 0) & (lum < EYE_BLANK * sclera)).astype(np.uint8)
+    if sclera >= skin and int(cv2.morphologyEx(tinted, cv2.MORPH_OPEN, lines).sum()) < IRIS_BLOB_MIN * disc:
+        return {"out": 1.0, "irises": 0}  # also how an iris lost on skin as dark as itself shows up
+    return None  # too pale, or merged with the hair or the lids: no verdict
+
+
+def iris_out_share(iris: Any, box: Any) -> float:
+    """Share of the iris disc (x, y, radius) outside an opening box; 1.0 when its centre is outside."""
+    x, y, r = (float(v) for v in iris)
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if not (x0 <= x <= x1 and y0 <= y <= y1):
+        return 1.0
+    if r <= 0:
+        return 0.0
+    grid = np.linspace(-r, r, 65)
+    dx, dy = np.meshgrid(grid, grid)
+    disc = dx ** 2 + dy ** 2 <= r ** 2
+    held = (x + dx >= x0) & (x + dx <= x1) & (y + dy >= y0) & (y + dy <= y1)
+    return float((disc & ~held).sum()) / float(disc.sum())
+
+
+def _iris_fault(who: str, out: float, missing: bool = False) -> str:
+    if missing:
+        return f"{who}: no iris in the socket of an open eye"
+    return f"{who}: iris outside the socket {out:.2f} > {IRIS_OUT_MAX:.2f}"
+
+
+def eye_geometry_check(trace: dict[str, Any]) -> tuple[list[tuple[int, str]], float]:
+    """Iris containment from the rig-pixel geometry the scene already logs. First bad frame per eye, worst share."""
+    bad: dict[str, tuple[int, str]] = {}
+    worst = 0.0
+    for i, frame in enumerate(trace.get("frames") or []):
+        for face in frame.get("faces") or []:
+            rows = []
+            human = face.get("humanEyes") or {}
+            if human.get("iris") and human.get("sclera"):
+                rows.append(("eye", human["iris"], human["sclera"]))
+            # a seated eye logs the rest iris as a point, so only its centre is judged
+            rows += [(f"eye {n}", (*eye["iris"][:2], 0), eye["lid"]) for n, eye in enumerate(face.get("eyes") or [])]
+            for name, iris, box in rows:
+                out = iris_out_share(iris, box)
+                worst = max(worst, out)
+                who = f"char {face['char']} {name}"
+                if out > IRIS_OUT_MAX and who not in bad:
+                    bad[who] = (i, _iris_fault(who, out))
+    return list(bad.values()), worst
+
+
+def rig_iris_out(view_dir: Path) -> float | None:
+    """Worst share of a resting iris outside the ``eye_socket`` layer of one saved view. None without both layers."""
+    try:
+        view = json.loads((view_dir / "view.json").read_text(encoding="utf-8"))
+        layers = {str(layer.get("name")): layer for layer in view.get("layers") or []}
+        canvas = (int(view["canvas"]["h"]), int(view["canvas"]["w"]))
+        masks = {}
+        for name in ("iris", "eye_socket"):
+            layer = layers[name]
+            with Image.open(view_dir / layer["url"]) as opened:
+                part = opened.convert("RGBA").getchannel("A")
+            part = part.resize((max(1, int(layer["w"])), max(1, int(layer["h"]))), Image.NEAREST)
+            placed = Image.new("L", canvas[::-1], 0)
+            placed.paste(part, (int(layer["x"]), int(layer["y"])))
+            masks[name] = np.asarray(placed) > IRIS_ALPHA
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    n, labels, _stats, centres = cv2.connectedComponentsWithStats(masks["iris"].astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return None
+    worst = 0.0
+    for i in range(1, n):
+        cx, cy = (int(round(v)) for v in centres[i])
+        worst = max(worst, float((~masks["eye_socket"][labels == i]).mean()) if masks["eye_socket"][cy, cx] else 1.0)
+    return worst
 
 
 def _frames(mp4: Path, w: int, h: int) -> Iterator[np.ndarray]:
@@ -383,12 +522,17 @@ def check(mp4: Path, trace: dict[str, Any]) -> dict[str, Any]:
             "badFrames": 1,
             "pass": False,
             "maxOpen": 0.0,
+            "eyesMeasured": 0,
+            "maxIrisOut": 0.0,
+            "eyeFaults": [],
             "examples": [(0, placed.get("note") or "features off the face")],
         }
     w, h = trace["size"]
     bad: list[tuple[int, str]] = []
     measured, worst = 0, 0.0
     opens: dict[int, dict[int, float]] = {}
+    eye_bad, iris_worst = eye_geometry_check(trace)
+    eyes_measured = 0
     for i, img in enumerate(_frames(mp4, w, h)):
         if i >= len(trace["frames"]):
             break
@@ -416,14 +560,28 @@ def check(mp4: Path, trace: dict[str, Any]) -> dict[str, Any]:
                 bad.append((i, f"{who}: open {r['cav']:.2f} vs drawn {ref['cav']:.2f}"))
             if r["blobs"] >= 2 and r["blobs"] > ref["blobs"]:
                 bad.append((i, f"{who}: {r['blobs']} stacked mouths vs drawn {ref['blobs']}"))
+        lids = {face["char"]: face.get("blink", "open") for face in f.get("faces") or []}
+        for eye in f.get("eyes") or []:
+            # a lowering lid hides part of the iris, and a dissolve shows two framings of it
+            if f["blur"] != 0 or f["takes"] > 1 or lids.get(eye["char"], "open") != "open":
+                continue
+            seen = measure_eye(img, eye["socket"], float(eye["irisR"]))
+            if seen is None:
+                continue
+            eyes_measured += 1
+            iris_worst = max(iris_worst, seen["out"])
+            if seen["out"] > IRIS_OUT_MAX:
+                who = f"char {eye['char']} {eye['view']} {eye['eye']} eye"
+                eye_bad.append((i, _iris_fault(who, seen["out"], missing=not seen["irises"])))
     speaking = [sp for sp in trace.get("speech") or [] if sp["end"] - sp["start"] >= SPEECH_MIN_S]
     if speaking and measured and worst <= 0.0:
         bad.append((0, f"maxOpen 0 over {measured} measured mouths although {len(speaking)} lines are voiced"))
     bad += speech_check(trace, opens)
     face_bad, face_report = facial_check(trace)
-    bad += face_bad
+    bad += face_bad + eye_bad
     return {"frames": len(trace["frames"]), "mouthsMeasured": measured, "badFrames": len({b[0] for b in bad}),
-            "pass": not bad, "maxOpen": round(worst, 3), "examples": bad[:12], **face_report}
+            "pass": not bad, "maxOpen": round(worst, 3), "eyesMeasured": eyes_measured,
+            "maxIrisOut": round(iris_worst, 3), "eyeFaults": eye_bad[:12], "examples": bad[:12], **face_report}
 
 
 if __name__ == "__main__":  # python -m products.animind_core.frameqa OUT.mp4 [frames.json]
