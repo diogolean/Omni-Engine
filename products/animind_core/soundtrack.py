@@ -22,7 +22,6 @@ import numpy as np
 
 RATE = 48000
 TARGET_LUFS = -14.0
-LUFS_SLACK = 0.7  # the limiter takes a little loudness back; past this the mix is encoded once more
 PEAK = 0.84  # -1.5 dBFS, room for what AAC adds between samples
 SEAM_S = 0.005  # each chapter's voice eases in and out this fast, so a cut waveform cannot click
 
@@ -39,7 +38,7 @@ MAX_BED_S = 900
 
 _HOP = RATE // 100
 _BLOCK = RATE * 10
-_LOUDNESS = re.compile(r"\bI:\s*(-?\d+(?:\.\d+)?) LUFS")
+_INTEGRATED = re.compile(r"\bI:\s*(-?\d+(?:\.\d+)?) LUFS")
 # A playlist or a concat script could make ffmpeg open other files or addresses.
 _ONLY_AUDIO = (
     "-protocol_whitelist", "file", "-format_whitelist", "wav,mp3,flac,ogg,aac,aiff,mov,mp4,m4a,matroska,webm",
@@ -173,10 +172,20 @@ def join(
     bed: Path | bool = False,
     progress: Callable[[float], None] = lambda _done: None,
 ) -> dict[str, Any]:
-    """Write ``clips`` as one MP4. ``bed`` is a music file, ``True`` for the synthesized one, or ``False``."""
+    """Write ``clips`` as one MP4. ``bed`` is a music file, ``True`` for the synthesized one, or ``False``.
+
+    ``progress`` is called every few seconds, also inside a step. An exception it raises stops the join.
+    """
     if not clips:
         raise ValueError("there is nothing to join")
     began = time.perf_counter()
+    reached_step = 0.0
+
+    def step(done: float | None = None) -> None:
+        nonlocal reached_step
+        reached_step = reached_step if done is None else done
+        progress(reached_step)
+
     looks = [_look(clip.video) for clip in clips]
     size = {(look["width"], look["height"], look["fps"]) for look in looks}
     if len(size) != 1:
@@ -198,21 +207,22 @@ def join(
                 start = round(Fraction(seen * RATE) / fps)
                 seen += frames[index]
                 _write_voice(clip.audio or clip.video, round(Fraction(seen * RATE) / fps) - start, sink)
-                progress(0.35 * (index + 1) / len(clips))
+                step(0.35 * (index + 1) / len(clips))
         voice = np.memmap(voice_file, dtype=np.int16, mode="r")
         timing["voiceS"] = time.perf_counter() - mark
 
         mark = time.perf_counter()
-        mix = _mixer(voice, bed, total, work)
-        measured = _master(mix, ["ebur128=framelog=verbose"], None)
-        progress(0.55)
-        gain = min(30.0, TARGET_LUFS - measured) if measured > -60 else 0.0
+        mix = _mixer(voice, bed, total, work, step)
+        reached, gain = _loudness(mix, None), 0.0
+        step(0.45)
+        if reached > -60:  # silence stays silence
+            gain = min(30.0, TARGET_LUFS - reached)
+            # The limiter takes some loudness back, so the gain is corrected once through it.
+            gain += TARGET_LUFS - _loudness(mix, gain)
+        step(0.55)
         track = work / "track.m4a"
-        reached = _encode_audio(mix, gain, track)
-        if measured > -60 and abs(TARGET_LUFS - reached) > LUFS_SLACK:
-            progress(0.7)
-            reached = _encode_audio(mix, gain + TARGET_LUFS - reached, track)
-        progress(0.85)
+        reached = _loudness(mix, gain, track)
+        step(0.85)
         timing["audioS"] = time.perf_counter() - mark
 
         mark = time.perf_counter()
@@ -237,7 +247,7 @@ def join(
         )
         timing["muxS"] = time.perf_counter() - mark
         joined.replace(out)
-    progress(1.0)
+    step(1.0)
     timing["totalS"] = time.perf_counter() - began
     return {
         "durationS": float(sum(frames) / fps), "frames": sum(frames),
@@ -277,7 +287,8 @@ def _write_voice(source: Path, samples: int, sink: Any) -> None:
     sink.write(bytes(2 * (samples - len(pcm))))
 
 
-def _mixer(voice: np.ndarray, bed: Path | bool, total: int, work: Path) -> Callable[[], Iterator[np.ndarray]]:
+def _mixer(voice: np.ndarray, bed: Path | bool, total: int, work: Path,
+           alive: Callable[[], None]) -> Callable[[], Iterator[np.ndarray]]:
     music, gain = None, np.zeros(1, dtype=np.float32)
     if bed:
         if bed is True:
@@ -302,19 +313,17 @@ def _mixer(voice: np.ndarray, bed: Path | bool, total: int, work: Path) -> Calla
             if music is not None:
                 at = (np.arange(start, start + count) - _HOP / 2) / _HOP
                 out += music.block(start, count) * np.interp(at, np.arange(len(gain)), gain).astype(np.float32)[:, None]
+            alive()
             yield out / 32768.0
 
     return blocks
 
 
-def _encode_audio(mix: Callable[[], Iterator[np.ndarray]], gain_db: float, out: Path) -> float:
-    return _master(mix, [
-        f"volume={gain_db:.3f}dB", f"alimiter=limit={PEAK}:level=0:attack=5:release=80", "ebur128=framelog=verbose",
-    ], out)
-
-
-def _master(mix: Callable[[], Iterator[np.ndarray]], filters: list[str], out: Path | None) -> float:
-    """Run the mix through ``filters``, optionally encode it, and return its integrated loudness."""
+def _loudness(mix: Callable[[], Iterator[np.ndarray]], gain_db: float | None, out: Path | None = None) -> float:
+    """Integrated loudness of the mix, raised by ``gain_db`` and limited. With ``out`` it is also encoded."""
+    filters = ["ebur128=framelog=verbose"]
+    if gain_db is not None:
+        filters[:0] = [f"volume={gain_db:.3f}dB", f"alimiter=limit={PEAK}:level=0:attack=5:release=80"]
     target = ["-f", "null", "-"] if out is None else ["-c:a", "aac", "-b:a", "192k", "-ar", str(RATE), str(out)]
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(
@@ -336,7 +345,7 @@ def _master(mix: Callable[[], Iterator[np.ndarray]], filters: list[str], out: Pa
                 proc.wait()
         log.seek(0)
         text = log.read().decode("utf-8", "ignore")
-    found = _LOUDNESS.findall(text)
+    found = _INTEGRATED.findall(text)
     if proc.returncode or not found:
         raise RuntimeError(f"ffmpeg could not master the audio: {text[-300:].strip()}")
     return float(found[-1]) if math.isfinite(float(found[-1])) else -70.0

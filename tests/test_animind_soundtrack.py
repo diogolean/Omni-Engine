@@ -93,7 +93,7 @@ def _loudness(path) -> float:
         ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vn", "-af", "ebur128=framelog=verbose", "-f", "null", "-"],
         capture_output=True, check=True, text=True,
     ).stderr
-    return float(soundtrack._LOUDNESS.findall(log)[-1])
+    return float(soundtrack._INTEGRATED.findall(log)[-1])
 
 
 @pytest.fixture(scope="module")
@@ -134,7 +134,8 @@ def test_picture_and_voice_stay_together_in_every_chapter(episode):
         chunks = near[: len(near) // 96 * 96].reshape(-1, 96)
         loud = np.sqrt((chunks ** 2).mean(axis=1))
         heard = start - 0.2 + np.argmax(loud > 0.4 * loud.max()) * 96 / 48000
-        assert abs(heard - frame / FPS) < 0.04, f"voice at {heard:.3f}s, picture at {frame / FPS:.3f}s"
+        # Tighter than one frame: a picture that starts a frame late would still pass at 40 ms.
+        assert abs(heard - frame / FPS) < 0.015, f"voice at {heard:.3f}s, picture at {frame / FPS:.3f}s"
 
 
 def test_the_bed_stays_under_the_voice_and_rises_in_the_gaps(episode):
@@ -180,6 +181,21 @@ def test_a_voice_cut_mid_wave_does_not_click_at_the_seam(tmp_path):
     inside = np.abs(np.diff(sound[24000:48000])).max()
     for seam in (37 / FPS, 74 / FPS):
         assert np.abs(np.diff(sound[int((seam - 0.02) * 48000):int((seam + 0.02) * 48000)])).max() < 1.5 * inside
+
+
+def test_a_join_can_be_stopped_in_the_middle_of_a_step(tmp_path):
+    clip = _chapter(tmp_path, "c", 24 * 15, [(6, 300)])
+    calls = []
+
+    def stop(done):
+        calls.append(done)
+        if calls.count(done) > 1:
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        soundtrack.join([clip, clip], tmp_path / "out.mp4", progress=stop)
+    assert not (tmp_path / "out.mp4").exists()
+    assert not list(tmp_path.glob("animind_join_*"))
 
 
 def test_the_own_track_is_used_when_there_is_no_separate_voice(tmp_path):
