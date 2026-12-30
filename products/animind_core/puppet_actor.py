@@ -37,9 +37,8 @@ _PAD = 24  # canvas px around the head parts, so a posed brow is never cut by th
 _ALPHA = 32  # layer alpha that counts as drawn, as on the site
 GAZE_TRAVEL = (8, 4)
 
-TURN_S = 0.42  # one turn, half before the view changes and half after
+MORPH_S = 0.55  # half of a view change: the silhouette walks across the closed-eye frames
 LEAD_S = 0.34  # the eyes leave first
-SHUT_S, LID_S = 0.055, 0.13  # a turn is made on a blink
 EASE_S = 0.35  # brows, from one line's mood to the next
 MAX_RAISE = 0.34  # of the brow's own height
 BROW_CLEAR = 2  # canvas px kept between a brow and the eye opening
@@ -75,6 +74,8 @@ class Pose:
     dy: float = 0.0
     breath: float = 0.0
     turn: float = 0.0
+    blend_to: str = ""  # the view this frame is walking toward, empty when the view is held
+    blend: float = 0.0  # 0 = ``view``, 1 = ``blend_to``
 
 
 # ------------------------------------------------------------------ files
@@ -468,6 +469,13 @@ class Actor:
         One resample from the art to the stage, at sub-pixel positions. Also returns where the
         head and the mouth landed.
         """
+        if pose.blend_to and 0.0 < pose.blend < 1.0 and pose.blend_to in self.views:
+            return self._draw_blend(pose, scale, origin, size)
+        return self._draw_view(pose, scale, origin, size)
+
+    def _draw_view(
+        self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
+    ) -> tuple[Image.Image, dict[str, Any]]:
         view = self.views[pose.view]
         body_m, head_m = self._matrices(view, pose)
         place = np.array([[scale, 0, origin[0]], [0, scale, origin[1]], [0, 0, 1]], np.float64)
@@ -491,6 +499,26 @@ class Actor:
         }
         return _straight(_over(body, head)), info
 
+    def _draw_blend(
+        self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
+    ) -> tuple[Image.Image, dict[str, Any]]:
+        """Walk the silhouette from ``pose.view`` to ``pose.blend_to`` and crossfade the paint."""
+        held = Pose(
+            view=pose.view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
+            breath=pose.breath,
+        )
+        incoming = Pose(
+            view=pose.blend_to, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
+            breath=pose.breath,
+        )
+        start, info_a = self._draw_view(held, scale, origin, size)
+        end, info_b = self._draw_view(incoming, scale, origin, size)
+        mixed = _morph(np.asarray(start), np.asarray(end), pose.blend)
+        info = info_b if pose.blend >= 0.5 else info_a
+        return Image.fromarray(mixed, "RGBA"), info
+
     def _turn_grid(
         self, view: ActorView, turn: float, scale: float, origin: tuple[float, float], size: tuple[int, int],
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -499,7 +527,8 @@ class Actor:
         ys = (np.arange(size[1], dtype=np.float32) - origin[1]) / scale
         fit = view.fit
         hx0, _y, hx1, _y1 = self.head_box(view.name)
-        bx0, bx1 = (v * fit[0] + fit[1] for v in view.body_x)
+        fitted_x = view.pivot[0] * fit[0] + fit[1]
+        bx0, bx1 = (fitted_x + (v * fit[0] + fit[1] - fitted_x) * view.body_sx for v in view.body_x)
 
         def bulge(a: float, b: float) -> np.ndarray:
             u = np.clip((xs - (a + b) / 2) / max(1.0, (b - a) / 2), -1, 1)
@@ -510,6 +539,68 @@ class Actor:
         down = (down * down * (3 - 2 * down))[:, None]
         shift = turn * (bulge(hx0, hx1)[None, :] * (1 - down) + 0.6 * bulge(bx0, bx1)[None, :] * down)
         return (xs[None, :] - shift).astype(np.float32), np.broadcast_to(ys[:, None], shift.shape).astype(np.float32)
+
+
+def _edges(alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Left and right silhouette edge of each row. A row with no ink is NaN."""
+    ink = alpha > _ALPHA
+    present = ink.any(axis=1)
+    left = np.argmax(ink, axis=1).astype(np.float32)
+    right = (ink.shape[1] - 1 - np.argmax(ink[:, ::-1], axis=1)).astype(np.float32)
+    left[~present] = np.nan
+    right[~present] = np.nan
+    return left, right
+
+
+def _filled(edge: np.ndarray) -> np.ndarray:
+    """Carry the nearest inked edge across empty rows. The inked rows stay where they were drawn."""
+    good = np.flatnonzero(~np.isnan(edge))
+    out = edge.copy()
+    if good.size == 0:
+        return np.zeros_like(edge)
+    out[: good[0]] = edge[good[0]]
+    out[good[-1] + 1 :] = edge[good[-1]]
+    missing = np.isnan(out)
+    if missing.any():
+        index = np.arange(len(out))
+        out[missing] = np.interp(index[missing], index[~missing], out[~missing])
+    return out.astype(np.float32)
+
+
+def _warp_outline(image: np.ndarray, src_l: np.ndarray, src_r: np.ndarray, dst_l: np.ndarray, dst_r: np.ndarray) -> np.ndarray:
+    """Stretch each row so its silhouette lands on the destination edges."""
+    height, width = image.shape[:2]
+    xs = np.arange(width, dtype=np.float32)
+    map_x = np.empty((height, width), np.float32)
+    span_s = np.maximum(1.0, src_r - src_l)
+    span_d = np.maximum(1.0, dst_r - dst_l)
+    for y in range(height):
+        map_x[y] = src_l[y] + (xs - dst_l[y]) * (span_s[y] / span_d[y])
+    map_y = np.repeat(np.arange(height, dtype=np.float32)[:, None], width, axis=1)
+    return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+
+
+def _morph(start: np.ndarray, end: np.ndarray, blend: float) -> np.ndarray:
+    """One in-between: both views warped to the blended outline, then crossfaded.
+
+    Alpha takes the stronger of the two, so the outline follows the warp instead of
+    thinning out in the middle of the fade.
+    """
+    start_l, start_r = _filled(_edges(start[..., 3])[0]), _filled(_edges(start[..., 3])[1])
+    end_l, end_r = _filled(_edges(end[..., 3])[0]), _filled(_edges(end[..., 3])[1])
+    left = start_l * (1.0 - blend) + end_l * blend
+    right = start_r * (1.0 - blend) + end_r * blend
+    warped_a = _warp_outline(start, start_l, start_r, left, right)
+    warped_b = _warp_outline(end, end_l, end_r, left, right)
+    alpha_a = warped_a[..., 3].astype(np.float32)
+    alpha_b = warped_b[..., 3].astype(np.float32)
+    weight = alpha_a * (1.0 - blend) + alpha_b * blend
+    out = np.zeros_like(start)
+    out[..., 3] = np.maximum(alpha_a, alpha_b).astype(np.uint8)
+    for channel in range(3):
+        colour = warped_a[..., channel] * alpha_a * (1.0 - blend) + warped_b[..., channel] * alpha_b * blend
+        out[..., channel] = np.where(weight > 1.0, colour / np.maximum(weight, 1.0), 0).astype(np.uint8)
+    return out
 
 
 def _remap(image: np.ndarray, matrix: np.ndarray, grid: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
@@ -558,7 +649,7 @@ def view_plan(
         elif wanted != plan[-1][1]:
             start = line["startMs"] / 1000
             gap = max(0.0, start - script[i - 1]["endMs"] / 1000)
-            plan.append((max(start - min(gap / 2, TURN_S / 2), plan[-1][0] + 2 * TURN_S), wanted))
+            plan.append((max(start - min(gap / 2, MORPH_S / 2), plan[-1][0] + 2 * MORPH_S), wanted))
     return plan or [(0.0, available_view("front", available))]
 
 
@@ -584,7 +675,7 @@ class Performance:
         self.moves = self._moves()
 
     def _near_turn(self, start: float, end: float) -> bool:
-        return any(start < at + TURN_S and end > at - TURN_S for at, _a, _b in self.turns)
+        return any(start < at + MORPH_S and end > at - MORPH_S for at, _a, _b in self.turns)
 
     def _moves(self) -> list[tuple[float, float, float, float, float]]:
         """(start, length, degrees, nod px, brow raise): one lean per line and a nod where it lands."""
@@ -603,13 +694,13 @@ class Performance:
         return next(view for at, view in reversed(self.plan) if at <= max(t, 0.0))
 
     def _turning(self, t: float) -> tuple[float, str, str] | None:
-        return next(((at, a, b) for at, a, b in self.turns if abs(t - at) < TURN_S), None)
+        return next(((at, a, b) for at, a, b in self.turns if abs(t - at) < MORPH_S), None)
 
     def _lids(self, t: float) -> str:
         turn = self._turning(t)
         if turn is not None:
             off = abs(t - turn[0])
-            return "closed" if off <= SHUT_S else "half" if off <= LID_S else "open"
+            return "closed" if off <= MORPH_S - 0.05 else "half"
         return eyes.blink(t, 7 + self.idx * 13)
 
     def _gaze(self, t: float, view: str) -> tuple[float, float]:
@@ -662,19 +753,22 @@ class Performance:
     def pose(self, t: float, viseme: str = "X") -> Pose:
         view = self.view_at(t)
         turn = self._turning(t)
-        slide = 0.0
-        if turn is not None and abs(t - turn[0]) < TURN_S / 2:
+        blend_to, blend = "", 0.0
+        if turn is not None:
             at, old, new = turn
-            done = look.ease((t - at) / TURN_S + 0.5)
-            way = self.actor.look_x(new) - self.actor.look_x(old)
-            slide = way * done if view == old else -way * (1 - done)
+            blend = look.ease((t - (at - MORPH_S)) / (2 * MORPH_S))
+            if 0.0 < blend < 1.0:
+                view, blend_to = old, new
+            else:
+                blend = 0.0
         rot = 0.10 * math.sin(0.7 * t + self.idx)
         dy = 0.0
         for start, length, degrees, nod, _raise in self.moves:
             k = _swell(t, start, length)
             rot, dy = rot + degrees * k, dy + nod * k
+        shown = blend_to if blend >= 0.5 else view
         return Pose(
-            view=view, lids=self._lids(t), gaze=self._gaze(t, view), viseme=viseme,
-            expression=self._expression(t, view), brows=self._brows(t), rot=rot, dy=dy,
-            breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx), turn=slide,
+            view=view, lids=self._lids(t), gaze=self._gaze(t, shown), viseme=viseme,
+            expression=self._expression(t, shown), brows=self._brows(t), rot=rot, dy=dy,
+            breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx), blend_to=blend_to, blend=blend,
         )
