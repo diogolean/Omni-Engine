@@ -1,32 +1,47 @@
-"""Hosted BiRefNet matte adapters for Animind CORE.
+"""Matte backends for Animind CORE.
 
 ``ANIMIND_MATTE_PROVIDER`` selects the backend:
 
 - ``local`` (default): in-process / isolated rembg BiRefNet, same as before.
 - ``fal``: ``POST https://fal.run/fal-ai/birefnet`` with ``FAL_KEY``.
 - ``replicate``: Replicate ``men1scus/birefnet`` with ``REPLICATE_API_TOKEN``.
+- ``chroma``: free key on the flat magenta backdrop every rig prompt asks for.
+- ``auto``: the first hosted provider with a key and a published price, else
+  ``chroma``. A hosted call that fails also falls back to ``chroma``. It never
+  picks ``local``.
 
 Hosted calls use standard HTTP, a strict timeout, and the fail-closed spend
-guard. A missing key is a named error. There is no chroma fallback and no
-silent switch back to the 16 GiB local worker.
+guard. A missing key is a named error. Only ``auto`` falls back; a provider
+named explicitly never switches to another one.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
+import json
+import logging
 import os
 import time
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
-PROVIDERS = ("fal", "replicate", "local")
+from .spend.prices import lookup
+
+_LOG = logging.getLogger("animind_core")
+PROVIDERS = ("fal", "replicate", "local", "chroma", "auto")
+# A bust on a clean key fills roughly half the frame. Outside this share the
+# backdrop was not flat, or the key ate the character.
+CHROMA_COVERAGE = (0.10, 0.92)
 FAL_ENDPOINT = "https://fal.run/fal-ai/birefnet"
 FAL_MODEL = "fal-ai/birefnet"
 REPLICATE_PREDICTIONS = "https://api.replicate.com/v1/predictions"
 REPLICATE_MODEL = "men1scus/birefnet"
 # Pinned version from the official Replicate model page for men1scus/birefnet.
 REPLICATE_VERSION = "f74986db0355b58403ed20963af156525e2891ea3c2d499bfbfb2a28cd87c5d7"
+_HOSTED = {"fal": ("FAL_KEY", FAL_MODEL), "replicate": ("REPLICATE_API_TOKEN", REPLICATE_MODEL)}
 _DEFAULT_TIMEOUT_S = 180.0
 _POLL_S = 0.4
 
@@ -38,8 +53,35 @@ class MatteError(RuntimeError):
 def provider_name() -> str:
     raw = (os.getenv("ANIMIND_MATTE_PROVIDER") or "local").strip().lower()
     if raw not in PROVIDERS:
-        raise MatteError("ANIMIND_MATTE_PROVIDER must be fal, replicate, or local")
+        raise MatteError("ANIMIND_MATTE_PROVIDER must be fal, replicate, local, chroma, or auto")
     return raw
+
+
+def describe() -> dict[str, Any]:
+    """Requested and active backend for ``/v1/health``. Names settings, never values."""
+    try:
+        requested = provider_name()
+    except MatteError as exc:
+        return {"requested": "invalid", "active": None, "paid": False, "reason": str(exc)}
+    if requested != "auto":
+        missing = _missing(requested)
+        return {
+            "requested": requested, "active": None if missing else requested,
+            "paid": requested in _HOSTED, "reason": f"{missing} is not set" if missing else None,
+        }
+    reasons = []
+    for name, (_key, model) in _HOSTED.items():
+        missing = _missing(name)
+        if missing is None and lookup(name, model) is not None:
+            return {"requested": "auto", "active": name, "paid": True, "reason": None}
+        reasons.append(f"{missing} is not set" if missing else f"no published price for {model}")
+    return {"requested": "auto", "active": "chroma", "paid": False, "reason": "; ".join(reasons)}
+
+
+def _missing(provider: str) -> str | None:
+    """Name of the unset secret a hosted provider needs."""
+    key = _HOSTED.get(provider, (None, None))[0]
+    return key if key and not (os.getenv(key) or "").strip() else None
 
 
 def timeout_s() -> float:
@@ -60,7 +102,67 @@ def open_matte() -> Any:
         from .rig import BiRefNetMatte  # noqa: PLC0415
 
         return BiRefNetMatte()
+    if name == "chroma":
+        return ChromaMatte()
+    if name == "auto":
+        active = describe()["active"]
+        return AutoMatte(active) if active in _HOSTED else ChromaMatte()
     return HostedMatte(name)
+
+
+class ChromaMatte:
+    """Local key on the flat backdrop. No model, no network, no cost."""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        from animation.parametric.factory.rigger import chroma_key_cutout  # noqa: PLC0415
+
+        from .spend.guard import note_unbilled  # noqa: PLC0415
+
+        note_unbilled(provider="local", model="chroma-key", operation="matte", reason="local")
+        cut = chroma_key_cutout(image)
+        coverage = float((np.asarray(cut.getchannel("A")) > 127).mean())
+        low, high = CHROMA_COVERAGE
+        if not low <= coverage <= high:
+            self.warnings.append(f"chroma key kept {coverage:.0%} of the frame")
+        return cut
+
+    def report(self) -> dict[str, Any]:
+        return {"provider": "chroma", "warnings": list(self.warnings)}
+
+    def close(self) -> None:
+        return None
+
+
+class AutoMatte:
+    """Hosted BiRefNet that keeps the character when the provider does not answer."""
+
+    def __init__(self, provider: str) -> None:
+        self.hosted = HostedMatte(provider)
+        self.chroma: ChromaMatte | None = None
+        self.reason = ""
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        from .spend.guard import SpendDenied  # noqa: PLC0415
+
+        if self.chroma is None:
+            try:
+                return self.hosted(image)
+            except (MatteError, SpendDenied) as exc:
+                self.reason = f"{self.hosted.provider}: {exc}"
+                _LOG.warning("hosted matte failed (%s); using the chroma key", self.reason)
+                self.chroma = ChromaMatte()
+        return self.chroma(image)
+
+    def report(self) -> dict[str, Any]:
+        if self.chroma is None:
+            return self.hosted.report()
+        return self.chroma.report() | {"fallbackFrom": self.reason}
+
+    def close(self) -> None:
+        return None
 
 
 class HostedMatte:
@@ -68,17 +170,22 @@ class HostedMatte:
 
     def __init__(self, provider: str) -> None:
         if provider not in {"fal", "replicate"}:
-            raise MatteError("ANIMIND_MATTE_PROVIDER must be fal, replicate, or local")
+            raise MatteError("a hosted matte is fal or replicate")
         self.provider = provider
+        self._cuts: dict[str, Image.Image] = {}
         self._require_key()
 
     def __call__(self, image: Image.Image) -> Image.Image:
         png = _png_bytes(image)
-        if self.provider == "fal":
-            cut = _fal_cut(png)
-        else:
-            cut = _replicate_cut(png)
-        return cut.convert("RGBA")
+        # A QA retry cuts the same picture again. It is not a second paid call.
+        digest = hashlib.sha256(png).hexdigest()
+        if digest not in self._cuts:
+            cut = _fal_cut(png) if self.provider == "fal" else _replicate_cut(png)
+            self._cuts[digest] = cut.convert("RGBA")
+        return self._cuts[digest].copy()
+
+    def report(self) -> dict[str, Any]:
+        return {"provider": self.provider, "warnings": []}
 
     def close(self) -> None:
         return None
@@ -215,7 +322,12 @@ def _guarded_json(
 
     from .spend.guard import billable  # noqa: PLC0415
 
-    with billable(provider=provider, model=model, operation="matte", images=1) as attempt:
+    # The ledger tells attempts apart by prompt. Without one, the second view of a
+    # character would look like a replay of the first and be refused.
+    picture = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    with billable(
+        provider=provider, model=model, operation="matte", prompt=f"image-sha256:{picture}", images=1,
+    ) as attempt:
         limit = attempt.timeout(timeout)
         attempt.mark_sent()
         try:

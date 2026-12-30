@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from products.animind_core import assemble_body, hosted_matte, rig
 from products.animind_core.spend.guard import SpendDenied
@@ -54,8 +54,8 @@ def test_default_provider_is_local(monkeypatch):
 
 
 def test_unknown_provider_is_rejected(monkeypatch):
-    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "chroma")
-    with pytest.raises(hosted_matte.MatteError, match="fal, replicate, or local"):
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "rembg")
+    with pytest.raises(hosted_matte.MatteError, match="fal, replicate, local, chroma, or auto"):
         hosted_matte.provider_name()
 
 
@@ -250,3 +250,93 @@ def test_timeout_must_be_positive(monkeypatch):
     monkeypatch.setenv("ANIMIND_MATTE_TIMEOUT_S", "0")
     with pytest.raises(hosted_matte.MatteError, match="must be positive"):
         hosted_matte.timeout_s()
+
+
+PRICED = """{"version": "t1", "entries": [{"provider": "fal", "model": "fal-ai/birefnet", "unit": "image",
+ "microUsd": 5000, "source": "test", "sourceDate": "2026-12-30"}]}"""
+
+
+@pytest.fixture()
+def bust() -> Image.Image:
+    image = Image.new("RGB", (200, 250), (255, 0, 255))
+    ImageDraw.Draw(image).ellipse((50, 40, 150, 210), fill=(240, 200, 160))
+    return image
+
+
+@pytest.fixture()
+def auto(monkeypatch):
+    for name in ("FAL_KEY", "REPLICATE_API_TOKEN", "ANIMIND_PRICE_TABLE_JSON", "ANIMIND_GENERATION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "auto")
+
+
+def test_auto_without_a_hosted_key_cuts_the_backdrop_for_free(auto, bust):
+    assert hosted_matte.describe() == {
+        "requested": "auto", "active": "chroma", "paid": False,
+        "reason": "FAL_KEY is not set; REPLICATE_API_TOKEN is not set",
+    }
+    matte = hosted_matte.open_matte()
+    cut = matte(bust)
+    assert cut.getpixel((2, 2))[3] == 0
+    assert cut.getpixel((100, 120)) == (240, 200, 160, 255)
+    assert matte.report() == {"provider": "chroma", "warnings": []}
+
+
+def test_chroma_says_when_the_backdrop_was_not_flat(auto):
+    noise = Image.effect_noise((200, 250), 120).convert("RGB")
+    matte = hosted_matte.open_matte()
+    matte(noise)
+    assert matte.report()["warnings"]
+
+
+def test_auto_needs_a_published_price_as_well_as_the_key(auto, monkeypatch):
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    assert hosted_matte.describe()["active"] == "chroma"
+    assert "no published price for fal-ai/birefnet" in hosted_matte.describe()["reason"]
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
+    assert hosted_matte.describe() == {"requested": "auto", "active": "fal", "paid": True, "reason": None}
+
+
+def test_auto_keeps_the_character_when_the_provider_fails(auto, monkeypatch, bust):
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
+    calls = []
+    monkeypatch.setattr(httpx, "post", lambda *_a, **_k: calls.append(1) or _Response(status_code=500, payload={}))
+    matte = hosted_matte.open_matte()
+    assert matte(bust).getpixel((2, 2))[3] == 0
+    matte(bust)
+    assert len(calls) == 1, "a provider that failed is not asked again for this character"
+    assert matte.report()["provider"] == "chroma"
+    assert "HTTP 500" in matte.report()["fallbackFrom"]
+
+
+def test_health_names_a_missing_secret_without_failing(monkeypatch):
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "fal")
+    monkeypatch.delenv("FAL_KEY", raising=False)
+    assert hosted_matte.describe() == {
+        "requested": "fal", "active": None, "paid": True, "reason": "FAL_KEY is not set",
+    }
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "nope")
+    assert hosted_matte.describe()["requested"] == "invalid"
+
+
+def test_each_view_is_one_paid_cut_and_a_repeat_is_free(monkeypatch, tmp_path, bust, plate):
+    from products.animind_core.spend import ledger
+    from products.animind_core.spend.guard import frame_scope, open_frame
+    from products.animind_core.tests.test_spend_guard import _limits
+
+    _limits(monkeypatch, "public", ANIMIND_SPEND_LEDGER="sqlite")
+    monkeypatch.delenv("ANIMIND_SPEND_DATABASE_URL")
+    monkeypatch.setenv("ANIMIND_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
+    calls = []
+    monkeypatch.setattr(
+        httpx, "post", lambda *_a, **_k: calls.append(1) or _Response(payload={"image": {"url": _data_uri(_png())}}),
+    )
+    with frame_scope(open_frame(user_ref="u", role="user", request="req_views", origin="test")):
+        matte = hosted_matte.HostedMatte("fal")
+        for view in (bust, plate, bust):
+            matte(view)
+    assert len(calls) == 2
+    assert ledger.holds()["global"]["settled"] == 2

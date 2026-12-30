@@ -13,6 +13,8 @@ CALLS = {
     "remove_background",
     "birefnet_cutout",
 }
+# The service calling its own job route. No provider is on the other side.
+SELF_CALLS = {("serverless.py", "dispatch")}
 GUARDS = {"billable", "admit_unpriced", "note_unbilled"}
 
 
@@ -53,6 +55,6 @@ def _unguarded(path: Path, node: ast.AST) -> list[str]:
             calls.append(name)
         if short in GUARDS:
             guarded = True
-    if calls and not guarded:
+    if calls and not guarded and (path.name, getattr(node, "name", "")) not in SELF_CALLS:
         return [f"{path}:{getattr(node, 'name', '?')}:{','.join(calls)}"]
     return []
