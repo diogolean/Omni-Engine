@@ -53,5 +53,6 @@ def test_other_errors_still_fail_loudly(client, monkeypatch):
         raise RuntimeError("matte crashed")
 
     monkeypatch.setattr(rig, "build_rig", boom)
-    with pytest.raises(RuntimeError, match="matte crashed"):
-        _post(client)
+    response = _post(client)
+    assert response.status_code == 500
+    assert response.json() == {"detail": "avatar_build:create_character:RuntimeError"}

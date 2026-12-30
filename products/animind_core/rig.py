@@ -116,6 +116,7 @@ def detect_features(image_path: Path) -> dict[str, Box]:
         make_guarded_gemini_client,
     )
 
+    from .image_models import ledger_cap  # noqa: PLC0415
     from .spend.guard import billable  # noqa: PLC0415
 
     with Image.open(image_path) as im:
@@ -127,7 +128,7 @@ def detect_features(image_path: Path) -> dict[str, Box]:
         model=DETECT_MODEL,
         operation="detect_features",
         prompt=prompt_ref,
-    ) as attempt:
+    ) as attempt, ledger_cap():
         attempt.mark_sent()
         response = guarded_generate_content(
             client,
@@ -184,6 +185,7 @@ def _paid_image(prompt: str, destination: Path, **kwargs: Any) -> str:
     """Gemini image call. The guard runs before the factory, and records null when unpriced."""
     from products.aiwake.animator.factory.create_puppet import generate_character_image  # noqa: PLC0415
 
+    from .image_models import ledger_cap  # noqa: PLC0415
     from .spend.guard import billable  # noqa: PLC0415
 
     # Several views share one edit prompt. The picture being edited is part of the call's
@@ -193,7 +195,7 @@ def _paid_image(prompt: str, destination: Path, **kwargs: Any) -> str:
     with billable(
         provider="google", model="gemini-2.5-flash-image", operation="image",
         prompt=f"{prompt}\nreference-sha256:{edited}", images=1,
-    ) as attempt:
+    ) as attempt, ledger_cap():
         attempt.mark_sent()
 
         def observe(usage: Any) -> None:
@@ -1597,8 +1599,10 @@ def assemble(skin: Path, shots: dict[str, Path], boxes: dict[str, Box], url: Cal
         drawn = mouthset.draw_set(lw, cols, squeeze=1.0 if front else 0.85, open_cap={k: 0.95 * c * (face[3] - face[1]) for k, c in qa.OPEN_DRAWN.items()})
         from . import mouth_anchor as mouth_anchor_mod  # noqa: PLC0415
 
+        # An independent right shot is written as-is, unlike the mirrored left master.
+        side = "right" if view_name == "right" else "left"
         anchor = mouth_anchor_mod.place(
-            clean, face, boxes["left_eye"], boxes["right_eye"], view="front" if front else "left",
+            clean, face, boxes["left_eye"], boxes["right_eye"], view="front" if front else side,
         )
         placed = mouth_anchor_mod.seat(drawn, anchor)
         expressions = mouth_anchor_mod.seat(
@@ -1848,8 +1852,9 @@ def reset_budget() -> None:
     """Each character is its own budget unit (like one reel in the engine).
 
     The per-reel cap (``REEL_REEL_BUDGET_USD``, default $0.05) and the Google
-    run cap still apply inside one character: with the defaults only the base
-    shot fits and the mouth shots fall back to warps of the closed mouth.
+    run cap still apply inside one character outside a ledger request: with the
+    defaults only the base shot fits and the mouth shots fall back to warps of
+    the closed mouth. In a request the spend ledger's caps apply instead.
     """
     from production.cost import spend_ledger  # noqa: PLC0415
     from production.cost.google_guardrail import reset_google_cost_tracker  # noqa: PLC0415

@@ -339,6 +339,7 @@ def _replicate_cut(png: bytes) -> Image.Image:
 def _gemini_cut(image: Image.Image) -> Image.Image:
     from products.aiwake.animator.factory.create_puppet import generate_character_image  # noqa: PLC0415
 
+    from .image_models import ledger_cap  # noqa: PLC0415
     from .spend.guard import billable  # noqa: PLC0415
 
     source = image.convert("RGB")
@@ -349,7 +350,7 @@ def _gemini_cut(image: Image.Image) -> Image.Image:
         with billable(
             provider="google", model=GEMINI_MODEL, operation="matte",
             prompt=f"{GEMINI_SEGMENT_PROMPT}\nimage-sha256:{picture}", images=1,
-        ) as attempt:
+        ) as attempt, ledger_cap():
             attempt.mark_sent()
             try:
                 generate_character_image(

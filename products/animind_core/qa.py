@@ -16,7 +16,7 @@ IMAGE_USD = 0.039
 LIMITS = {"skinDeltaE": 6.0, "residualMouth": 0.04, "frontOffset": 0.05, "landmarkDrift": 0.08,
           "hardEdge": 0.0, "mouthRange": 10.0, "faceWidthPx": 200}
 WEIGHTS = {"skin": 10, "mouthless": 10, "doubleMouth": 15, "mouthOpen": 10, "mouths": 10, "front": 10, "landmarks": 10,
-           "edges": 10, "resolution": 5, "mouthAnchor": 10, "brow_arch": 0}
+           "edges": 10, "resolution": 5, "mouthAnchor": 10, "brow_arch": 0, "irisSocket": 0}
 # A character is not approved while any of these fail. mouthAnchor is the nose–chin / gaze check.
 APPROVAL = ("mouthAnchor", "landmarks", "mouthOpen")
 
@@ -530,6 +530,7 @@ def run(skin: Path) -> dict[str, Any]:
         if not fe["pass"]:
             gates["edges"] = fe | {"view": "front"}
     gates["brow_arch"] = brow_arch_gate(skin)
+    gates["irisSocket"] = iris_socket_gate(skin)
     return gates
 
 
@@ -750,6 +751,23 @@ def visemes_share_one_scale(view: dict) -> bool:
         return True
     first = mouths[0]
     return all(m["x"] == first["x"] and m["y"] == first["y"] and m["w"] == first["w"] and m["h"] == first["h"] for m in mouths)
+
+
+def iris_socket_gate(skin: Path) -> dict[str, Any]:
+    """The frame QA's iris check on the layers themselves: each resting iris sits in its eye socket.
+
+    Reported, not scored. A view without separate iris and socket layers is not judged.
+    """
+    from . import frameqa  # noqa: PLC0415
+
+    limit = frameqa.IRIS_OUT_MAX
+    found = {name: frameqa.rig_iris_out(skin / "views" / name) for name in ("front", "left", "right")}
+    shares = {name: round(out, 3) for name, out in found.items() if out is not None}
+    if not shares:
+        return {"pass": True, "value": None, "limit": limit, "note": "no separate iris and socket"}
+    bad = {name: out for name, out in shares.items() if out > limit}
+    note = f"iris outside the socket: {', '.join(bad)}" if bad else ""
+    return {"pass": not bad, "value": max(shares.values()), "limit": limit, "views": shares, "bad": bad, "note": note}
 
 
 def brow_arch_gate(skin: Path) -> dict[str, Any]:

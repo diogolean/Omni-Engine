@@ -33,7 +33,7 @@ from typing import Any
 from babel import Locale
 from babel.core import UnknownLocaleError
 
-from . import languages
+from . import languages, personas
 
 # voice -> (label, median F0 in Hz measured on a pt-BR line with pyin). Native voices first.
 VOICE_INFO: dict[str, tuple[str, float]] = {
@@ -77,6 +77,30 @@ GENDER_ALIASES = {
     "f": "f", "female": "f", "feminino": "f", "woman": "f",
 }
 PUBLIC_GENDER = {"m": "male", "f": "female"}
+
+
+def select_characters(names: list[str], library: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Resolve IDs, full names or unambiguous surnames, in requested speaker order.
+
+    Selection is local: a script preview needs neither Wikidata nor a TTS catalog.
+    """
+    selected = []
+    seen = set()
+    for name in names:
+        key = personas.fold(name)
+        matches = [ch for ch in library if ch["id"] == name.casefold()]
+        if not matches:
+            matches = [ch for ch in library if personas.fold(ch["name"]) == key]
+        if not matches:
+            matches = [ch for ch in library if personas.title_matches(name, ch["name"])]
+        if len(matches) != 1:
+            raise LookupError("character")
+        character = matches[0]
+        if character["id"] in seen:
+            raise ValueError("duplicate character")
+        seen.add(character["id"])
+        selected.append({"id": character["id"], "name": character["name"]})
+    return selected
 
 
 @lru_cache(maxsize=256)
