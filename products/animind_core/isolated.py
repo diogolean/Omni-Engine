@@ -1,0 +1,629 @@
+"""One finished puppet, alone, drawn the way the character page draws it.
+
+``python -m products.animind_core.isolated`` renders the approval sequence:
+front, three-quarter left, front, three-quarter right, front. The voice picks
+the mouth. The head does not follow the voice. The set is a cartoon library
+drawn here, with no image model.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import wave
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+
+from . import puppet_actor
+
+W, H, FPS = 1920, 1080, 24
+# The approval clip is a 1080-line master. Edge travel is judged in these pixels.
+EDGE_PX = 8
+IOU_MIN = 0.96
+# Approval order. Each hold is one spoken stretch; the turn sits in the pause before the next.
+SEQUENCE = ("front", "left", "front", "right", "front")
+EMOTIONS = ("neutral", "thoughtful", "surprised", "happy", "neutral")
+QUOTE = "Everything should be made as simple as possible, but not simpler."
+
+
+def library(size: tuple[int, int] = (W, H)) -> Image.Image:
+    """A warm cartoon study: shelves, books, a chalkboard, a wooden floor."""
+    width, height = size
+    sx, sy = width / 1280, height / 720
+    image = Image.new("RGB", size, (92, 62, 40))
+    draw = ImageDraw.Draw(image)
+    for y in range(height):
+        shade = int(78 + 28 * (y / height))
+        draw.line((0, y, width, y), fill=(shade + 18, shade, shade - 16))
+    floor = int(height * 0.78)
+    draw.rectangle((0, floor, width, height), fill=(122, 82, 46))
+    plank = max(2, int(46 * sx))
+    for x in range(0, width, plank):
+        draw.line((x, floor, x + int(18 * sx), height), fill=(104, 68, 38), width=max(2, int(2 * sy)))
+    _shelf(draw, int(18 * sx), int(36 * sy), int(250 * sx), floor - int(8 * sy), sx, sy)
+    _shelf(draw, width - int(268 * sx), int(36 * sy), width - int(18 * sx), floor - int(8 * sy), sx, sy)
+    board = (int(292 * sx), int(48 * sy), width - int(292 * sx), int(height * 0.46))
+    draw.rounded_rectangle(board, max(4, int(8 * sy)), fill=(86, 54, 32))
+    inset = max(6, int(12 * sx))
+    draw.rounded_rectangle((board[0] + inset, board[1] + inset, board[2] - inset, board[3] - inset), 4, fill=(32, 58, 46))
+    chalk = (214, 220, 206)
+    draw.arc(
+        (board[0] + int(70 * sx), board[1] + int(36 * sy), board[0] + int(150 * sx), board[1] + int(110 * sy)),
+        200, 40, fill=chalk, width=max(2, int(2 * sy)),
+    )
+    draw.line(
+        (board[0] + int(180 * sx), board[1] + int(70 * sy), board[0] + int(280 * sx), board[1] + int(70 * sy)),
+        fill=chalk, width=max(2, int(2 * sy)),
+    )
+    draw.line(
+        (board[0] + int(180 * sx), board[1] + int(92 * sy), board[0] + int(250 * sx), board[1] + int(92 * sy)),
+        fill=chalk, width=max(2, int(2 * sy)),
+    )
+    draw.rectangle(
+        (board[0] + int(16 * sx), board[3] - int(22 * sy), board[2] - int(16 * sx), board[3] - int(14 * sy)),
+        fill=(120, 78, 44),
+    )
+    # A ledge the bust stands behind, so the cut of the torso is not hanging in the air.
+    draw.rectangle((0, int(height * 0.86), width, height), fill=(96, 62, 36))
+    draw.rectangle((0, int(height * 0.86), width, int(height * 0.875)), fill=(148, 102, 58))
+    return image
+
+
+def _shelf(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int, sx: float, sy: float) -> None:
+    draw.rectangle((x0, y0, x1, y1), fill=(74, 46, 28))
+    pad_x, pad_y = max(4, int(8 * sx)), max(4, int(8 * sy))
+    draw.rectangle((x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y), fill=(58, 36, 24))
+    colours = ((146, 62, 48), (62, 86, 112), (168, 132, 64), (84, 104, 72), (120, 72, 96), (176, 156, 112))
+    shelf_h = max(24, int(78 * sy))
+    y = y0 + max(8, int(16 * sy))
+    tone = 0
+    while y + shelf_h < y1 - max(6, int(10 * sy)):
+        draw.rectangle((x0 + pad_x, y + shelf_h - max(4, int(8 * sy)), x1 - pad_x, y + shelf_h), fill=(96, 62, 36))
+        x = x0 + max(8, int(14 * sx))
+        while x < x1 - max(12, int(22 * sx)):
+            tall = int((46 + (tone * 7) % 18) * sy)
+            wide = max(6, int((12 + (tone * 5) % 10) * sx))
+            draw.rectangle((x, y + shelf_h - max(4, int(10 * sy)) - tall, x + wide, y + shelf_h - max(4, int(10 * sy))), fill=colours[tone % len(colours)])
+            x += wide + max(2, int(3 * sx))
+            tone += 1
+        y += shelf_h
+
+
+def place(actor: puppet_actor.Actor, size: tuple[int, int] = (W, H)) -> tuple[float, tuple[float, float]]:
+    """Scale and origin that put the eye line in the upper third and the bust on the ledge."""
+    scale = 0.56 * size[1] / 720
+    eye = actor.eye_y * scale
+    origin = ((size[0] - actor.canvas[0] * scale) / 2, size[1] * 0.40 - eye)
+    return scale, origin
+
+
+def script_for(duration_s: float) -> list[dict[str, Any]]:
+    """Five holds in ``SEQUENCE``, with a pause long enough to turn."""
+    gap = 1.16  # long enough for the closed-eye morph, half before the next line and half after
+    hold = (duration_s - gap * (len(SEQUENCE) - 1)) / len(SEQUENCE)
+    lines = []
+    cursor = 0.0
+    for index, (view, emotion) in enumerate(zip(SEQUENCE, EMOTIONS, strict=True)):
+        start = cursor
+        end = duration_s if index == len(SEQUENCE) - 1 else start + hold
+        lines.append({
+            "speaker": 0, "text": QUOTE, "startMs": int(start * 1000), "endMs": int(end * 1000),
+            "emotion": emotion, "view": view, "visemes": [],
+        })
+        cursor = end + gap
+    return lines
+
+
+def viseme_at(cues: list[dict[str, Any]], t: float) -> str:
+    current = "X"
+    for cue in cues:
+        if cue["t"] > t:
+            break
+        current = str(cue["v"])
+    return current
+
+
+def read_cues(audio: Path, text: str) -> list[dict[str, Any]]:
+    from animation.parametric import rhubarb
+
+    found = rhubarb.analyze_visemes(audio, dialog_text=text, allow_download=False)
+    if not found:
+        return [{"t": 0.0, "v": "X"}]
+    return [{"t": float(t), "v": str(code)} for t, code in found]
+
+
+def wav_duration(path: Path) -> float:
+    with wave.open(str(path), "rb") as handle:
+        return handle.getnframes() / float(handle.getframerate())
+
+
+class Isolated:
+    """Frames of one puppet on the library set."""
+
+    def __init__(self, pack: Path, audio: Path, cues: list[dict[str, Any]] | None = None) -> None:
+        actor = puppet_actor.load(pack)
+        if actor is None or "front" not in actor.views or "left" not in actor.views or "right" not in actor.views:
+            raise SystemExit(f"{pack}: need a real front and both three-quarter views")
+        self.actor = actor
+        self.audio = audio
+        self.duration_s = wav_duration(audio)
+        self.script = script_for(self.duration_s)
+        self.cues = cues if cues is not None else read_cues(audio, QUOTE)
+        self.performance = puppet_actor.Performance(actor, self.script, 0)
+        self.scale, self.origin = place(actor)
+        self.background = library().convert("RGBA")
+        self.frames: list[dict[str, Any]] = []
+        self._prev_mask: np.ndarray | None = None
+
+    def frame(self, t: float) -> Image.Image:
+        speaking = any(line["startMs"] <= t * 1000 <= line["endMs"] for line in self.script)
+        viseme = viseme_at(self.cues, t) if speaking else "X"
+        pose = self.performance.pose(t, viseme)
+        puppet, info = self.actor.draw(pose, self.scale, self.origin, (W, H))
+        canvas = self.background.copy()
+        canvas.alpha_composite(puppet)
+        rgb = canvas.convert("RGB")
+        row = inspect(rgb, pose, info, t, speaking)
+        mask = silhouette(rgb, self.background)
+        row.update(swap_step(self._prev_mask, mask, int(info["head"][3])))
+        row["turning"] = bool(pose.blend_to)
+        row.update(smear_score(np.asarray(rgb), self.background))
+        if row["smear"]:
+            row.update(smear_score(np.asarray(rgb), self.background, self._smear_sprites(pose)))
+        if row["smear"]:
+            row["defects"].append("smear")
+        if pose.blend_to:
+            row.update(self._ghost(np.asarray(rgb), pose, info))
+            if row["ghost"]:
+                row["defects"].append("ghost")
+        self._prev_mask = mask
+        self.frames.append(row)
+        return rgb
+
+    def _ghost(self, frame: np.ndarray, pose: puppet_actor.Pose, info: dict[str, Any]) -> dict[str, Any]:
+        warped_a, warped_b = self.actor.turn_pair(pose, self.scale, self.origin, (W, H))
+        plate_a = self._composite(warped_a)
+        plate_b = self._composite(warped_b)
+        box = info["head"]
+        return ghost_score(frame, plate_a, plate_b, box)
+
+    def _composite(self, puppet: np.ndarray) -> np.ndarray:
+        canvas = self.background.copy()
+        canvas.alpha_composite(Image.fromarray(puppet, "RGBA"))
+        return np.asarray(canvas.convert("RGB"))
+
+    def _smear_sprites(self, pose: puppet_actor.Pose) -> list[np.ndarray]:
+        """Held paintings of the views this frame may still be carrying."""
+        views = []
+        for view in (pose.view, pose.blend_from, pose.blend_to):
+            if view and view not in views:
+                views.append(view)
+        plates = []
+        for view in views:
+            held = puppet_actor.Pose(
+                view=view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+                expression=pose.expression, brows=pose.brows, rot=pose.rot,
+                dx=pose.dx, dy=pose.dy, breath=pose.breath, turn=pose.turn,
+            )
+            puppet, _info = self.actor.draw(held, self.scale, self.origin, (W, H))
+            plates.append(self._composite(np.asarray(puppet)))
+        return plates
+
+
+def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t: float, speaking: bool) -> dict[str, Any]:
+    """What this frame must keep: brows, both eyes, one anchored mouth, a planted head."""
+    pixels = np.asarray(frame.convert("RGB"))
+    head = [int(v) for v in info["head"]]
+    mouth = [int(v) for v in info["mouth"]]
+    x0, y0, x1, y1 = (max(0, head[0]), max(0, head[1]), min(W, head[2]), min(H, head[3]))
+    face = pixels[y0:y1, x0:x1]
+    brow_band = face[: max(1, int(face.shape[0] * 0.42))]
+    brow_dark = (brow_band.max(axis=2) < 120) & (brow_band.min(axis=2) < 90)
+    eye_band = face[int(face.shape[0] * 0.28): int(face.shape[0] * 0.62)]
+    sclera = (eye_band[..., 0] > 180) & (eye_band[..., 1] > 170) & (eye_band[..., 2] > 160)
+    mouth_inside = mouth[0] >= head[0] - 4 and mouth[2] <= head[2] + 4 and mouth[1] >= head[1] and mouth[3] <= head[3] + 8
+    opening = max(0, mouth[3] - mouth[1])
+    defects = []
+    if int(brow_dark.sum()) < 40:
+        defects.append("brows_missing")
+    if pose.lids == "open" and int(sclera.sum()) < 12:
+        defects.append("eyes_incomplete")
+    if not mouth_inside:
+        defects.append("mouth_off_face")
+    if opening > 46 * H / 720:
+        defects.append("mouth_too_open")
+    if mouth[2] <= mouth[0] or mouth[3] <= mouth[1]:
+        defects.append("mouth_missing")
+    return {
+        "t": round(t, 3),
+        "view": pose.view,
+        "lids": pose.lids,
+        "viseme": pose.viseme,
+        "speaking": speaking,
+        "head": head,
+        "mouth": mouth,
+        "browPixels": int(brow_dark.sum()),
+        "scleraPixels": int(sclera.sum()),
+        "mouthOpening": opening,
+        "blend": round(pose.blend, 3),
+        "defects": defects,
+    }
+
+
+def silhouette(frame: Image.Image, background: Image.Image) -> np.ndarray:
+    """Pixels that are not the library set. Same threshold the swap check uses."""
+    drawn = np.asarray(frame.convert("RGB"), dtype=np.int16)
+    plate = np.asarray(background.convert("RGB"), dtype=np.int16)
+    return np.abs(drawn - plate).max(axis=2) > 18
+
+
+def _edges(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    present = mask.any(axis=1)
+    left = np.argmax(mask, axis=1).astype(np.float32)
+    right = (mask.shape[1] - 1 - np.argmax(mask[:, ::-1], axis=1)).astype(np.float32)
+    left[~present] = np.nan
+    right[~present] = np.nan
+    return left, right
+
+
+def swap_step(previous: np.ndarray | None, mask: np.ndarray, chin: int) -> dict[str, float | None]:
+    """IoU and shoulder/torso edge travel against the previous frame."""
+    if previous is None:
+        return {"silhouetteIou": None, "edgePx": None}
+    union = np.logical_or(previous, mask).sum()
+    iou = float(np.logical_and(previous, mask).sum() / union) if union else 1.0
+    left_a, right_a = _edges(previous)
+    left_b, right_b = _edges(mask)
+    both = ~np.isnan(left_a) & ~np.isnan(left_b)
+    rows = np.arange(mask.shape[0])
+    body = both & (rows >= max(0, chin))
+    if not body.any():
+        edge = 0.0
+    else:
+        edge = float(np.nanmax(np.maximum(np.abs(left_a[body] - left_b[body]), np.abs(right_a[body] - right_b[body]))))
+    return {"silhouetteIou": round(iou, 4), "edgePx": round(edge, 2)}
+
+
+def _face_error(frame: np.ndarray, ref: np.ndarray, box: list[float]) -> float:
+    x0, y0, x1, y1 = (int(v) for v in box)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    delta = frame[y0:y1, x0:x1].astype(np.float32) - ref[y0:y1, x0:x1].astype(np.float32)
+    return float(np.mean(np.abs(delta)))
+
+
+def _face_crop(frame: np.ndarray, box: list[float]) -> np.ndarray | None:
+    x0, y0, x1, y1 = (int(v) for v in box)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return None
+    return frame[y0:y1, x0:x1]
+
+
+def _face_edges(frame: np.ndarray, box: list[float]) -> np.ndarray | None:
+    """Internal face edges: brow, eye, mustache, and the other drawn strokes."""
+    crop = _face_crop(frame, box)
+    if crop is None:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 40, 110)
+    margin = 4
+    edges[:margin] = 0
+    edges[-margin:] = 0
+    edges[:, :margin] = 0
+    edges[:, -margin:] = 0
+    return edges
+
+
+def _edge_cover(source: np.ndarray, dest: np.ndarray, radius: int = 3) -> float:
+    """Share of ``source`` edge pixels that land on an edge in ``dest``."""
+    ink = source > 0
+    if not ink.any():
+        return 0.0
+    near = cv2.dilate(dest, np.ones((radius * 2 + 1, radius * 2 + 1), np.uint8))
+    return float((ink & (near > 0)).sum() / ink.sum())
+
+
+def _doubled_edges(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: list[float]) -> dict[str, Any]:
+    """True when the face carries the unique strokes of both views at once."""
+    edges_a = _face_edges(view_a, box)
+    edges_b = _face_edges(view_b, box)
+    edges_f = _face_edges(frame, box)
+    if edges_a is None or edges_b is None or edges_f is None:
+        return {"ghostDoubled": False, "ghostCoverA": 0.0, "ghostCoverB": 0.0}
+    near_a = cv2.dilate(edges_a, np.ones((7, 7), np.uint8))
+    near_b = cv2.dilate(edges_b, np.ones((7, 7), np.uint8))
+    unique_a = np.where((edges_a > 0) & (near_b == 0), 255, 0).astype(np.uint8)
+    unique_b = np.where((edges_b > 0) & (near_a == 0), 255, 0).astype(np.uint8)
+    cover_a = _edge_cover(unique_a, edges_f)
+    cover_b = _edge_cover(unique_b, edges_f)
+    doubled = int((unique_a > 0).sum()) >= 40 and int((unique_b > 0).sum()) >= 40 and cover_a >= 0.5 and cover_b >= 0.5
+    return {
+        "ghostDoubled": doubled,
+        "ghostCoverA": round(cover_a, 3),
+        "ghostCoverB": round(cover_b, 3),
+    }
+
+
+def _figure_mask(frame: np.ndarray, background: Image.Image | np.ndarray) -> np.ndarray:
+    """Largest blob that is not the library set."""
+    plate = np.asarray(background.convert("RGB") if isinstance(background, Image.Image) else background, dtype=np.int16)
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    mask = (np.abs(drawn.astype(np.int16) - plate).max(axis=2) > 18).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    if count <= 1:
+        return mask.astype(bool)
+    index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return labels == index
+
+
+def _hair_shelves(frame: np.ndarray, background: Image.Image | np.ndarray) -> list[dict[str, Any]]:
+    """Short hair shelves: one contour jumps out, holds for a few rows, then snaps back.
+
+    A cel strand tip rises over several rows. A scanline smear jumps on one row and returns.
+    The shelf has to be hair-coloured, so a dark outline step is not a smear.
+    """
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    mask = _figure_mask(drawn, background)
+    rows = np.flatnonzero(mask.any(axis=1))
+    if rows.size == 0:
+        return []
+    scale = H / 1080
+    y0 = int(rows[0])
+    y1 = min(H - 1, y0 + int(round(190 * scale)))
+    x0 = int(round(620 * W / 1920))
+    x1 = int(round(1320 * W / 1920))
+    jump_need = 8 * scale
+    back_need = 24 * scale
+    flat = 6 * scale
+    hair = (drawn.max(axis=2) > 140) & ((drawn.max(axis=2) - drawn.min(axis=2)) < 80)
+    found: list[dict[str, Any]] = []
+    for sign, pick, side in ((-1.0, 0, "L"), (1.0, -1, "R")):
+        edge = np.full(y1 - y0, np.nan)
+        for index, y in enumerate(range(y0, y1)):
+            xs = np.flatnonzero(mask[y, x0:x1])
+            if xs.size >= 4:
+                edge[index] = float(xs[pick] + x0)
+        index = 1
+        while index < len(edge) - 2:
+            if np.isnan(edge[index - 1]) or np.isnan(edge[index]):
+                index += 1
+                continue
+            jump = sign * (edge[index] - edge[index - 1])
+            if jump < jump_need or jump > 80 * scale:
+                index += 1
+                continue
+            end = index
+            base = edge[index]
+            while end + 1 < len(edge) and not np.isnan(edge[end + 1]) and abs(edge[end + 1] - base) <= flat:
+                end += 1
+            thick = end - index + 1
+            if thick > 6:
+                index = end + 1
+                continue
+            back = 0.0
+            for step in range(1, 4):
+                if end + step < len(edge) and not np.isnan(edge[end + step]):
+                    back = max(back, sign * (edge[end] - edge[end + step]))
+            if back >= back_need:
+                hair_frac = 0.0
+                for plateau in range(index, end + 1):
+                    y = y0 + plateau
+                    tip = int(edge[plateau])
+                    if side == "R":
+                        span = hair[y, max(0, tip - 17): tip + 1]
+                    else:
+                        span = hair[y, tip: min(W, tip + 18)]
+                    if span.size:
+                        hair_frac = max(hair_frac, float(span.mean()))
+                if hair_frac >= 0.62:
+                    found.append({
+                        "side": side,
+                        "row": y0 + index,
+                        "jump": round(float(jump), 1),
+                        "back": round(float(back), 1),
+                        "hair": round(hair_frac, 2),
+                    })
+            index = max(end + 1, index + 1)
+    return found
+
+
+def _shelf_on_sprite(shelf: dict[str, Any], sprites: list[dict[str, Any]]) -> bool:
+    """A shelf the held painting already draws is the strand, not a smear."""
+    for sprite in sprites:
+        if sprite["side"] != shelf["side"]:
+            continue
+        if abs(sprite["row"] - shelf["row"]) <= 16 and shelf["jump"] <= sprite["jump"] + 6:
+            return True
+    return False
+
+
+def smear_score(
+    frame: np.ndarray, background: Image.Image | np.ndarray, sprites: list[np.ndarray] | tuple[()] = (),
+) -> dict[str, Any]:
+    """Fail a hair contour that has been sliced into a horizontal shelf the sprites do not draw."""
+    shelves = _hair_shelves(frame, background)
+    if sprites:
+        refs = [shelf for sprite in sprites for shelf in _hair_shelves(sprite, background)]
+        shelves = [shelf for shelf in shelves if not _shelf_on_sprite(shelf, refs)]
+    worst = max(shelves, key=lambda shelf: (shelf["back"], shelf["jump"]), default=None)
+    return {
+        "smear": bool(shelves),
+        "smearCount": len(shelves),
+        "smearJump": 0.0 if worst is None else worst["jump"],
+        "smearBack": 0.0 if worst is None else worst["back"],
+    }
+
+
+def ghost_score(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: list[float]) -> dict[str, Any]:
+    """A face is a ghost when the mix explains it, or when both views' strokes are drawn."""
+    err_a = _face_error(frame, view_a, box)
+    err_b = _face_error(frame, view_b, box)
+    mix = (view_a.astype(np.float32) + view_b.astype(np.float32)) * 0.5
+    err_mix = _face_error(frame, mix, box)
+    single = min(err_a, err_b)
+    mixed = err_mix + 2.0 < single and single > 8.0
+    doubled = _doubled_edges(frame, view_a, view_b, box)
+    return {
+        "ghost": mixed or doubled["ghostDoubled"],
+        "ghostMixErr": round(err_mix, 2),
+        "ghostSingleErr": round(single, 2),
+        **doubled,
+    }
+
+
+def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fail the clip when a held view lets the head bounce, a frame lost a part, a view jumps, a face is doubled, or a hair contour is sliced into scanline shelves."""
+    defects = [defect for row in rows for defect in row["defects"]]
+    bounce = 0.0
+    previous = None
+    swaps = []
+    for index, row in enumerate(rows):
+        head = row["head"]
+        cy = (head[1] + head[3]) / 2
+        if previous and previous["view"] == row["view"] and row["speaking"] and previous["speaking"]:
+            bounce = max(bounce, abs(cy - previous["cy"]))
+        turning = bool(row.get("turning") or (previous and previous.get("turning")))
+        changed = bool(previous and previous["view"] != row["view"])
+        if previous and (turning or changed) and row.get("edgePx") is not None:
+            if row["silhouetteIou"] < IOU_MIN:
+                defects.append("silhouette_iou")
+            if row["edgePx"] > EDGE_PX:
+                defects.append("silhouette_jump")
+            if changed or (previous.get("turning") and not row.get("turning")):
+                swaps.append({
+                    "frame": index,
+                    "iou": row["silhouetteIou"],
+                    "edgePx": row["edgePx"],
+                })
+        previous = {"view": row["view"], "speaking": row["speaking"], "cy": cy, "turning": row.get("turning")}
+    views = []
+    for row in rows:
+        if not views or views[-1] != row["view"]:
+            views.append(row["view"])
+    if views[:5] != list(SEQUENCE):
+        defects.append("view_sequence")
+    if bounce > 2.5 * H / 720:
+        defects.append("head_bounce")
+    blinks = sum(1 for row in rows if row["lids"] != "open")
+    if blinks < 2:
+        defects.append("no_blink")
+    turn_rows = [row for row in rows if row.get("edgePx") is not None and (row.get("turning") or row.get("blend"))]
+    return {
+        "pass": not defects,
+        "frames": len(rows),
+        "width": W,
+        "height": H,
+        "views": views,
+        "headBouncePx": round(bounce, 3),
+        "blinkFrames": blinks,
+        "swapIouMin": min((row["silhouetteIou"] for row in turn_rows), default=None),
+        "swapEdgePx": max((row["edgePx"] for row in turn_rows), default=None),
+        "ghostFrames": sum(1 for row in rows if row.get("ghost")),
+        "smearFrames": sum(1 for row in rows if row.get("smear")),
+        "smearJump": max((row.get("smearJump") or 0.0 for row in rows), default=0.0),
+        "smearBack": max((row.get("smearBack") or 0.0 for row in rows), default=0.0),
+        "swaps": swaps,
+        "defects": sorted(set(defects)),
+        "badFrames": [row for row in rows if row["defects"]][:12],
+    }
+
+
+def contact_sheet(show: Isolated) -> Image.Image:
+    """Each view, with a closed mouth, an open mouth, a blink and a raised brow."""
+    columns = (
+        ("X", "open", "neutral"),
+        ("D", "open", "neutral"),
+        ("B", "open", "surprised"),
+        ("X", "closed", "neutral"),
+        ("F", "half", "happy"),
+    )
+    cell_w, cell_h = 320, 180
+    sheet = Image.new("RGB", (cell_w * len(columns), cell_h * len(SEQUENCE[:3])), (36, 28, 22))
+    draw = ImageDraw.Draw(sheet)
+    for row, view in enumerate(("front", "left", "right")):
+        for col, (viseme, lids, emotion) in enumerate(columns):
+            brows = puppet_actor.BROWS[emotion]
+            pose = puppet_actor.Pose(view=view, lids=lids, viseme=viseme, brows=brows)
+            puppet, _info = show.actor.draw(pose, show.scale, show.origin, (W, H))
+            canvas = show.background.copy()
+            canvas.alpha_composite(puppet)
+            tile = canvas.convert("RGB").resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+            sheet.paste(tile, (col * cell_w, row * cell_h))
+            draw.text((col * cell_w + 8, row * cell_h + 6), f"{view} {viseme} {lids} {emotion}", fill=(255, 236, 210))
+    return sheet
+
+
+def encode(show: Isolated, output: Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+        "-i", str(show.audio),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "veryfast",
+        "-c:a", "aac", "-shortest", str(output),
+    ]
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    count = max(1, math.ceil(show.duration_s * FPS))
+    try:
+        for index in range(count):
+            proc.stdin.write(show.frame(index / FPS).tobytes())
+    finally:
+        proc.stdin.close()
+        code = proc.wait()
+    if code:
+        raise SystemExit(f"ffmpeg exited {code}")
+
+
+def render(pack: Path, audio: Path, out_dir: Path) -> dict[str, Any]:
+    show = Isolated(pack, audio)
+    video = out_dir / "einstein_isolated.mp4"
+    encode(show, video)
+    sheet = contact_sheet(show)
+    sheet_path = out_dir / "einstein_isolated_contact.png"
+    sheet.save(sheet_path)
+    report = judge(show.frames)
+    report["video"] = str(video)
+    report["contact"] = str(sheet_path)
+    report["pack"] = str(pack)
+    qa_path = out_dir / "einstein_isolated_qa.json"
+    qa_path.write_text(json.dumps({"summary": report, "frames": show.frames}, indent=2), encoding="utf-8")
+    report["qa"] = str(qa_path)
+    return report
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Render one puppet through the approval sequence.")
+    parser.add_argument("--pack", type=Path, required=True)
+    parser.add_argument("--audio", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if not os.environ.get("RHUBARB_PATH"):
+        local = Path("/tmp/work/rb/Rhubarb-Lip-Sync-1.13.0-Linux/rhubarb")
+        if local.is_file():
+            os.environ["RHUBARB_PATH"] = str(local)
+    report = render(args.pack, args.audio, args.out)
+    print(json.dumps({key: report[key] for key in (
+        "pass", "width", "height", "views", "headBouncePx", "blinkFrames",
+        "swapIouMin", "swapEdgePx", "smearFrames", "smearJump", "smearBack", "defects", "video", "contact", "qa",
+    )}))
+    if not report["pass"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

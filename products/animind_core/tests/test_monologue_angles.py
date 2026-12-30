@@ -66,12 +66,13 @@ def test_solo_line_view_cuts_front_and_three_quarter():
         ("gancho", "tese", "argumento", "fechamento"),
     )]
     assert views[0] == "front"
-    assert views[1] == "right"
+    assert views[1] == "left"
     assert views[2] == "front"
     assert views[3] == "front"
-    assert "right" in views and "front" in views
+    assert "left" in views and "front" in views
+    assert render.line_view("solo", 0, 3, "argumento", available=available) == "right"
     assert render.line_view("solo", 0, 1, "tese", available=("left",)) == "left"
-    assert render.line_view("monologue", 0, 1) == "right"
+    assert render.line_view("monologue", 0, 1) == "left"
 
 
 def test_scene_falls_back_when_the_wanted_view_is_missing(tmp_path, monkeypatch):
@@ -146,7 +147,7 @@ def test_offline_monologue_smoke_angles_visemes_and_mp4(tmp_path, monkeypatch):
         puppet = built.trace[-1]["faces"][0]["puppet"]
         assert puppet["h"] > puppet["w"] * 0.7
 
-    assert seen_views >= {"front", "right"}
+    assert seen_views >= {"front", "left"}
     assert seen_visemes == set(VISEMES)
 
     wav = tmp_path / "mono.wav"

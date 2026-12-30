@@ -25,6 +25,7 @@ from . import (
     illustrated_scene,
     knowledge,
     languages,
+    longform_api,
     objects,
     owner,
     personas,
@@ -422,6 +423,9 @@ def run_job(job_id: str) -> dict:
     if outcome == "busy":
         raise HTTPException(503, "busy")
     return {"id": job_id, "outcome": outcome}
+
+
+app.include_router(longform_api.router, dependencies=[Depends(require_key)])
 
 
 @app.get("/v1/styles")

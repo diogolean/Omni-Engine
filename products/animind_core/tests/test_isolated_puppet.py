@@ -1,0 +1,370 @@
+"""The isolated puppet uses a real front, both sides, and a head the voice cannot move."""
+from __future__ import annotations
+
+import json
+import wave
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+from products.animind_core import isolated, puppet_actor, rig
+
+PACK = Path("/tmp/work/x_einstein_puppets_p26/assets/puppets/albert_einstein")
+
+
+def _png(path: Path, size: tuple[int, int], fill: tuple[int, int, int, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGBA", size, fill).save(path)
+
+
+def _view(folder: Path, *, mark: tuple[int, int, int], mouth_x: int) -> None:
+    """A finished view. ``mark`` paints the head so a copied front cannot pass as its own."""
+    folder.mkdir(parents=True, exist_ok=True)
+    layers = []
+    specs = (
+        ("torso", 0, (40, 40, 44, 255), (20, 80), (80, 70)),
+        ("head", 2, (*mark, 255), (30, 16), (70, 70)),
+        ("eye_white", 3, (240, 240, 236, 255), (42, 36), (36, 12)),
+        ("iris", 4, (92, 52, 28, 255), (54, 38), (10, 10)),
+        ("eye_socket", 4, (240, 240, 236, 255), (42, 36), (36, 12)),
+        ("eyes_half", 5, (210, 170, 140, 255), (42, 34), (36, 8)),
+        ("eyes_closed", 6, (210, 170, 140, 255), (40, 34), (40, 10)),
+        ("brow_left", 8, (70, 64, 58, 255), (40, 28), (16, 6)),
+        ("brow_right", 8, (70, 64, 58, 255), (64, 28), (16, 6)),
+    )
+    for name, z, fill, xy, size in specs:
+        _png(folder / f"{name}.png", size, fill)
+        layers.append({"name": name, "url": f"{name}.png", "x": xy[0], "y": xy[1], "w": size[0], "h": size[1], "z": z})
+    mouths = folder / "mouths"
+    mouths.mkdir(exist_ok=True)
+    visemes = {}
+    for code in "XABCD":
+        tall = 6 if code in "XA" else 14
+        image = Image.new("RGBA", (22, 18), (0, 0, 0, 0))
+        ImageDraw.Draw(image).ellipse((2, 18 - tall, 20, 16), fill=(40, 16, 18, 255))
+        image.save(mouths / f"{code}.png")
+        visemes[code] = {"url": f"mouths/{code}.png", "x": mouth_x, "y": 58, "w": 22, "h": 18, "z": 10}
+    (folder / "view.json").write_text(json.dumps({
+        "canvas": {"w": 120, "h": 160},
+        "headPivot": [60, 78],
+        "eyeRig": {"irises": [[48, 42], [72, 42]], "maxShift": [4, 2]},
+        "layers": layers,
+        "visemes": visemes,
+    }), encoding="utf-8")
+
+
+def _pack(root: Path) -> Path:
+    skin = root / "hero"
+    twin = root / "hero_front"
+    _view(skin / "views" / "left", mark=(20, 180, 40), mouth_x=40)
+    _view(skin / "views" / "right", mark=(40, 40, 180), mouth_x=58)
+    _view(skin / "views" / "front", mark=(20, 180, 40), mouth_x=40)  # copy of left
+    _view(twin / "views" / "front", mark=(200, 40, 40), mouth_x=49)
+    return skin
+
+
+def _wav(path: Path, seconds: float = 1.0) -> None:
+    rate = 16000
+    pcm = (np.sin(np.arange(int(rate * seconds)) * 0.04) * 8000).astype(np.int16)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(pcm.tobytes())
+
+
+def test_a_copied_front_is_replaced_by_the_real_front(tmp_path):
+    skin = _pack(tmp_path)
+    actor = puppet_actor.load(skin)
+    assert actor is not None
+    assert set(actor.views) == {"front", "left", "right"}
+    assert actor.views["front"].folder == tmp_path / "hero_front" / "views" / "front"
+    loaded = rig.load_view(skin, "front")
+    front_head = next(layer for layer in loaded["layers"] if layer["name"] == "head")
+    assert Path(front_head["url"]).parent == tmp_path / "hero_front" / "views" / "front"
+    left = rig.load_view(skin, "left")
+    left_head = next(layer for layer in left["layers"] if layer["name"] == "head")
+    assert Path(left_head["url"]).read_bytes() != Path(front_head["url"]).read_bytes()
+
+
+def test_the_master_is_at_least_1080_lines():
+    assert isolated.H >= 1080
+    assert (isolated.W, isolated.H) in {(1920, 1080), (1080, 1920)}
+
+
+def test_a_mixed_face_fails_the_ghost_gate():
+    front = np.full((80, 80, 3), 180, np.uint8)
+    side = np.full((80, 80, 3), 180, np.uint8)
+    front[16:36, 10:34] = (36, 28, 22)
+    side[28:52, 40:68] = (36, 28, 22)
+    mixed = ((front.astype(np.float32) + side.astype(np.float32)) * 0.5).astype(np.uint8)
+    box = [0, 0, 80, 80]
+    assert isolated.ghost_score(mixed, front, side, box)["ghost"]
+    assert not isolated.ghost_score(front, front, side, box)["ghost"]
+
+
+def test_doubled_face_strokes_fail_the_ghost_gate():
+    """Both brows, eyes, or mustaches drawn opaque is a ghost even when it is not a half mix."""
+    front = np.full((80, 80, 3), 180, np.uint8)
+    side = np.full((80, 80, 3), 180, np.uint8)
+    front[14:20, 8:36] = (36, 28, 22)
+    front[28:40, 12:30] = (36, 28, 22)
+    front[52:60, 16:40] = (36, 28, 22)
+    side[22:28, 42:72] = (36, 28, 22)
+    side[34:46, 46:68] = (36, 28, 22)
+    side[58:66, 40:68] = (36, 28, 22)
+    doubled = front.copy()
+    doubled[side[:, :, 0] < 80] = side[side[:, :, 0] < 80]
+    box = [0, 0, 80, 80]
+    score = isolated.ghost_score(doubled, front, side, box)
+    assert score["ghost"]
+    assert score["ghostDoubled"]
+    assert not isolated.ghost_score(front, front, side, box)["ghostDoubled"]
+    held = {
+        "view": "front", "speaking": False, "head": [0, 0, 80, 80], "defects": [],
+        "lids": "closed", "turning": False, "blend": 0.0, "silhouetteIou": 0.99, "edgePx": 2.0, "ghost": False,
+    }
+    sequence = []
+    for view in isolated.SEQUENCE:
+        sequence.extend([{**held, "view": view} for _ in range(3)])
+    sequence[4] = {**sequence[4], "defects": ["ghost"], "ghost": True, "turning": True}
+    report = isolated.judge(sequence)
+    assert not report["pass"]
+    assert "ghost" in report["defects"]
+
+
+def test_a_hard_view_cut_fails_the_silhouette_gate():
+    held = {
+        "view": "front", "speaking": False, "head": [10, 10, 40, 40], "defects": [],
+        "lids": "closed", "turning": False, "blend": 0.0, "silhouetteIou": 0.99, "edgePx": 2.0,
+    }
+    cut = {
+        **held, "view": "left", "turning": False, "silhouetteIou": 0.83, "edgePx": 47.0,
+    }
+    rows = [held, held, cut, {**cut, "silhouetteIou": 0.99, "edgePx": 2.0}]
+    report = isolated.judge(rows)
+    assert not report["pass"]
+    assert "silhouette_jump" in report["defects"]
+    assert "silhouette_iou" in report["defects"]
+
+
+def test_a_turn_keeps_one_painting_and_a_short_blink(tmp_path):
+    skin = _pack(tmp_path)
+    actor = puppet_actor.load(skin)
+    assert actor is not None
+    script = [
+        {"speaker": 0, "text": "a", "startMs": 0, "endMs": 1500, "view": "front", "emotion": "neutral"},
+        {"speaker": 0, "text": "b", "startMs": 2700, "endMs": 4200, "view": "left", "emotion": "neutral"},
+    ]
+    performance = puppet_actor.Performance(actor, script, 0)
+    at, _old, _new = performance.turns[0]
+    swap_frame = int(round(at * 24))
+    shut = [swap_frame]
+    index = swap_frame - 1
+    while performance.pose(index / 24, "X").lids != "open":
+        shut.append(index)
+        index -= 1
+    index = swap_frame + 1
+    while performance.pose(index / 24, "X").lids != "open":
+        shut.append(index)
+        index += 1
+    shut.sort()
+    for index in range(int((at - puppet_actor.MORPH_S) * 24), int((at + puppet_actor.MORPH_S) * 24) + 1):
+        pose = performance.pose(index / 24, "X")
+        if not pose.blend_to:
+            continue
+        painted, _info = actor.draw(pose, 1.0, (0.0, 0.0), (120, 160))
+        outgoing, incoming = actor.turn_pair(pose, 1.0, (0.0, 0.0), (120, 160))
+        shown = np.asarray(painted)
+        mix = (outgoing.astype(np.float32) + incoming.astype(np.float32)) * 0.5
+        err_one = min(
+            float(np.mean(np.abs(shown.astype(np.float32) - outgoing.astype(np.float32)))),
+            float(np.mean(np.abs(shown.astype(np.float32) - incoming.astype(np.float32)))),
+        )
+        err_mix = float(np.mean(np.abs(shown.astype(np.float32) - mix)))
+        assert err_one < err_mix, (index, err_one, err_mix)
+    assert 4 <= len(shut) <= 6, shut
+    swap = performance.pose(at, "X")
+    assert swap.lids == "closed"
+
+
+def test_a_turning_frame_scores_the_ghost_gate(tmp_path):
+    skin = _pack(tmp_path)
+    audio = tmp_path / "line.wav"
+    _wav(audio, 12.0)
+    show = isolated.Isolated(skin, audio, cues=[{"t": 0.0, "v": "X"}])
+    at, _old, _new = show.performance.turns[0]
+    show.frame(at)
+    assert "ghost" in show.frames[-1]
+    assert show.frames[-1]["ghost"] is False
+
+
+def test_the_approval_sequence_returns_to_front_between_the_sides():
+    lines = isolated.script_for(20.0)
+    assert [line["view"] for line in lines] == ["front", "left", "front", "right", "front"]
+    assert lines[1]["startMs"] > lines[0]["endMs"]
+
+
+def test_the_library_set_is_not_a_flat_card():
+    plate = np.asarray(isolated.library())
+    assert plate.shape == (isolated.H, isolated.W, 3)
+    assert plate.std() > 12
+    # Shelves on both sides, a darker board in the middle, a lighter floor.
+    shelf = plate[int(isolated.H * 80 / 720), int(isolated.W * 40 / 1280)].mean()
+    wall = plate[int(isolated.H * 80 / 720), int(isolated.W * 640 / 1280)].mean()
+    floor = plate[int(isolated.H * 600 / 720), int(isolated.W * 640 / 1280)].mean()
+    board = plate[int(isolated.H * 200 / 720), int(isolated.W * 40 / 1280)].mean()
+    assert shelf < wall + 40
+    assert floor > board
+
+
+def test_talking_does_not_move_the_isolated_head(tmp_path):
+    skin = _pack(tmp_path)
+    audio = tmp_path / "line.wav"
+    _wav(audio, 2.0)
+    show = isolated.Isolated(skin, audio, cues=[{"t": 0.0, "v": "X"}, {"t": 0.4, "v": "D"}])
+    quiet = show.frame(0.2)
+    opened = show.frame(0.5)
+    assert show.frames[0]["view"] == "front"
+    assert show.frames[0]["head"] == show.frames[1]["head"]
+    assert not np.array_equal(np.asarray(quiet), np.asarray(opened))
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_the_views_share_one_torso_width():
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    scale, origin = isolated.place(actor)
+    widths = []
+    for view in ("front", "left", "right"):
+        pose = puppet_actor.Pose(view=view, lids="closed", viseme="X")
+        puppet, _info = actor.draw(pose, scale, origin, (isolated.W, isolated.H))
+        row = int(isolated.H * 520 / 720)
+        xs = np.flatnonzero(np.asarray(puppet)[row, :, 3] > 32)
+        widths.append(int(xs[-1] - xs[0] + 1))
+    assert max(widths) - min(widths) <= 8, widths
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_a_view_change_walks_the_silhouette():
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    script = [
+        {"speaker": 0, "text": "a", "startMs": 0, "endMs": 1500, "view": "front", "emotion": "neutral"},
+        {"speaker": 0, "text": "b", "startMs": 2700, "endMs": 4200, "view": "left", "emotion": "neutral"},
+    ]
+    performance = puppet_actor.Performance(actor, script, 0)
+    at, _old, _new = performance.turns[0]
+    scale, origin = isolated.place(actor)
+    background = isolated.library()
+    previous = None
+    worst_edge = 0.0
+    worst_iou = 1.0
+    steps = int(puppet_actor.MORPH_S * 2 * isolated.FPS) + 2
+    start = at - puppet_actor.MORPH_S
+    for index in range(steps):
+        pose = performance.pose(start + index / isolated.FPS, "X")
+        puppet, info = actor.draw(pose, scale, origin, (isolated.W, isolated.H))
+        canvas = background.convert("RGBA")
+        canvas.alpha_composite(puppet)
+        mask = isolated.silhouette(canvas.convert("RGB"), background)
+        step = isolated.swap_step(previous, mask, int(info["head"][3]))
+        if previous is not None:
+            worst_edge = max(worst_edge, step["edgePx"])
+            worst_iou = min(worst_iou, step["silhouetteIou"])
+        previous = mask
+    assert worst_edge <= isolated.EDGE_PX, worst_edge
+    assert worst_iou >= isolated.IOU_MIN, worst_iou
+
+
+OLD_CLIP = Path("/tmp/work/einstein_7083f91.mp4")
+
+
+@pytest.mark.skipif(
+    not OLD_CLIP.is_file() or not (PACK / "views" / "left" / "view.json").is_file(),
+    reason="the 7083f91 clip or the validated pack is not on this machine",
+)
+def test_the_7083f91_crossfade_fails_the_ghost_gate():
+    """The approved-looking 7083f91 turn is a transparent double face. The gate has to catch it."""
+    import subprocess
+
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    scale, origin = isolated.place(actor)
+    background = isolated.library().convert("RGBA")
+
+    def plate(view: str) -> tuple[np.ndarray, list[float]]:
+        pose = puppet_actor.Pose(view=view, lids="closed", viseme="X")
+        puppet, info = actor.draw(pose, scale, origin, (isolated.W, isolated.H))
+        canvas = background.copy()
+        canvas.alpha_composite(puppet)
+        return np.asarray(canvas.convert("RGB")), info["head"]
+
+    plates = {view: plate(view) for view in ("front", "left", "right")}
+
+    def frame_at(index: int) -> np.ndarray:
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(OLD_CLIP),
+            "-vf", f"select=eq(n\\,{index})", "-vsync", "0", "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ])
+        return np.frombuffer(raw, np.uint8).reshape(isolated.H, isolated.W, 3)
+
+    ghosts = []
+    for index, old, new in ((97, "front", "left"), (202, "left", "front"), (306, "front", "right"), (411, "right", "front")):
+        head_a, head_b = plates[old][1], plates[new][1]
+        box = [min(head_a[0], head_b[0]), min(head_a[1], head_b[1]), max(head_a[2], head_b[2]), max(head_a[3], head_b[3])]
+        score = isolated.ghost_score(frame_at(index), plates[old][0], plates[new][0], box)
+        ghosts.append(score["ghost"])
+    assert all(ghosts), ghosts
+    held = isolated.ghost_score(frame_at(40), plates["front"][0], plates["left"][0], plates["front"][1])
+    assert not held["ghost"]
+
+
+SMEAR_CLIP = Path("/tmp/work/einstein_11437a6.mp4")
+
+
+@pytest.mark.skipif(
+    not SMEAR_CLIP.is_file() or not (PACK / "views" / "left" / "view.json").is_file(),
+    reason="the 11437a6 clip or the validated pack is not on this machine",
+)
+def test_the_11437a6_scanline_smear_fails_the_smear_gate():
+    """The 11437a6 turn shears the hair into horizontal shelves. Held views stay clean."""
+    import subprocess
+
+    background = isolated.library()
+
+    def frame_at(index: int) -> np.ndarray:
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(SMEAR_CLIP),
+            "-vf", f"select=eq(n\\,{index})", "-vsync", "0", "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ])
+        return np.frombuffer(raw, np.uint8).reshape(isolated.H, isolated.W, 3)
+
+    show = isolated.Isolated(PACK, Path("/tmp/work/voice.wav"), cues=[{"t": 0.0, "v": "X"}])
+    smeared = []
+    for index in range(97, 109):
+        pose = show.performance.pose(index / isolated.FPS, "X")
+        score = isolated.smear_score(frame_at(index), background, show._smear_sprites(pose))
+        smeared.append(score["smear"])
+    assert all(smeared), smeared
+    for index in (40, 130, 250, 350, 450):
+        assert not isolated.smear_score(frame_at(index), background)["smear"], index
+
+    for index in (40, 97, 99, 102, 107, 130, 202, 306, 411):
+        frame = np.asarray(show.frame(index / isolated.FPS))
+        assert not show.frames[-1]["smear"], (index, show.frames[-1])
+        assert frame.shape == (isolated.H, isolated.W, 3)
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_the_validated_front_is_not_the_left_view():
+    actor = puppet_actor.load(PACK)
+    assert actor is not None and set(actor.views) == {"front", "left", "right"}
+    front = (actor.views["front"].folder / "head.png").read_bytes()
+    left = (actor.views["left"].folder / "head.png").read_bytes()
+    right = (actor.views["right"].folder / "head.png").read_bytes()
+    assert front != left and front != right and left != right

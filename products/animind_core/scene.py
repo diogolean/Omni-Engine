@@ -14,6 +14,7 @@ The parody label is always baked in. Frames go to
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
@@ -33,6 +34,40 @@ XFADE_S = 0.0
 
 
 _LAYER_IMAGES: dict[str, Image.Image] = {}
+# dock.key_backdrop keys its cache by id(image). CPython reuses an id as soon
+# as the source is freed, and the next key then returns the previous plate.
+_KEY_SOURCES: list[Image.Image] = []
+
+
+def _pin_key_source(img: Image.Image) -> Image.Image:
+    """Keep a key_backdrop source alive so its id cannot be reused."""
+    _KEY_SOURCES.append(img)
+    if len(_KEY_SOURCES) > 128:
+        live = dock._KEYED
+        _KEY_SOURCES[:] = [held for held in _KEY_SOURCES if id(held) in live]
+        _KEY_SOURCES.append(img)
+    return img
+
+
+def _open_stage_edge(img: Image.Image) -> Image.Image:
+    """Let a black stage key when a warp left the border transparent.
+
+    ``dock.key_backdrop`` flood-fills pure black that touches the canvas edge.
+    A camera warp can leave that border at alpha 0 and the card just inside it
+    opaque, so the fill never starts and the bust stays on a rectangle. Painting
+    a transparent border as opaque black lets the existing key reach the card.
+    An already-opaque black stage is left alone.
+    """
+    arr = np.array(img.convert("RGBA"))
+    edge = np.zeros(arr.shape[:2], dtype=bool)
+    edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+    clear = edge & (arr[..., 3] <= 8)
+    if not clear.any() or bool(np.all(arr[..., 3][edge] > 8)):
+        return img
+    opened = arr.copy()
+    opened[clear, :3] = 0
+    opened[clear, 3] = 255
+    return Image.fromarray(opened)
 
 
 def layer_image(img: Image.Image | str) -> Image.Image:
@@ -272,6 +307,8 @@ class RigView:
     human_mouth: bool = False
     brow_model: dict | None = None
     px_scale: float = 1.0
+    head_ink: tuple[int, int, int, int] | None = None  # opaque head box in stage px
+    face_w: int = 0  # head ink width, not the full canvas
 
 
 def load_rig_view(view: dict[str, Any], scale: float, light: Light | None = None) -> RigView:
@@ -284,10 +321,15 @@ def load_rig_view(view: dict[str, Any], scale: float, light: Light | None = None
         with Image.open(layer["url"]) as im:
             img = im.convert("RGBA")
         if layer["name"] in dock.STAGE_LAYERS:
-            img = dock.key_backdrop(img)
+            prepared = _pin_key_source(_open_stage_edge(img))
+            img = dock.key_backdrop(prepared)
         w, h = max(1, round(layer["w"] * scale)), max(1, round(layer["h"] * scale))
         img, xy = img.resize((w, h), Image.LANCZOS), (round(layer["x"] * scale), round(layer["y"] * scale))
-        return (look.lit_layer(img, xy, size, light, rim) if light else img), xy
+        # A fresh copy, pinned, so seat_parts cannot key this layer under a
+        # recycled id and paste an unscaled head back onto the stage.
+        img = img.copy()
+        lit = look.lit_layer(img, xy, size, light, rim) if light else img
+        return _pin_key_source(lit), xy
 
     rv = RigView(size=size, side=light.side if light else 1)
     mq = view.get("mouthQA") or {}
@@ -314,6 +356,14 @@ def load_rig_view(view: dict[str, Any], scale: float, light: Light | None = None
     for emotion, layer in view.get("expressions", {}).items():
         img, xy = sized(layer, rim=False)
         rv.expressions[emotion] = (img, xy, layer.get("z", 99))
+    head = next((part for part in rv.layers if part[0] == "head"), None)
+    if head is not None:
+        ink = layer_image(head[1]).getchannel("A").point(lambda a: 255 if a > 32 else 0).getbbox()
+        if ink:
+            rv.head_ink = (head[2][0] + ink[0], head[2][1] + ink[1], head[2][0] + ink[2], head[2][1] + ink[3])
+            rv.face_w = max(1, ink[2] - ink[0])
+        else:
+            rv.face_w = layer_image(head[1]).width
     return rv
 
 
@@ -358,7 +408,8 @@ class Scene:
     def __init__(self, *, template: str, scenario: str, rigs: list[dict[str, RigView] | None], script: list[dict[str, Any]],
                  envelope: np.ndarray, env_fps: int, duration_s: float, disclaimer: str, fps: int = FPS,
                  names: list[str] | None = None, roles: list[str] | None = None, lang: str = "pt-BR",
-                 fmt: str = "16:9", style: str = "cartoon", topic: str = "") -> None:
+                 fmt: str = "16:9", style: str = "cartoon", topic: str = "",
+                 actors: list[Any] | None = None) -> None:
         # 9:16 shoots a vertical window (VWIN frame px wide) of the same 16:9 set at 1080x1920.
         self.vertical = fmt == "9:16"
         self.OW, self.OH = (1080, 1920) if self.vertical else (W, H)
@@ -379,8 +430,15 @@ class Scene:
         else:
             self.places = PLACES[self.template]
         self.style = styles.pick(style)
-        self.far, self.mid = look.plates(self.scenario, self.template, [p[0] for p in self.places])
+        from . import stage_scene  # noqa: PLC0415  # preview scenery; never a paid paint
+
+        self.far, self.mid = stage_scene.preview_plates(
+            {"scenario": self.scenario, "characterNames": names or [], "prompt": topic, "template": self.template},
+            template=self.template,
+            places=[p[0] for p in self.places],
+        )
         self.far, self.mid = styles.tint_plate(self.far, self.style), styles.tint_plate(self.mid, self.style)
+        self.debug = os.getenv("ANIMIND_SCENE_DEBUG") == "1"
         self.far_dof, self.mid_dof = look.dof_stack(self.far, look.DOF_FAR), look.dof_stack(self.mid, look.DOF_MID)
         self.lut = styles.lut(look.grade_lut(self.scenario), self.style)
         self.sat = styles.saturation(self.style)
@@ -412,6 +470,15 @@ class Scene:
         self._mouth_ref: dict[Any, Any] = {}
         n = len(self.rigs)
         self.lights = [look.light_for(self.scenario, self.template, i, self.places[min(i, len(self.places) - 1)][0]) for i in range(n)]
+        # A finished pack is drawn by the same compositor as the character page.
+        # Anything else stays on the layer stack below.
+        from . import puppet_actor  # noqa: PLC0415
+
+        self.actors = list(actors or [])
+        self.performances = [
+            puppet_actor.Performance(actor, script, i) if actor is not None else None
+            for i, actor in enumerate(self.actors)
+        ]
 
     # ------------------------------------------------------------ titles
     def _plan_titles(self) -> None:
@@ -528,7 +595,9 @@ class Scene:
         last = i == len(self.script) - 1 and len(self.script) >= 4
         if speaker < 0:
             return Shot(W / 2, H * 0.5, 1.0, "wide")
-        return self._mouth_above_captions(self._shot_for(speaker, i, quote, last), speaker)
+        return self._keep_head_in_frame(
+            self._mouth_above_captions(self._shot_for(speaker, i, quote, last), speaker), speaker,
+        )
 
     def _mouth_above_captions(self, shot: Shot, speaker: int) -> Shot:
         """Keep the rest mouth above the caption scrim on a tall head, without cropping the crown."""
@@ -538,6 +607,8 @@ class Scene:
             return shot
         mouth_y = (H * BUST_BOTTOM * SS - rv.size[1] + rest[1][1] + layer_image(rest[0]).height) / SS
         head_top = (H * BUST_BOTTOM * SS - rv.size[1]) / SS
+        if rv.head_ink is not None:
+            head_top = (H * BUST_BOTTOM * SS - rv.size[1] + rv.head_ink[1]) / SS
         limit = self.cap_y - 64
         margin = 12.0
         z = look.clamp_shot(shot).zoom * (1 + PUSH_CU)
@@ -560,6 +631,67 @@ class Scene:
         if z + 1e-6 < full:
             zoom = max(1.04, z / (1 + PUSH_CU))
         return replace(shot, cy=cy, zoom=zoom)
+
+    def _head_frame_box(self, speaker: int) -> tuple[float, float, float, float] | None:
+        """Head ink in 16:9 frame pixels at zoom 1, including hair."""
+        views = self.rigs[speaker] if 0 <= speaker < len(self.rigs) else None
+        if not views:
+            return None
+        rv = views.get("front") or next((view for view in views.values() if view is not None), None)
+        if rv is None or rv.head_ink is None:
+            return None
+        cx = W * self.places[min(speaker, len(self.places) - 1)][0]
+        x0 = cx - rv.size[0] / (2 * SS)
+        y0 = H * BUST_BOTTOM - rv.size[1] / SS
+        hx0, hy0, hx1, hy1 = rv.head_ink
+        return (x0 + hx0 / SS, y0 + hy0 / SS, x0 + hx1 / SS, y0 + hy1 / SS)
+
+    def _keep_head_in_frame(self, shot: Shot, speaker: int) -> Shot:
+        """Zoom and recentre so the hair, forehead and chin stay inside the frame.
+
+        MCU and close-up used the canvas top as the crown. A full-canvas head
+        layer made that the empty margin, and a tight push-in could still clip
+        tall hair. The ink box is the head a viewer actually sees.
+        """
+        box = self._head_frame_box(speaker)
+        if box is None:
+            return shot
+        hx0, hy0, hx1, hy1 = box
+        margin = 16.0
+        win = self.win if self.vertical else W
+        clamp = lambda s: look.clamp_shot(s, win)  # noqa: E731
+        shot = clamp(shot)
+        push = 1 + (PUSH_CU if shot.kind in ("cu", "board") else PUSH)
+        z = shot.zoom * push
+        cy, cx = shot.cy, shot.cx
+        for _ in range(8):
+            top = cy - (H / 2) / z
+            bot = cy + (H / 2) / z
+            left = cx - (win / 2) / z
+            right = cx + (win / 2) / z
+            if self.vertical:
+                # 9:16 samples a centred VWIN-wide window of the 16:9 set.
+                left = (W - win) / 2 + (win / 2) - (win / 2) / z
+                right = left + win / z
+            need_top = hy0 - margin < top
+            need_bot = hy1 + margin > bot
+            need_left = hx0 - margin < left
+            need_right = hx1 + margin > right
+            if not (need_top or need_bot or need_left or need_right):
+                break
+            if need_top or need_bot:
+                cy = (hy0 + hy1) / 2
+            if need_left or need_right:
+                cx = (hx0 + hx1) / 2
+            span_y = (hy1 - hy0) + 2 * margin
+            span_x = (hx1 - hx0) + 2 * margin
+            z_fit = min(H / max(span_y, 1.0), win / max(span_x, 1.0))
+            if z > z_fit:
+                z = max(1.04 * push, z_fit)
+        zoom = shot.zoom
+        if z + 1e-6 < shot.zoom * push:
+            zoom = max(1.04, z / push)
+        return clamp(replace(shot, cx=cx, cy=cy, zoom=zoom))
 
     def _shot_for(self, speaker: int, i: int, quote: bool, last: bool) -> Shot:
         px = self.places[min(speaker, len(self.places) - 1)][0]
@@ -768,6 +900,14 @@ class Scene:
             top = bottom - H * BUST_H * SS
             d.ellipse((cx - 150 * SS, top + H * 0.3 * SS, cx + 150 * SS, bottom + H * 0.2 * SS), fill=(42, 42, 42, 255))
             d.ellipse((cx - 85 * SS, top - lift, cx + 85 * SS, top + H * 0.32 * SS - lift), fill=(51, 51, 51, 255))
+            self._face_log.append({
+                "char": idx, "blink": "open", "emotion": "neutro", "brows": [0.0, 0.0, 0.0, 0.0],
+                "silhouette": True,
+                "head": [
+                    int(cx - 85 * SS), int(top - lift),
+                    int(cx + 85 * SS), int(top + H * 0.32 * SS - lift),
+                ],
+            })
             return
         x0, y0 = round(cx - rv.size[0] / 2), round(bottom) - rv.size[1]
         if soft:
@@ -791,6 +931,10 @@ class Scene:
                     {"char": idx, "v": "X", "layers": 1, "view": view, "box": box, "ref": self._mouth_ref[key]}
                 )
             return
+        performance = self.performances[idx] if idx < len(self.performances) else None
+        if performance is not None and not soft:
+            self._draw_performance(stage, idx, t, vis, speaking=speaking)
+            return
         lids = eyes.blink(t, 7 + idx * 13)
         from . import brow_draw  # noqa: PLC0415
 
@@ -798,9 +942,9 @@ class Scene:
         # Angry, sad, evil and perplexed squint. Happy and surprise stay wide.
         if lids == "open" and brow_draw.lid_amount(emotion) >= brow_draw.SQUINT_AT and blend >= 0.45:
             lids = "half"
-        # head micro-movements: slow sway + a small nod with the speech envelope (whole head group, mouth included)
+        # head micro-movements: a slow sway (whole head group, mouth included). Never the speech envelope:
+        # a nod that follows loudness shakes the head on every syllable.
         hx = round((math.sin(t * 0.63 + seed * 2.1) * 0.9 + math.sin(t * 1.37 + seed) * 0.4) * SS)
-        hy = round(amp * 1.5 * SS)
         brow_pose = tuple(v * blend for v in EMO_BROW_POSE.get(brow_draw.pose_key(emotion), EMO_BROW_POSE["neutro"]))
         arm_pose = tuple(v * blend for v in EMO_ARM_ROT.get(emotion, (0.0, 0.0)))
         brow = self._brow(idx, t) * SS  # legacy rigs keep their single combined brow layer
@@ -837,7 +981,12 @@ class Scene:
         if rv.human_mouth and mouth is not None and qa_robot_mouth(mouth[0]):
             face_row["robotMouth"] = True
         head = next((part for part in rv.layers if part[0] == "head"), None)
-        face_w = layer_image(head[1]).width if head is not None else 0
+        face_w = rv.face_w or (layer_image(head[1]).width if head is not None else 0)
+        if rv.head_ink is not None:
+            face_row["head"] = [
+                int(x0 + rv.head_ink[0] + hx), int(y0 + rv.head_ink[1]),
+                int(x0 + rv.head_ink[2] + hx), int(y0 + rv.head_ink[3]),
+            ]
         if mouth is not None and not rv.human_mouth:
             # A human set is already one canvas and one anchor. Rescaling a
             # viseme here changes the sprite box and the character jumps.
@@ -852,14 +1001,16 @@ class Scene:
         parts = dock.seat_parts(parts)
         mouths = [p for p in parts if p[0] == "mouth"]
         mouth_drop = 0
-        if mouths and cur_v not in "XA":
+        # A human set is filed on one canvas and one anchor. Lining an open mouth's ink up with the
+        # rest lip throws that anchor away, and the mouth hops every time it opens.
+        if mouths and cur_v not in "XA" and not rv.human_mouth:
             mouth_drop = rest_lip_drop(rv, mouths[-1], face_w)
         if mouths:  # frame trace for the video QA: how many mouth layers were drawn, and where
             m0 = mouths[-1]
             sprite = layer_image(m0[1])
             bx = sprite.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox() or (0, 0, *sprite.size)
             # Mouth follows the head's breathing offset; trace the actual painted position.
-            ox, oy = x0 + m0[2][0] + hx, y0 + m0[2][1] + round(breathe) + hy + mouth_drop
+            ox, oy = x0 + m0[2][0] + hx, y0 + m0[2][1] + round(breathe) + mouth_drop
             self._mouth_log.append({"char": idx, "v": mouth_tag, "layers": len(mouths), "view": view,
                                     "box": _qa_box((ox + bx[0], oy + bx[1], ox + bx[2], oy + bx[3]))})
         names = {p[0] for p in parts}
@@ -877,7 +1028,7 @@ class Scene:
                 continue
             # The face no longer rides the jaw: only the mouth layer changes with speech.
             dy = breathe * BREATH_SHARE.get(name, 1.0) - (amp * 2 * SS if name == "brows" else 0) + (brow if name == "brows" else 0)
-            hdx, hdy = (0, 0) if name in BODY_LAYERS else (hx, hy)
+            hdx = 0 if name in BODY_LAYERS else hx
             img = layer_image(img)
             if name == "mouth":
                 if head is not None and cur_v not in "XA":
@@ -904,9 +1055,14 @@ class Scene:
                     from . import human_eyes as human_mod  # noqa: PLC0415
                     side = 0 if name == "brow_left" else 1
                     info = rv.human_eyes or {}
+                    # The sprite is already at stage scale. The forehead is measured on the canvas.
+                    scale = rv.px_scale or 1.0
+                    tall = info.get("browHeight")
+                    forehead = info.get("forehead")
                     img, (lx, ly) = human_mod.pose_brow(
                         img, (lx, ly), brow_pose[side] * SS, brow_pose[2 + side],
-                        info.get("browHeight") or max(8, img.height), info.get("forehead"),
+                        tall * scale if tall else max(8, img.height),
+                        [float(v) * scale for v in forehead] if forehead else None,
                     )
                 box = [lx, ly, lx + img.width, ly + img.height]
                 brow_box = box if brow_box is None else [
@@ -920,7 +1076,7 @@ class Scene:
                 img = img.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
                 lx -= (img.width - original.width) // 2
                 ly -= (img.height - original.height) // 2
-            stage.alpha_composite(img, (x0 + lx + hdx, y0 + ly + round(dy) + hdy))
+            stage.alpha_composite(img, (x0 + lx + hdx, y0 + ly + round(dy)))
         if brow_box and rv.human_eyes and rv.human_eyes.get("forehead"):
             face_row["browBox"] = brow_box
             face_row["forehead"] = [int(v) for v in rv.human_eyes["forehead"]]
@@ -975,6 +1131,30 @@ class Scene:
             bias += 0.35
         facing = {"left": -1, "right": 1}.get(view, 0)
         return eyes.gaze(t, 101 + idx * 57, toward=toward, view=view, facing=facing, camera_bias=bias)
+
+    def _draw_performance(
+        self, stage: Image.Image, idx: int, t: float, vis: tuple[str, str, float], *, speaking: bool,
+    ) -> None:
+        """Draw a finished pack the way the character page does. The voice only picks the mouth."""
+        actor = self.actors[idx]
+        pose = self.performances[idx].pose(t, vis[0] if speaking else "X")
+        canvas_h = actor.canvas[1]
+        scale = fit_scale(canvas_h, self.template, idx) * SS
+        cx = W * self.places[min(idx, len(self.places) - 1)][0] * SS
+        bottom = H * BUST_BOTTOM * SS
+        origin = (cx - actor.canvas[0] * scale / 2, bottom - canvas_h * scale)
+        puppet, info = actor.draw(pose, scale, origin, stage.size)
+        stage.alpha_composite(puppet)
+        self._face_log.append({
+            "char": idx, "blink": pose.lids, "emotion": self.performances[idx].mood(t)[1],
+            "view": pose.view, "gaze": [round(pose.gaze[0], 3), round(pose.gaze[1], 3)],
+            "head": [int(v) for v in info["head"]],
+        })
+        mouth = info["mouth"]
+        self._mouth_log.append({
+            "char": idx, "v": pose.viseme, "layers": 1, "view": pose.view,
+            "box": _qa_box((int(mouth[0]), int(mouth[1]), int(mouth[2]), int(mouth[3]))),
+        })
 
     def _iris(self, iris: Image.Image, xy: tuple[int, int], socket: tuple, shift: tuple[float, float],
               gx: float, gy: float) -> tuple[Image.Image, tuple[int, int]]:
@@ -1324,9 +1504,15 @@ class Scene:
         self._face_log = []
         stage = self._stage(t, line, amp, shot)
         drift = look.handheld(t)
+        faces = []
+        for face in self._face_log:
+            row = dict(face)
+            if row.get("head"):
+                row["head"] = self._to_output(tuple(row["head"]), shot, drift)
+            faces.append(row)
         self.trace.append({"t": round(t, 3), "takes": len(cam), "blur": round(max(c[2] for c in cam), 2),
                            "mouths": [m | {"box": self._to_output(m["box"], shot, drift)} for m in self._mouth_log],
-                           "faces": self._face_log})
+                           "faces": faces})
         out = None
         for weight, shot, blur in cam:
             img = self._shoot(stage, shot, drift, blur)
@@ -1349,7 +1535,24 @@ class Scene:
             rgb = Image.blend(Image.new("RGB", (self.OW, self.OH)), rgb, fade)
         frame = rgb.convert("RGBA")
         self._overlays(frame, t, line, cam[-1][1])
+        if self.debug:
+            self._debug_overlay(frame)
         return frame
+
+    def _debug_overlay(self, frame: Image.Image) -> None:
+        """Head and mouth boxes. Production leaves this off; ``ANIMIND_SCENE_DEBUG=1`` draws it."""
+        draw = ImageDraw.Draw(frame)
+        shot = self.camera(self.trace[-1]["t"] if self.trace else 0.0)[-1][1]
+        drift = look.handheld(self.trace[-1]["t"] if self.trace else 0.0)
+        for face in self._face_log:
+            box = face.get("head")
+            if not box:
+                continue
+            x0, y0, x1, y1 = self._to_output(tuple(box), shot, drift)
+            draw.rectangle((x0, y0, x1, y1), outline=(255, 0, 0, 255), width=3)
+        for mouth in self._mouth_log:
+            x0, y0, x1, y1 = self._to_output(tuple(mouth["box"]), shot, drift)
+            draw.rectangle((x0, y0, x1, y1), outline=(0, 255, 0, 255), width=2)
 
     def frames(self) -> Iterator[np.ndarray]:
         for i in range(max(1, math.ceil(self.duration_s * self.fps))):
