@@ -39,6 +39,10 @@ GAZE_TRAVEL = (8, 4)
 
 MORPH_S = 0.68  # half of a view change: the silhouette walks while one painting stays on screen
 LEAD_S = 0.34  # the eyes leave first
+SLIDE_FRAMES = 6  # frames before the painting changes: features travel toward the turn
+SETTLE_FRAMES = 5  # frames after the change: the new view settles, with a small overshoot
+SLIDE_OF_FACE = 0.05  # of the face width
+TILT_DEG = 1.25
 EASE_S = 0.35  # brows, from one line's mood to the next
 MAX_RAISE = 0.34  # of the brow's own height
 BROW_CLEAR = 2  # canvas px kept between a brow and the eye opening
@@ -74,6 +78,7 @@ class Pose:
     dy: float = 0.0
     breath: float = 0.0
     turn: float = 0.0
+    follow: float = 0.0  # collar and shoulder shift, continuous across the painting change
     blend_from: str = ""  # outgoing view of a turn, empty when the view is held
     blend_to: str = ""  # incoming view of a turn
     blend: float = 0.0  # 0 = outgoing outline, 1 = incoming outline
@@ -499,8 +504,8 @@ class Actor:
         x0, y0 = view.box[:2]
         crop = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], np.float64)
         face = view.face(pose)
-        if pose.turn:
-            grid = self._turn_grid(view, pose.turn, scale, origin, size)
+        if pose.turn or pose.follow:
+            grid = self._turn_grid(view, pose.turn, pose.follow, scale, origin, size)
             body = _remap(view.body, body_m, grid)
             head = _remap(face, head_m @ crop, grid)
         else:
@@ -546,12 +551,12 @@ class Actor:
         held = Pose(
             view=pose.blend_from, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath,
+            breath=pose.breath, turn=pose.turn, follow=pose.follow,
         )
         incoming = Pose(
             view=pose.blend_to, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath,
+            breath=pose.breath, turn=pose.turn, follow=pose.follow,
         )
         start, info_a = self._draw_view(held, scale, origin, size)
         end, info_b = self._draw_view(incoming, scale, origin, size)
@@ -560,7 +565,7 @@ class Actor:
         return start, end, end, info_b
 
     def _turn_grid(
-        self, view: ActorView, turn: float, scale: float, origin: tuple[float, float], size: tuple[int, int],
+        self, view: ActorView, turn: float, follow: float, scale: float, origin: tuple[float, float], size: tuple[int, int],
     ) -> tuple[np.ndarray, np.ndarray]:
         """Actor-space sample points with the features slid toward the turn and the outline held."""
         xs = (np.arange(size[0], dtype=np.float32) - origin[0]) / scale
@@ -577,8 +582,46 @@ class Actor:
         neck = view.pivot[1] * fit[0] + fit[2]
         down = np.clip((ys - (neck - 0.25 * self.face_h)) / (0.5 * self.face_h), 0, 1)
         down = (down * down * (3 - 2 * down))[:, None]
-        shift = turn * (bulge(hx0, hx1)[None, :] * (1 - down) + 0.6 * bulge(bx0, bx1)[None, :] * down)
-        return (xs[None, :] - shift).astype(np.float32), np.broadcast_to(ys[:, None], shift.shape).astype(np.float32)
+        chin = view.head_ink[3] * fit[0] + fit[2]
+        brow = min(view.parts[side][1][1] for side in ("brow_left", "brow_right") if side in view.parts)
+        brow = brow * fit[0] + fit[2]
+        # Hair above the brows stays. The slide is full from the brows through the mouth, and gone at the chin.
+        crown = np.clip((ys - (brow - 36.0)) / 36.0, 0.0, 1.0)
+        crown = (crown * crown * (3.0 - 2.0 * crown))[:, None]
+        jaw = np.clip((chin - ys) / 48.0, 0.0, 1.0)
+        jaw = (jaw * jaw * (3.0 - 2.0 * jaw))[:, None]
+        hold = self._outline_hold(view, xs, ys)
+        face = bulge(hx0, hx1)[None, :] * (1 - down) * jaw * crown * hold
+        body = bulge(bx0, bx1)[None, :] * down
+        shift = turn * face + follow * body
+        # The side moving away compresses. The outline stays, because the bulge is zero there.
+        mid = 0.5 * (hx0 + hx1)
+        half = max(1.0, 0.5 * (hx1 - hx0))
+        across = (xs - mid) / half
+        sign = 1.0 if turn >= 0 else -1.0
+        recede = np.clip(-sign * across, 0.0, 1.0)
+        squeeze = 0.08 * min(1.0, abs(turn) / max(1.0, SLIDE_OF_FACE * (hx1 - hx0)))
+        pull = squeeze * recede[None, :] * (xs - mid)[None, :] * face
+        return (xs[None, :] - shift + pull).astype(np.float32), np.broadcast_to(ys[:, None], shift.shape).astype(np.float32)
+
+    def _outline_hold(self, view: ActorView, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        """1 inside the face, 0 on the hair and jaw outline, so a slide cannot move the silhouette."""
+        head, (hx, hy) = view.parts["head"]
+        alpha = np.asarray(head.getchannel("A"))
+        scale, ox, oy = view.fit
+        rows = np.clip(np.rint((ys - oy) / max(scale, 1e-3) - hy).astype(int), 0, alpha.shape[0] - 1)
+        ink = alpha[rows] > 128
+        left = np.argmax(ink, axis=1).astype(np.float32)
+        right = (alpha.shape[1] - 1 - np.argmax(ink[:, ::-1], axis=1)).astype(np.float32)
+        present = ink.any(axis=1)
+        left_x = (left + hx) * scale + ox
+        right_x = (right + hx) * scale + ox
+        # Grid x is actor canvas. Distance to the nearer outline, in those pixels.
+        dist = np.minimum(xs[None, :] - left_x[:, None], right_x[:, None] - xs[None, :])
+        weight = np.clip(dist / 40.0, 0.0, 1.0)
+        weight = weight * weight * (3.0 - 2.0 * weight)
+        weight[~present] = 0.0
+        return weight.astype(np.float32)
 
 
 def _edges(alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -844,9 +887,55 @@ class Performance:
         for start, length, degrees, nod, _raise in self.moves:
             k = _swell(t, start, length)
             rot, dy = rot + degrees * k, dy + nod * k
+        slide, tilt = self._slide(t, view)
         return Pose(
             view=view, lids=self._lids(t), gaze=self._gaze(t, view), viseme=viseme,
-            expression=self._expression(t, view), brows=self._brows(t), rot=rot, dy=dy,
-            breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx),
+            expression=self._expression(t, view), brows=self._brows(t), rot=rot + tilt, dy=dy,
+            breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx), turn=slide, follow=self._follow(t, view),
             blend_from=blend_from, blend_to=blend_to, blend=blend,
         )
+
+    def _slide(self, t: float, view: str) -> tuple[float, float]:
+        """Feature shift in actor px, and a small head tilt, around the painting change."""
+        turn = self._turning(t)
+        if turn is None:
+            return 0.0, 0.0
+        at, old, new = turn
+        ahead = 1.0 if self.actor.look_x(new) > self.actor.look_x(old) else -1.0
+        hx0, _y0, hx1, _y1 = self.actor.head_box(view)
+        peak = SLIDE_OF_FACE * max(1.0, hx1 - hx0)
+        lead = SLIDE_FRAMES / 24.0
+        settle = SETTLE_FRAMES / 24.0
+        dt = t - at
+        if -lead <= dt < 0.0:
+            k = look.ease((dt + lead) / lead)
+            return ahead * peak * k, ahead * TILT_DEG * k
+        if 0.0 <= dt <= settle:
+            u = dt / settle
+            # Arrive still carried by the turn, cross rest, and settle.
+            if u < 0.4:
+                k = 0.45 * (1.0 - u / 0.4) - 0.16 * (u / 0.4)
+            else:
+                k = -0.16 * (1.0 - (u - 0.4) / 0.6)
+            return ahead * peak * k, ahead * TILT_DEG * k
+        return 0.0, 0.0
+
+    def _follow(self, t: float, view: str) -> float:
+        """Collar shift that rises and falls through the turn, without a jump at the swap."""
+        turn = self._turning(t)
+        if turn is None:
+            return 0.0
+        at, old, new = turn
+        ahead = 1.0 if self.actor.look_x(new) > self.actor.look_x(old) else -1.0
+        hx0, _y0, hx1, _y1 = self.actor.head_box(view)
+        peak = 0.018 * max(1.0, hx1 - hx0)
+        lead = SLIDE_FRAMES / 24.0
+        settle = SETTLE_FRAMES / 24.0
+        dt = t - at
+        if dt < -lead or dt > settle:
+            return 0.0
+        if dt < 0.0:
+            k = look.ease((dt + lead) / lead)
+        else:
+            k = 1.0 - look.ease(dt / settle)
+        return ahead * peak * k

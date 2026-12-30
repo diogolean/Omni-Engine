@@ -462,6 +462,41 @@ def test_the_rejected_hair_fringe_fails_the_fringe_gate():
 
 
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_a_turn_slides_the_face_then_settles():
+    """Before the painting changes, the face slides toward the turn. After it, the new view settles."""
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    script = [
+        {"speaker": 0, "text": "a", "startMs": 0, "endMs": 1500, "view": "front", "emotion": "neutral"},
+        {"speaker": 0, "text": "b", "startMs": 2700, "endMs": 4200, "view": "left", "emotion": "neutral"},
+    ]
+    performance = puppet_actor.Performance(actor, script, 0)
+    at, _old, _new = performance.turns[0]
+    swap = int(round(at * isolated.FPS))
+    peak = performance.pose((swap - 1) / isolated.FPS, "X")
+    hx0, _y0, hx1, _y1 = actor.head_box(peak.view)
+    share = abs(peak.turn) / max(1.0, hx1 - hx0)
+    assert 0.04 <= share <= 0.06, share
+    earlier = abs(performance.pose((swap - 6) / isolated.FPS, "X").turn)
+    assert earlier < abs(peak.turn)
+    settled = performance.pose((swap + 6) / isolated.FPS, "X")
+    assert abs(settled.turn) < 0.15 * abs(peak.turn)
+    follows = [performance.pose(index / isolated.FPS, "X").follow for index in range(swap - 7, swap + 7)]
+    steps = [abs(b - a) for a, b in zip(follows, follows[1:])]
+    assert max(steps) <= 4.0, steps
+    scale, origin = isolated.place(actor)
+    slid, _info = actor.draw(peak, scale, origin, (isolated.W, isolated.H))
+    still = puppet_actor.Pose(
+        view=peak.view, lids=peak.lids, gaze=peak.gaze, viseme=peak.viseme,
+        brows=peak.brows, rot=peak.rot, breath=peak.breath,
+        blend_from=peak.blend_from, blend_to=peak.blend_to, blend=peak.blend,
+    )
+    held, _info = actor.draw(still, scale, origin, (isolated.W, isolated.H))
+    changed = np.abs(np.asarray(slid).astype(int) - np.asarray(held).astype(int)).max(axis=2) > 18
+    assert int(changed.sum()) > 800
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
 def test_the_validated_front_is_not_the_left_view():
     actor = puppet_actor.load(PACK)
     assert actor is not None and set(actor.views) == {"front", "left", "right"}

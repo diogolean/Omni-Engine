@@ -216,7 +216,8 @@ class Isolated:
             held = puppet_actor.Pose(
                 view=view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
                 expression=pose.expression, brows=pose.brows, rot=pose.rot,
-                dx=pose.dx, dy=pose.dy, breath=pose.breath, turn=pose.turn,
+                dx=pose.dx, dy=pose.dy, breath=pose.breath, turn=pose.turn, follow=pose.follow,
+                blend_from="", blend_to="", blend=0.0,
             )
             puppet, _info = self.actor.draw(held, self.scale, self.origin, (W, H))
             plates.append(self._composite(np.asarray(puppet)))
