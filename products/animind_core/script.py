@@ -744,6 +744,22 @@ def _template_text(beat: Beat, lang: str, topic: str, names: list[str], before: 
     if prev and not link(prev, kw, names=names):
         # The topic noun was already used. Name a word that is actually in the previous line.
         anchor = keyword(prev, "", nouny=False) or kw
+    if n <= 1:
+        # Nobody to answer in a monologue: these lines speak to the viewer.
+        solo = (
+            [
+                f"{anchor} looks simple until you look closely",
+                f"{anchor}: keep that idea with you",
+                f"{anchor} changes how you see the world",
+            ]
+            if lang == "en-US"
+            else [
+                f"{anchor} parece simples até a gente olhar de perto",
+                f"{anchor}: guarde essa ideia com você",
+                f"{anchor} muda o jeito de ver o mundo",
+            ]
+        )
+        return tidy(solo[index % len(solo)])
     safe = (
         [
             f"{anchor} still needs evidence, {other_name}",
