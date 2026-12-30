@@ -97,6 +97,8 @@ DETECT_PROMPT = (
     "with coordinates normalized to 0-1000."
 )
 
+FEATURES = ("face", "left_eye", "right_eye", "mouth")
+
 Box = tuple[int, int, int, int]  # x0, y0, x1, y1 in pixels
 
 
@@ -105,6 +107,26 @@ Box = tuple[int, int, int, int]  # x0, y0, x1, y1 in pixels
 
 def _gemini_key() -> str:
     return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+
+
+def _feature_boxes(raw: str) -> dict[str, list[float]]:
+    """The four boxes in a detector reply: one object, or Gemini's own list of ``{box_2d, label}``."""
+    found = re.search(r"[\[{].*[\]}]", raw, re.S)
+    if found is None:
+        raise ValueError("the detector reply has no JSON")
+    data = json.loads(found.group(0))
+    boxes: dict[str, Any] = {}
+    for item in data if isinstance(data, list) else [data]:
+        if isinstance(item, dict):
+            label = re.sub(r"[\s-]+", "_", str(item.get("label") or "").strip().lower())
+            boxes |= {label: item.get("box_2d")} if label else item
+    out: dict[str, list[float]] = {}
+    for key in FEATURES:
+        box = boxes.get(key)
+        if not isinstance(box, list) or len(box) != 4 or not all(isinstance(v, (int, float)) for v in box):
+            raise ValueError(f"the detector reply has no usable {key} box")
+        out[key] = box
+    return out
 
 
 def detect_features(image_path: Path) -> dict[str, Box]:
@@ -122,6 +144,9 @@ def detect_features(image_path: Path) -> dict[str, Box]:
     with Image.open(image_path) as im:
         w, h = im.size
     client = make_guarded_gemini_client(_gemini_key())
+    # Without a schema the model may answer with its trained box format instead of the prompt's.
+    box = types.Schema(type="ARRAY", items=types.Schema(type="INTEGER"), min_items=4, max_items=4)
+    schema = types.Schema(type="OBJECT", properties=dict.fromkeys(FEATURES, box), required=list(FEATURES))
     prompt_ref = f"{DETECT_PROMPT}\nimage-sha256:{hashlib.sha256(image_path.read_bytes()).hexdigest()}"
     with billable(
         provider="google",
@@ -134,7 +159,9 @@ def detect_features(image_path: Path) -> dict[str, Box]:
             client,
             model=DETECT_MODEL,
             contents=[types.Part.from_bytes(data=image_path.read_bytes(), mime_type="image/png"), DETECT_PROMPT],
-            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0),
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json", response_schema=schema, temperature=0,
+            ),
             kind="text",
             source="animind_core.rig.detect",
             max_attempts=1,
@@ -145,11 +172,8 @@ def detect_features(image_path: Path) -> dict[str, Box]:
             input_tokens=getattr(usage, "prompt_token_count", None),
             output_tokens=getattr(usage, "candidates_token_count", None),
         )
-    raw = response.text or ""
-    data = json.loads(re.search(r"\{.*\}", raw, re.S).group(0))
     out: dict[str, Box] = {}
-    for key in ("face", "left_eye", "right_eye", "mouth"):
-        y0, x0, y1, x1 = (float(v) for v in data[key])
+    for key, (y0, x0, y1, x1) in _feature_boxes(response.text or "").items():
         out[key] = (int(x0 * w / 1000), int(y0 * h / 1000), int(x1 * w / 1000), int(y1 * h / 1000))
     return out
 
