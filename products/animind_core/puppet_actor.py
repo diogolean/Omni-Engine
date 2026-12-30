@@ -205,6 +205,8 @@ class ActorView:
                 under.paste(pair, (px - x, py - y))
                 under.alpha_composite(single)
                 self.parts[side] = (under, (x, y))
+        if self.split_brows and "head" in self.parts:
+            self._repair_brow_skin()
 
         borne = [p for n, p in self.parts.items() if n not in BODY] + [*self.mouths.values(), *self.expressions.values()]
         self.box = (
@@ -228,6 +230,18 @@ class ActorView:
         self.fit = (1.0, 0.0, 0.0)
         # Horizontal torso scale. Face fit matches the head; this matches the shoulders.
         self.body_sx = 1.0
+
+    def _repair_brow_skin(self) -> None:
+        """The filed head still carries the pale patch where the painted brow was erased."""
+        head, (hx, hy) = self.parts["head"]
+        boxes = []
+        for side in ("brow_left", "brow_right"):
+            image, (x, y) = self.parts[side]
+            boxes.append((x - hx, y - hy, x - hx + image.width, y - hy + image.height))
+        self.parts["head"] = (brow_draw.repair_stain(head, boxes), (hx, hy))
+        for side in ("brow_left", "brow_right"):
+            image, xy = self.parts[side]
+            self.parts[side] = (brow_draw.drop_stain_skin(image), xy)
 
     # -------------------------------------------------------------- eyes
     def _load_eyes(self) -> None:

@@ -178,6 +178,9 @@ class Isolated:
             row.update(smear_score(np.asarray(rgb), self.background, self._smear_sprites(pose)))
         if row["smear"]:
             row["defects"].append("smear")
+        row.update(brow_stain_score(np.asarray(rgb), brow_boxes(self.actor, pose, self.scale, self.origin)))
+        if row["browStain"]:
+            row["defects"].append("brow_stain")
         if pose.blend_to:
             row.update(self._ghost(np.asarray(rgb), pose, info))
             if row["ghost"]:
@@ -451,6 +454,98 @@ def _shelf_on_sprite(shelf: dict[str, Any], sprites: list[dict[str, Any]]) -> bo
     return False
 
 
+def brow_boxes(
+    actor: puppet_actor.Actor, pose: puppet_actor.Pose, scale: float, origin: tuple[float, float],
+) -> list[tuple[float, float, float, float]]:
+    """Brow sprites in stage pixels. The window is wide enough for a small head turn."""
+    view = actor.views[pose.view]
+    fit, ox, oy = view.fit
+    boxes = []
+    for side in ("brow_left", "brow_right"):
+        image, (x, y) = view.parts[side]
+        x0 = (x * fit + ox) * scale + origin[0]
+        y0 = (y * fit + oy) * scale + origin[1]
+        x1 = ((x + image.width) * fit + ox) * scale + origin[0]
+        y1 = ((y + image.height) * fit + oy) * scale + origin[1]
+        boxes.append((x0, y0, x1, y1))
+    return boxes
+
+
+def brow_stain_score(frame: np.ndarray, boxes: list[tuple[float, float, float, float]]) -> dict[str, Any]:
+    """Fail a pale patch beside a brow whose luminance and hue leave the neighbouring skin."""
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    hsv = cv2.cvtColor(drawn, cv2.COLOR_RGB2HSV).astype(np.float32)
+    lab = cv2.cvtColor(drawn, cv2.COLOR_RGB2LAB).astype(np.float32)
+    lum = drawn.astype(np.float32).mean(axis=2)
+    rgb = drawn.astype(np.int16)
+    hue = np.degrees(np.arctan2(lab[..., 2] - 128.0, lab[..., 1] - 128.0))
+    # Forehead skin only. The temple beside the hair is darker and is not the erased brow.
+    skin = (lum > 168) & (lum < 224) & (rgb[..., 0] > rgb[..., 2] + 8) & (hsv[..., 1] > 40)
+    scale = drawn.shape[0] / 1080.0
+    reach = max(8, int(round(24 * scale)))
+    worst = {"dLum": 0.0, "dHue": 0.0, "dSat": 0.0, "area": 0}
+    stained = False
+    height, width = lum.shape
+    for x0, y0, x1, y1 in boxes:
+        ya = max(0, int(y0) - int(round(2 * scale)))
+        yb = min(height, int(y1) + int(round(4 * scale)))
+        above0 = max(0, int(y0) - int(round(16 * scale)))
+        above1 = max(0, int(y0) - int(round(2 * scale)))
+        for xa, xb in (
+            (max(0, int(x0) - reach), max(0, int(x0) - 1)),
+            (min(width, int(x1) + 1), min(width, int(x1) + reach)),
+        ):
+            if xb - xa < 4 or yb - ya < 4:
+                continue
+            band = skin[ya:yb, xa:xb]
+            if int(band.sum()) < 12:
+                continue
+            # Neighbour skin sits on the forehead just above this side of the brow.
+            above = skin[above0:above1, xa:xb] if above1 > above0 else np.zeros((0, 0), bool)
+            if above.size and int(above.sum()) >= 8:
+                ref_l = float(np.median(lum[above0:above1, xa:xb][above]))
+                ref_h = float(np.median(hue[above0:above1, xa:xb][above]))
+                ref_s = float(np.median(hsv[above0:above1, xa:xb, 1][above]))
+            else:
+                ref_l = float(np.median(lum[ya:yb, xa:xb][band]))
+                ref_h = float(np.median(hue[ya:yb, xa:xb][band]))
+                ref_s = float(np.median(hsv[ya:yb, xa:xb, 1][band]))
+            ll = lum[ya:yb, xa:xb]
+            hh = hue[ya:yb, xa:xb]
+            ss = hsv[ya:yb, xa:xb, 1]
+            hue_gap = np.abs(hh - ref_h)
+            hue_gap = np.minimum(hue_gap, 360.0 - hue_gap)
+            hot = band & (ll >= ref_l + 6.0) & (ll >= 188.0) & ((ss <= ref_s - 4.0) | (hue_gap >= 1.0))
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(hot.astype(np.uint8), 8)
+            for index in range(1, count):
+                area = int(stats[index, cv2.CC_STAT_AREA])
+                if area < max(12, int(round(16 * scale * scale))):
+                    continue
+                blob = labels == index
+                d_lum = float(np.median(ll[blob]) - ref_l)
+                d_sat = float(ref_s - np.median(ss[blob]))
+                d_hue = float(abs(np.median(hh[blob]) - ref_h))
+                d_hue = min(d_hue, 360.0 - d_hue)
+                if d_lum >= 6.0 and (d_hue >= 1.0 or d_sat >= 6.0):
+                    stained = True
+                    if area > worst["area"]:
+                        worst = {
+                            "dLum": round(d_lum, 2),
+                            "dHue": round(d_hue, 2),
+                            "dSat": round(d_sat, 2),
+                            "area": area,
+                        }
+    return {
+        "browStain": stained,
+        "browStainLum": worst["dLum"],
+        "browStainHue": worst["dHue"],
+        "browStainSat": worst["dSat"],
+        "browStainArea": worst["area"],
+    }
+
+
 def smear_score(
     frame: np.ndarray, background: Image.Image | np.ndarray, sprites: list[np.ndarray] | tuple[()] = (),
 ) -> dict[str, Any]:
@@ -536,6 +631,10 @@ def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "smearFrames": sum(1 for row in rows if row.get("smear")),
         "smearJump": max((row.get("smearJump") or 0.0 for row in rows), default=0.0),
         "smearBack": max((row.get("smearBack") or 0.0 for row in rows), default=0.0),
+        "browStainFrames": sum(1 for row in rows if row.get("browStain")),
+        "browStainLum": max((row.get("browStainLum") or 0.0 for row in rows), default=0.0),
+        "browStainHue": max((row.get("browStainHue") or 0.0 for row in rows), default=0.0),
+        "browStainArea": max((row.get("browStainArea") or 0 for row in rows), default=0),
         "swaps": swaps,
         "defects": sorted(set(defects)),
         "badFrames": [row for row in rows if row["defects"]][:12],
@@ -619,7 +718,9 @@ def main(argv: list[str] | None = None) -> None:
     report = render(args.pack, args.audio, args.out)
     print(json.dumps({key: report[key] for key in (
         "pass", "width", "height", "views", "headBouncePx", "blinkFrames",
-        "swapIouMin", "swapEdgePx", "smearFrames", "smearJump", "smearBack", "defects", "video", "contact", "qa",
+        "swapIouMin", "swapEdgePx", "smearFrames", "smearJump", "smearBack",
+        "browStainFrames", "browStainLum", "browStainHue", "browStainArea",
+        "defects", "video", "contact", "qa",
     )}))
     if not report["pass"]:
         raise SystemExit(1)

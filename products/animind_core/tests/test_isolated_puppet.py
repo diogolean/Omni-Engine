@@ -360,6 +360,54 @@ def test_the_11437a6_scanline_smear_fails_the_smear_gate():
         assert frame.shape == (isolated.H, isolated.W, 3)
 
 
+STAIN_CLIP = Path("/tmp/work/einstein_mesh/einstein_isolated.mp4")
+
+
+@pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
+def test_the_erased_brow_stain_fails_the_brow_gate():
+    """The pale patch beside a 3/4 brow is lighter than the forehead. The repaired views stay clean."""
+    import subprocess
+
+    from products.animind_core import brow_draw
+
+    for view in ("left", "right"):
+        folder = PACK / "views" / view
+        doc = json.loads((folder / "view.json").read_text(encoding="utf-8"))
+        layers = {layer["name"]: layer for layer in doc["layers"]}
+        head = Image.open(folder / "head.png").convert("RGBA")
+        hx, hy = int(layers["head"]["x"]), int(layers["head"]["y"])
+        boxes = []
+        for side in ("brow_left", "brow_right"):
+            layer = layers[side]
+            boxes.append((
+                int(layer["x"]) - hx, int(layer["y"]) - hy,
+                int(layer["x"]) - hx + int(layer["w"]), int(layer["y"]) - hy + int(layer["h"]),
+            ))
+        assert int(brow_draw.stain_mask(head, boxes).sum()) >= 40, view
+        repaired = brow_draw.repair_stain(head, boxes)
+        assert int(brow_draw.stain_mask(repaired, boxes).sum()) == 0, view
+
+    show = isolated.Isolated(PACK, Path("/tmp/work/voice.wav"), cues=[{"t": 0.0, "v": "X"}])
+    if STAIN_CLIP.is_file():
+        def frame_at(index: int) -> np.ndarray:
+            raw = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-i", str(STAIN_CLIP),
+                "-vf", f"select=eq(n\\,{index})", "-vsync", "0", "-frames:v", "1",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ])
+            return np.frombuffer(raw, np.uint8).reshape(isolated.H, isolated.W, 3)
+
+        for index in (150, 350):
+            pose = show.performance.pose(index / isolated.FPS, "X")
+            boxes = isolated.brow_boxes(show.actor, pose, show.scale, show.origin)
+            score = isolated.brow_stain_score(frame_at(index), boxes)
+            assert score["browStain"], (index, score)
+            assert score["browStainLum"] >= 6.0
+    for index in (40, 150, 250, 350, 450):
+        show.frame(index / isolated.FPS)
+        assert not show.frames[-1]["browStain"], (index, show.frames[-1])
+
+
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
 def test_the_validated_front_is_not_the_left_view():
     actor = puppet_actor.load(PACK)

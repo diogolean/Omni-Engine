@@ -253,17 +253,198 @@ def measure(mask: np.ndarray, rgb: np.ndarray, side: str) -> Stroke | None:
     )
 
 
+def _skin(rgba: np.ndarray) -> np.ndarray:
+    """Warm opaque pixels. Hair, brows, and the outline stay out."""
+    rgb = rgba[..., :3].astype(np.float32)
+    lum = rgb.mean(axis=2)
+    return (rgba[..., 3] > 128) & (lum > 100) & (rgb[..., 0] > rgb[..., 2] + 6)
+
+
+def fill_skin(plate: Image.Image, hole: np.ndarray) -> Image.Image:
+    """Fill a hole from the skin above and below, so the patch keeps the forehead shading.
+
+    Telea pulls colour from every side and leaves a pale, flat patch where a brow was.
+    A column sample follows the vertical shading of the skin around the hole.
+    """
+    out = np.asarray(plate.convert("RGBA")).copy()
+    hole = hole.astype(bool)
+    if not hole.any():
+        return Image.fromarray(out)
+    rgb = out[..., :3].astype(np.float32)
+    skin = _skin(out) & ~hole
+    height, width = hole.shape
+    ys, xs = np.nonzero(hole)
+    filled = np.zeros(hole.shape, bool)
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        up = dn = None
+        for dy in range(1, 48):
+            if up is None and y - dy >= 0 and skin[y - dy, x]:
+                up = (y - dy, dy)
+            if dn is None and y + dy < height and skin[y + dy, x]:
+                dn = (y + dy, dy)
+            if up and dn:
+                break
+        if up and dn:
+            colour = (rgb[up[0], x] * dn[1] + rgb[dn[0], x] * up[1]) / (up[1] + dn[1])
+        elif up:
+            colour = rgb[up[0], x]
+        elif dn:
+            colour = rgb[dn[0], x]
+        else:
+            continue
+        out[y, x, :3] = np.clip(np.rint(colour), 0, 255)
+        filled[y, x] = True
+    leftover = hole & ~filled
+    if leftover.any():
+        painted = cv2.inpaint(
+            np.ascontiguousarray(out[..., :3]), leftover.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA,
+        )
+        out[..., :3] = np.where(leftover[..., None], painted, out[..., :3])
+    return Image.fromarray(out)
+
+
+def _forehead_skin(rgba: np.ndarray) -> np.ndarray:
+    """Forehead skin. Hair highlights are bright too, and they stay out."""
+    rgb = rgba[..., :3]
+    lum = rgb.astype(np.float32).mean(axis=2)
+    sat = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[..., 1]
+    return (
+        (rgba[..., 3] > 128)
+        & (lum > 130)
+        & (lum < 205)
+        & (sat >= 58)
+        & (rgb[..., 0].astype(np.int16) > rgb[..., 2].astype(np.int16) + 8)
+    )
+
+
+def fill_forehead(plate: Image.Image, hole: np.ndarray) -> Image.Image:
+    """Fill a stain from the forehead skin above and below, so the patch keeps the shading."""
+    out = np.asarray(plate.convert("RGBA")).copy()
+    hole = hole.astype(bool)
+    if not hole.any():
+        return Image.fromarray(out)
+    rgb = out[..., :3].astype(np.float32)
+    skin = _forehead_skin(out) & ~hole
+    height, width = hole.shape
+    for y, x in zip(*np.nonzero(hole)):
+        up = dn = None
+        for dy in range(1, 36):
+            if up is None and y - dy >= 0 and skin[y - dy, x]:
+                up = (int(y - dy), dy)
+            if dn is None and y + dy < height and skin[y + dy, x]:
+                dn = (int(y + dy), dy)
+            if up and dn:
+                break
+        if up and dn:
+            colour = (rgb[up[0], x] * dn[1] + rgb[dn[0], x] * up[1]) / (up[1] + dn[1])
+        elif up:
+            colour = rgb[up[0], x]
+        elif dn:
+            colour = rgb[dn[0], x]
+        else:
+            found = None
+            for dx in range(1, 24):
+                if x - dx >= 0 and skin[y, x - dx]:
+                    found = rgb[y, x - dx]
+                    break
+                if x + dx < width and skin[y, x + dx]:
+                    found = rgb[y, x + dx]
+                    break
+            if found is None:
+                continue
+            colour = found
+        out[y, x, :3] = np.clip(np.rint(colour), 0, 255)
+    return Image.fromarray(out)
+
+
+def stain_mask(plate: Image.Image, boxes: list[tuple[int, int, int, int]]) -> np.ndarray:
+    """Washed skin beside a brow. The erased brow left it lighter and less saturated than the skin around it."""
+    rgba = np.asarray(plate.convert("RGBA"))
+    rgb = rgba[..., :3]
+    lum = rgb.astype(np.float32).mean(axis=2)
+    sat = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[..., 1].astype(np.float32)
+    skin = (
+        (rgba[..., 3] > 128)
+        & (lum > 125)
+        & (lum < 220)
+        & (sat > 40)
+        & (rgb[..., 0].astype(np.int16) > rgb[..., 2].astype(np.int16) + 10)
+    )
+    stain = np.zeros(skin.shape, bool)
+    height, width = skin.shape
+    kernel = np.ones((3, 3), np.uint8)
+    for x0, y0, x1, y1 in boxes:
+        for xa, xb in ((max(0, int(x0) - 30), int(x0)), (int(x1), min(width, int(x1) + 36))):
+            ya, yb = max(0, int(y0) - 4), min(height, int(y1) + 6)
+            if xb - xa < 4 or yb - ya < 4:
+                continue
+            band = skin[ya:yb, xa:xb]
+            if int(band.sum()) < 20:
+                continue
+            ll = lum[ya:yb, xa:xb]
+            ss = sat[ya:yb, xa:xb]
+            med = float(np.median(ll[band]))
+            med_s = float(np.median(ss[band]))
+            core = band & (ll >= med + 8) & (ss <= med_s - 6)
+            grow = band & (ll >= med + 4) & (ss <= med_s - 3)
+            grown = core.astype(np.uint8)
+            allowed = grow.astype(np.uint8)
+            previous = None
+            while previous is None or not np.array_equal(previous, grown):
+                previous = grown
+                grown = cv2.dilate(grown, kernel) & allowed
+            stain[ya:yb, xa:xb] |= grown.astype(bool)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(stain.astype(np.uint8), 8)
+    keep = np.zeros_like(stain)
+    for index in range(1, count):
+        if int(stats[index, cv2.CC_STAT_AREA]) >= 10:
+            keep |= labels == index
+    return keep
+
+
+def repair_stain(plate: Image.Image, boxes: list[tuple[int, int, int, int]]) -> Image.Image:
+    """Repaint an erased-brow stain so it follows the skin shading around it."""
+    stain = stain_mask(plate, boxes)
+    if int(stain.sum()) < 12:
+        return plate.convert("RGBA")
+    rgba = np.asarray(plate.convert("RGBA"))
+    lum = rgba[..., :3].astype(np.float32).mean(axis=2)
+    sat = cv2.cvtColor(rgba[..., :3], cv2.COLOR_RGB2HSV)[..., 1]
+    hole = cv2.dilate(stain.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    hole &= (rgba[..., 3] > 128) & (lum > 130) & (sat >= 40)
+    return fill_forehead(plate, hole)
+
+
+def drop_stain_skin(sprite: Image.Image) -> Image.Image:
+    """Drop a skin blob the brow sprite carries beside the stroke.
+
+    The erased brow left that blob on the brow layer. The stroke itself stays.
+    """
+    arr = np.array(sprite.convert("RGBA"))
+    ink = arr[..., 3] > 24
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), 8)
+    if count <= 2:
+        return sprite.convert("RGBA")
+    lum = arr[..., :3].astype(np.float32).mean(axis=2)
+    main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    changed = False
+    for index in range(1, count):
+        if index == main:
+            continue
+        blob = labels == index
+        if float(np.median(lum[blob])) > 110:
+            arr[blob, 3] = 0
+            changed = True
+    return Image.fromarray(arr) if changed else sprite.convert("RGBA")
+
+
 def erase(plate: Image.Image, mask: np.ndarray) -> Image.Image:
-    """Inpaint the painted brow so the vector layer is not a second brow."""
+    """Remove the painted brow so the vector layer is not a second brow."""
     hole = (mask.astype(np.uint8)) * 255
     hole = cv2.dilate(hole, np.ones((5, 5), np.uint8))
     if int(hole.max()) == 0:
         return plate.convert("RGBA")
-    rgb = np.ascontiguousarray(np.asarray(plate.convert("RGB")))
-    painted = cv2.inpaint(rgb, hole, 5, cv2.INPAINT_TELEA)
-    out = np.asarray(plate.convert("RGBA")).copy()
-    out[..., :3] = painted
-    return Image.fromarray(out)
+    return fill_skin(plate, hole > 0)
 
 
 def draw(stroke: Stroke, pose: Pose, style: str) -> tuple[Image.Image, tuple[int, int]]:
