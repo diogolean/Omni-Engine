@@ -6,11 +6,10 @@ Real path (Gemini key set), see :mod:`products.animind_core.rig`:
   boxes -> torso / neck / mouthless head / eyes / lids / brows layers + 9 Rhubarb mouth sprites,
   in ``left`` and ``right`` (mirror) views. ``front`` is a frontal plate only.
 Mock path (no key, or ``ANIMIND_FORCE_MOCK=1``): a flat PIL drawing cut into
-the same layers, for wiring tests. Einstein is the exception: a cached
-``albert_einstein_ca8386e2`` plate is reused when its layered cut is already
-on disk, even if the plate file is newer than the views or the front pose is
-the photograph rather than a midline bust. No image call. Without that plate the
-request fails with ``rig.EinsteinPlateMissing``. ``generator`` says which one ran.
+the same layers, for wiring tests. Einstein and Newton are the exception: their
+validated packs (``albert_einstein``, ``isaac_newton``) are returned as filed,
+under their own id, with no image call. Einstein without his pack fails with
+``rig.EinsteinPlateMissing`` rather than a drawn bust. ``generator`` says which one ran.
 """
 from __future__ import annotations
 
@@ -226,10 +225,21 @@ def find_skin(character_id: str, owner: str | None = None) -> Path | None:
     """Folder of a saved character: the owner's ``POST /v1/avatars`` puppets, then the shared ones."""
     if not re.fullmatch(r"[a-z0-9_]{1,48}", character_id or ""):
         return None
+    if character_id == rig.REJECTED_EINSTEIN_ID:
+        # Saved episodes may still name the refused plate. They get the validated one.
+        validated = find_skin(rig.EINSTEIN_PLATE_ID, owner)
+        if validated is not None:
+            return validated
     roots = [settings.data_dir() / "users" / owner / "puppets"] if owner else []
     for root in (*roots, puppets_dir()):
-        if objects.restore(root / character_id / "character.json"):
-            return root / character_id
+        skin = root / character_id
+        if not objects.restore(skin / "character.json"):
+            continue
+        # POST /v1/avatars files only the owner's record of a validated pack. The art is shared.
+        if (root != puppets_dir() and character_id in rig.VALIDATED_PUPPETS
+                and not (skin / "views").is_dir()):
+            continue
+        return skin
     return None
 
 
@@ -317,6 +327,8 @@ def _saved_rigs(name: str, art_style: str) -> list[tuple[int, str, dict[str, Any
         except (OSError, ValueError):
             continue
         score = int((character.get("qa") or {}).get("score") or 0)
+        if rig.rejected_plate(path.parent):
+            continue
         if (character.get("status") != "ready" or character.get("generator") != "gemini"
                 or character.get("artStyle") != art_style or _slug(str(character.get("name") or "")) != _slug(name)
                 or character.get("id") != path.parent.name or not (path.parent / "rig.json").is_file()):
@@ -325,14 +337,67 @@ def _saved_rigs(name: str, art_style: str) -> list[tuple[int, str, dict[str, Any
     return found
 
 
+def validated_puppet(base_url: str, *texts: str) -> dict[str, Any] | None:
+    """The approved Einstein or Newton for these names, as filed, or None.
+
+    The art is not copied, repaired or scored again. Only the record is
+    completed: layer files become URLs this core serves.
+    """
+    from . import puppet_v3  # noqa: PLC0415
+
+    character_id = rig.validated_id(*texts)
+    if character_id is None:
+        return None
+    skin = puppets_dir() / character_id
+    if not objects.restore(skin / "character.json") or not rig._einstein_views_ready(skin):
+        return None
+    try:
+        saved = json.loads((skin / "character.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or saved.get("id") != character_id or saved.get("status") != "ready":
+        return None
+
+    def url(path: Path) -> str:
+        return f"{base_url}/v1/files/puppets/{character_id}/{path.relative_to(skin).as_posix()}"
+
+    views = {
+        view: puppet_v3.publish_view(skin / "views" / view, url)
+        for view in ("front", "left", "right", "profile")
+        if puppet_v3.saved_view_ready(skin / "views" / view)
+    }
+    if not (skin / "views_contact_sheet.png").exists():
+        sheet.build_views(skin, saved.get("name", ""))
+    found = {
+        **saved,
+        "views": views,
+        "imageUrl": url(skin / "character.png"),
+        "viewsContactSheetUrl": url(skin / "views_contact_sheet.png"),
+        "reused": True,
+        "validated": True,
+    }
+    found.setdefault("gender", casting.public_gender(found))
+    found.setdefault("avatarPipeline", avatar_pipeline())
+    return found
+
+
+def _keep_validated(character_id: str) -> None:
+    if character_id in rig.VALIDATED_PUPPETS:
+        raise HTTPException(409, "validated_puppet: approved art is not redrawn")
+
+
 def reusable(name: str, art_style: str, base_url: str) -> dict[str, Any] | None:
     """A saved Gemini rig of the same persona and art style, or None.
 
+    A validated pack of that persona always wins, whatever else is saved.
     Asking for "Sócrates" again must not pay for a new image. A rig that passed
     image QA (score >= 80) wins. If the only saved rig failed QA once, that rig
     is still returned: regenerating it costs about US$0.12 and the US$0.30 cap
     is per character set. ``reuse: false`` (or a ``rawPrompt``) skips this.
     """
+    validated = validated_puppet(base_url, name)
+    if validated is not None:
+        return validated
     saved = _saved_rigs(name, art_style)
     if not saved:
         return None
@@ -455,16 +520,19 @@ def create_character(
             status="cached", metadata={"views": sorted((reused.get("views") or {}).keys())},
         )
         return reused
-    if puppets_root is None and character_type == "rig" and not req.get("rawPrompt") and (
-        req.get("reuse", True) is not False or image_cap_blocks(name, art_style)
-    ):
-        found = reusable(name, art_style, base_url)
+    if character_type == "rig":
+        # A validated pack answers every request for that person, including a redraw.
+        found = validated_puppet(base_url, name, subject, str(req.get("rawPrompt") or ""))
+        if found is None and puppets_root is None and not req.get("rawPrompt") and (
+            req.get("reuse", True) is not False or image_cap_blocks(name, art_style)
+        ):
+            found = reusable(name, art_style, base_url)
         if found:
             found["gender"] = casting.public_gender({**found, **req, "name": name, "prompt": subject})
             if req.get("voiceId"):
                 found["voiceId"] = str(req["voiceId"])
             found = _with_eye_control(found, puppets_dir() / str(found.get("id") or ""))
-            if image_cap_blocks(name, art_style):
+            if not found.get("validated") and image_cap_blocks(name, art_style):
                 found["qaWarning"] = (
                     found.get("qaWarning")
                     or f"image cost cap US${CHARACTER_SET_CAP_USD:.2f} reached for this character; reused the saved rig"
@@ -638,6 +706,7 @@ def _mock_note() -> str:
 
 def regenerate_front(character_id: str, base_url: str) -> dict[str, Any] | None:
     """Redraw the front view of a Gemini character (frontality check + one retry) and save it."""
+    _keep_validated(character_id)
     saved = load(character_id)
     if not saved:
         return None
@@ -665,6 +734,7 @@ def regenerate_front(character_id: str, base_url: str) -> dict[str, Any] | None:
 
 def rerig(character_id: str, base_url: str) -> dict[str, Any] | None:
     """Rebuild a saved character on the current layered rig from its stored shots (no image API)."""
+    _keep_validated(character_id)
     saved = load(character_id)
     if not saved:
         return None

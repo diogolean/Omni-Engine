@@ -30,7 +30,8 @@ def generate_avatar(
     if request_dry and not settings.dry_run():
         raise SpendDenied("disabled")
     dry = request_dry and settings.dry_run()
-    paid = not rig.is_einstein(name, prompt) and not dry
+    validated = characters.validated_puppet(base_url, name, prompt, str(body.get("rawPrompt") or "")) is not None
+    paid = not validated and not rig.is_einstein(name, prompt) and not dry
     if paid:
         if not image_key_present():
             raise SpendDenied("credential")
@@ -75,16 +76,19 @@ def generate_avatar(
     if result.get("generator") == "mock":
         failed.append("provider_fixture")
     views = result.get("views") or {}
-    for required in ("front", "left", "right", "profile"):
+    # A validated pack was approved with three views and a mirrored right side.
+    validated = result.get("validated") is True
+    for required in ("front", "left", "right", *(() if validated else ("profile",))):
         if required not in views:
             failed.append(f"view_{required}_missing")
-    if "mirror" in str((result.get("viewStatus") or {}).get("right") or "").lower():
+    if not validated and "mirror" in str((result.get("viewStatus") or {}).get("right") or "").lower():
         failed.append("view_right_reused_mirror")
     if (result.get("matte") or {}).get("warnings"):
         failed.append("matte_backdrop_not_flat")
     if result.get("frontEqualsLeft") is True:
         failed.append("view_front_reused_from_left")
-    opaque_heads = _opaque_view_heads(root / str(result.get("id") or ""), views)
+    skin = (characters.puppets_dir() if validated else root) / str(result.get("id") or "")
+    opaque_heads = _opaque_view_heads(skin, views)
     failed.extend(f"view_{name}_head_opaque" for name in opaque_heads)
     alignment = _alignment(views)
     failed.extend(
@@ -154,7 +158,12 @@ def generate_avatar(
     }
     if isinstance(result.get("qa"), dict):
         result["qa"]["costUsd"] = None
-    if result.get("generator") == "mock" or dry:
+    if validated:
+        actual = [
+            "products.animind_core.characters.validated_puppet",
+            "products.animind_core.eye_control.assess_skin",
+        ]
+    elif result.get("generator") == "mock" or dry:
         actual = [
             "products.animind_core.characters.create_character",
             "products.animind_core.rig.build_mock_rig",

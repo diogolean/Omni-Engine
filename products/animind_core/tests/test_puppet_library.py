@@ -45,7 +45,8 @@ def test_opaque_board_does_not_count_as_the_original(tmp_path, monkeypatch):
     assert by_id["board_only"]["contactSheet"]["provesOriginal"] is False
     assert by_id["board_only"]["sourceOriginal"]["present"] is False
     assert by_id["board_only"]["ready"] is False
-    assert any(row["path"].endswith("albert_einstein_ca8386e2") and row["exists"] is False for row in body["searched"])
+    assert any(row["path"].endswith("/albert_einstein") and row["exists"] is False for row in body["searched"])
+    assert not any("ca8386e2" in row["path"] for row in body["searched"])
     assert body["scenario"] == {"embedded": False, "control": "shared", "states": ["on", "off"]}
     charge = tmp_path / "recovered" / "einstein_v1"
     charge.mkdir(parents=True)
