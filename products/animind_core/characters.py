@@ -9,8 +9,8 @@ Mock path (no key, or ``ANIMIND_FORCE_MOCK=1``): a flat PIL drawing cut into
 the same layers, for wiring tests. Einstein is the exception: a cached
 ``albert_einstein_ca8386e2`` plate is reused when its layered cut is already
 on disk, even if the plate file is newer than the views or the front pose is
-the photograph rather than a midline bust. Otherwise the procedural bust is
-painted. No image call. ``generator`` says which one ran.
+the photograph rather than a midline bust. No image call. Without that plate the
+request fails with ``rig.EinsteinPlateMissing``. ``generator`` says which one ran.
 """
 from __future__ import annotations
 
@@ -531,7 +531,7 @@ def create_character(
                 skin.mkdir(parents=True, exist_ok=True)
                 mode, note = "mock", f"Gemini indisponível: {str(exc)[:200]}"
             else:
-                if built.get("generator") in {"procedural", "cached-plate"}:
+                if built.get("generator") == "cached-plate":
                     mode = str(built["generator"])
                     note = str(built.get("note") or "")
             finally:
@@ -540,10 +540,9 @@ def create_character(
                 rig.reset_budget()
         if built is None and character_type != "stick" and rig.is_einstein(subject, name):
             built = rig.build_einstein_product(skin, url)
-            mode = str(built.get("generator") or "procedural")
+            mode = str(built["generator"])
             plate_note = str(built.get("note") or "")
-            # A dead key still explains the miss. The no-key mock line does not:
-            # this skin is the Einstein bust, not the flat stand-in.
+            # A dead key still explains why Gemini did not draw. The no-key mock line does not apply here.
             billing = note and any(
                 token in note.lower() for token in ("402", "indispon", "depleted", "provider unavailable")
             )
@@ -554,6 +553,9 @@ def create_character(
                 if character_type == "stick"
                 else rig.build_mock_rig(name, skin, url)
             )
+        if character_type != "stick" and built.get("generator") == "procedural":
+            # Only a stick may be drawn by code. A drawn bust is never a ready character.
+            raise rig.EinsteinPlateMissing(built.get("plateSearch") or [])
 
     character = {
         "id": character_id,

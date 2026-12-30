@@ -124,10 +124,9 @@ def test_procedural_einstein_bust_is_not_marked_ready_and_is_not_rewritten(tmp_p
     The web's pupil centroid is that dark mass. Marking the bust separable would
     disagree with it. The files stay as the painter wrote them.
     """
-    from products.animind_core import rig
+    from products.animind_core.tests.test_einstein_product import make_plate
 
-    skin = tmp_path / "einstein"
-    rig.build_einstein_product(skin, lambda path: path.name)
+    skin = make_plate(tmp_path / "einstein")
     before = {path.relative_to(skin).as_posix(): path.read_bytes() for path in skin.rglob("*") if path.is_file()}
     report = eye_control.assess_skin(skin)
     after = {path.relative_to(skin).as_posix(): path.read_bytes() for path in skin.rglob("*") if path.is_file()}
