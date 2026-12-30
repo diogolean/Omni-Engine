@@ -75,6 +75,20 @@ def generate_avatar(
     failed = list((result.get("qa") or {}).get("failed") or [])
     if result.get("generator") == "mock":
         failed.append("provider_fixture")
+    # Matrix QA is offline. A validated pack is scored as filed; a new pack is repaired first.
+    from .matrix.settle import after_generation  # noqa: PLC0415
+
+    matrix_skin = (characters.puppets_dir() if result.get("validated") is True else root) / str(result.get("id") or "")
+    matrix_report = after_generation(matrix_skin, validated=result.get("validated") is True)
+    if matrix_report is not None:
+        result["matrix"] = {
+            "schema": matrix_report.get("schema"),
+            "ready": matrix_report.get("ready"),
+            "failedGates": matrix_report.get("failedGates") or [],
+        }
+        # Validated packs stay ready as filed. A new character is ready only when the matrix passes.
+        if not matrix_report.get("ready") and result.get("validated") is not True:
+            failed.extend(f"matrix_{gate}" for gate in (matrix_report.get("failedGates") or ["failed"]))
     views = result.get("views") or {}
     # A validated pack was approved with three views and a mirrored right side.
     validated = result.get("validated") is True

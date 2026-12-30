@@ -235,11 +235,12 @@ def problems(record: Any) -> list[str]:
     views = record.get("views")
     if not isinstance(views, dict):
         return [*found, "views is not an object"]
+    present = {pack_view(name) for name in views}
     for name in REQUIRED_VIEWS:
-        if name not in views:
+        if name not in present:
             found.append(f"view {name} is missing")
     for name, view in views.items():
-        if name not in VIEWS:
+        if pack_view(name) not in VIEWS:
             found.append(f"view {name} is not in the contract")
             continue
         for key in ("eyeLine", "chin", "face", "mouth", "eyes"):

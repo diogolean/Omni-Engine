@@ -1,0 +1,96 @@
+"""Contact sheet of the web matrix. A missing or failed cell is drawn in red."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from . import contract
+from .compose import BACKDROP, Compositor, face_box
+from .gates import Check
+from .pack import Pack
+
+CELL = 92
+LABEL = 118
+RED = (196, 42, 42, 255)
+INK = (28, 28, 32, 255)
+PAPER = (244, 241, 234, 255)
+
+
+def _font(size: int) -> ImageFont.ImageFont:
+    try:
+        return ImageFont.truetype("DejaVuSans.ttf", size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _pose(column: dict[str, str]) -> dict:
+    group, label = column["group"], column["label"]
+    if group == "mouth":
+        return {"mouth": label, "lid": "open", "expression": "neutral", "gaze": (0.0, 0.0)}
+    if group == "eyes":
+        if label == "half":
+            return {"mouth": "X", "lid": "half", "expression": "neutral", "gaze": (0.0, 0.0)}
+        if label == "closed":
+            return {"mouth": "X", "lid": "closed", "expression": "neutral", "gaze": (0.0, 0.0)}
+        gaze = {"gaze_left": (-1.0, 0.0), "gaze_right": (1.0, 0.0)}.get(label, (0.0, 0.0))
+        return {"mouth": "X", "lid": "open", "expression": "neutral", "gaze": gaze}
+    if group == "brows":
+        expression = {"raised_max": "surprised", "frown": "angry"}.get(label, "neutral")
+        return {"mouth": "X", "lid": "open", "expression": expression, "gaze": (0.0, 0.0)}
+    return {"mouth": "rest", "lid": None, "expression": label, "gaze": None}
+
+
+def _failed(checks: list[Check], view: str, column: dict[str, str]) -> bool:
+    marks = {mark for check in checks if not check.passed and check.view in {view, "front", "pack"} for mark in check.marks}
+    group, label = column["group"], column["label"]
+    if group == "mouth" and (f"mouth:{label}" in marks or any(check.gate.startswith("mouth") and not check.passed and check.view == view for check in checks)):
+        return f"mouth:{label}" in marks or label in {"X", "D"}
+    if group == "eyes" and any(mark.startswith("lid:") or mark.startswith("eyes:") for mark in marks):
+        return True
+    if group == "brows" and any(check.gate == "brows" and not check.passed and check.view == view for check in checks):
+        return True
+    if group == "expression" and f"expression:{label}" in marks:
+        return True
+    return any(not check.passed and check.view == view and check.gate in {"completeness", "true_front", "scale", "skin", "cutout"} for check in checks)
+
+
+def build(pack: Pack, checks: list[Check], path: Path) -> Path:
+    """One row per matrix view, one column per web matrix column."""
+    columns = contract.columns()
+    rows = [name for name in contract.VIEWS if name in pack.views or name in contract.REQUIRED_VIEWS]
+    width = LABEL + len(columns) * CELL
+    height = 36 + LABEL + len(rows) * CELL
+    sheet = Image.new("RGBA", (width, height), PAPER)
+    draw = ImageDraw.Draw(sheet)
+    font, small = _font(14), _font(10)
+    draw.text((8, 8), f"{pack.name}  {contract.SCHEMA}", fill=INK, font=font)
+    for index, column in enumerate(columns):
+        draw.text((LABEL + index * CELL + 4, 40), column["label"][:10], fill=INK, font=small)
+    for row, name in enumerate(rows):
+        y = 36 + LABEL + row * CELL
+        draw.text((8, y + 36), contract.web_view(name), fill=INK, font=small)
+        view = pack.views.get(name)
+        for index, column in enumerate(columns):
+            x = LABEL + index * CELL
+            box = (x + 2, y + 2, x + CELL - 2, y + CELL - 2)
+            missing = view is None or view.face is None
+            if not missing and column["group"] == "mouth" and view.mouth(column["label"]) is None:
+                missing = True
+            if not missing and column["group"] == "expression" and view.mouth(contract.expression(column["label"]).mouth) is None:
+                missing = True
+            if missing:
+                draw.rectangle(box, fill=RED)
+                draw.text((x + 8, y + 36), "Missing", fill=(255, 255, 255, 255), font=small)
+                continue
+            pose = _pose(column)
+            cell = Compositor(view, face_box(view), BACKDROP).cell(
+                pose["mouth"], lid=pose["lid"], expression=pose["expression"], gaze=pose["gaze"],
+            )
+            cell = cell.resize((CELL - 6, CELL - 6), Image.Resampling.LANCZOS)
+            sheet.paste(cell, (x + 3, y + 3))
+            if _failed(checks, name, column):
+                draw.rectangle(box, outline=RED, width=3)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.convert("RGB").save(path, format="PNG", optimize=True)
+    return path
