@@ -10,7 +10,7 @@ import os
 from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException, Request
-from starlette.concurrency import run_in_threadpool
+from fastapi.concurrency import run_in_threadpool
 
 from . import longform, owner, serverless
 from .spend import ledger

@@ -509,6 +509,21 @@ def test_real_chapters_keep_one_voice_and_cut_without_a_fade(host, monkeypatch):
     assert done["result"]["videoCopied"] is True
 
 
+def test_a_missing_rig_fails_the_chapter(monkeypatch, tmp_path):
+    monkeypatch.setattr(longform.characters, "find_skin", lambda *_args, **_kwargs: None)
+    request = {
+        "character": {"id": "ada", "name": "Ada"}, "language": "en-US", "format": "16:9",
+        "style": "cartoon", "topic": "engines",
+    }
+    plan = {"voice": {}, "chapters": [{"title": "", "scenario": "studio", "camera": "steady", "lines": []}]}
+    try:
+        longform.render_chapter(request, plan, 0, "user_one", tmp_path, lambda *_args: None)
+    except FileNotFoundError as exc:
+        assert "ada" in str(exc)
+    else:
+        raise AssertionError("a missing rig must not render")
+
+
 def _light(path) -> np.ndarray:
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", str(path), "-vf", "scale=32:18", "-pix_fmt", "gray", "-f", "rawvideo", "-"],

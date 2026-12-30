@@ -823,6 +823,8 @@ def render_chapter(request: dict[str, Any], plan: dict[str, Any], index: int, ow
     character, lang, fmt = request["character"], request["language"], request["format"]
     language = languages.profile(lang)
     skin = characters.find_skin(str(character.get("id") or ""), owner_id)
+    if skin is None:
+        raise FileNotFoundError(f"character rig is missing: {character.get('id') or ''}")
     # The scene fades at its own ends. Inside the episode those frames are rendered for no one: the
     # picture starts after the fade-in and stops before the fade-out, so a seam is a plain cut.
     skipped = 0.0 if index == 0 else scene.FADE_IN_S
@@ -831,7 +833,7 @@ def render_chapter(request: dict[str, Any], plan: dict[str, Any], index: int, ow
     tail = titles.END_S if last else TAIL_S
 
     lines, sources, pieces, t = [], set(), [_silence(lead)], lead
-    available = None if skin is None else tuple(
+    available = tuple(
         view for view in ("front", "left", "right") if (skin / "views" / view / "view.json").is_file()
     )
     for i, planned in enumerate(chapter["lines"]):
@@ -860,8 +862,6 @@ def render_chapter(request: dict[str, Any], plan: dict[str, Any], index: int, ow
     limit = serverless.max_duration_s()
     if limit is not None and seconds > limit:
         warnings.append(f"{seconds:.0f}s is over this host's {limit:g}s per render")
-    if skin is not None and any(frameqa.preflight_happy(skin / "views" / view) for view in ("front", "left", "right")):
-        warnings += render._repair_cast_mouths([skin])
     name = str(character.get("name") or "")
     disclaimer = {
         "pt-BR": render.PARODY_DISCLAIMER, "en-US": render.PARODY_DISCLAIMER_EN,
@@ -898,13 +898,6 @@ def render_chapter(request: dict[str, Any], plan: dict[str, Any], index: int, ow
     video = work / "preview.mp4"
     film, trace = shoot()
     report = frameqa.check(video, trace)
-    spent = time.perf_counter() - began
-    if not report["pass"] and (not serverless.enabled() or 2 * spent < 0.8 * serverless.INVOCATION_S):
-        repaired = render._repair_cast_mouths([skin])
-        if repaired:
-            warnings += repaired
-            film, trace = shoot()
-            report = frameqa.check(video, trace)
     report = render.settle_frame_qa(video, report, repaired=warnings)
     beat(0.95)
     for file in ("preview.mp4", "voice.wav"):
