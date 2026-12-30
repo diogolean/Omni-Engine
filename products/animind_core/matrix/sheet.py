@@ -52,7 +52,11 @@ def _failed(checks: list[Check], view: str, column: dict[str, str]) -> bool:
         return True
     if group == "expression" and f"expression:{label}" in marks:
         return True
-    return any(not check.passed and check.view == view and check.gate in {"completeness", "true_front", "scale", "skin", "cutout"} for check in checks)
+    if group in {"mouth", "expression"} and any(
+        check.gate == "side_mouths" and not check.passed and view in check.note for check in checks
+    ):
+        return True
+    return any(not check.passed and check.view == view and check.gate in {"completeness", "true_front", "scale", "skin", "cutout", "body"} for check in checks)
 
 
 def build(pack: Pack, checks: list[Check], path: Path) -> Path:

@@ -177,6 +177,18 @@ def test_synthetic_pack_is_scored(tmp_path):
     assert "head" not in " ".join(item["note"] for item in record["failed"] if item["gate"] == "completeness")
 
 
+def test_sheet_marks_front_derived_mouths_and_a_provisional_body():
+    from products.animind_core.matrix import gates, sheet
+
+    checks = [
+        gates.Check("side_mouths", "pack", False, 2, 0, "three-quarter mouths are the front set: left, right"),
+        gates.Check("body", "left", False, True, False, "provisional torso"),
+    ]
+    assert sheet._failed(checks, "left", {"group": "mouth", "label": "X"})
+    assert sheet._failed(checks, "left", {"group": "eyes", "label": "open"})
+    assert not sheet._failed(checks, "front", {"group": "eyes", "label": "open"})
+
+
 def test_charge_rebuild_mirrors_right_mouths_and_stays_unready(tmp_path):
     from products.animind_core.matrix import charge
 
