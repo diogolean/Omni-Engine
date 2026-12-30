@@ -251,8 +251,8 @@ character (Wikiquote MediaWiki API, cached as YAML in `ANIMIND_DATA_DIR/personas
   `REEL_REEL_BUDGET_USD=0.15 MAX_GOOGLE_COST_PER_RUN_USD=0.15 GOOGLE_COST_ALLOW_ABOVE_CEILING=1`.
 - Memory: local BiRefNet on CPU peaks near 8 GB while a character is cut; it is freed after each request,
   and characters are built one at a time. `ANIMIND_MATTE_PROVIDER=fal` (`FAL_KEY`) or `replicate`
-  (`REPLICATE_API_TOKEN`) runs hosted BiRefNet instead, so CORE can matte without the 16 GiB local worker.
-  Default remains `local`. See `docs/deploy.md`.
+  (`REPLICATE_API_TOKEN`) runs hosted BiRefNet instead, and `chroma` or `auto` need no key at all.
+  Default remains `local`. See `docs/deploy.md`, which also covers the Vercel deployment.
 
 ```bash
 pip install -r requirements.txt -r products/animind_core/requirements.txt

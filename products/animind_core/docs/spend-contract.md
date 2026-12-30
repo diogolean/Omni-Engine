@@ -54,8 +54,8 @@ estimate is positive and below 1 cent. It is not the measured bill.
 
 `GET /v1/jobs/{id}` and `GET /v1/files/…` do not reserve. Polling reads rows
 already stored for that job. A job that exists only in the ledger after a
-restart returns `status: "unknown"` plus `usage`. The MP4 itself is still in
-process memory.
+restart returns `status: "unknown"` plus `usage`. With `ANIMIND_SERVERLESS=1`
+the job itself is a Postgres row and the MP4 is in Blob.
 
 ## What the web must do
 
@@ -88,6 +88,7 @@ Gemini standard paid-tier prices were checked 2026-11-08 at
 | Model | Input | Cache input | Output |
 | --- | --- | --- | --- |
 | `gemini-2.5-flash` | $0.30 / 1M | $0.03 / 1M | $2.50 / 1M including thinking |
+| `gemini-3.5-flash-lite` (checked 2026-12-30) | $0.30 / 1M | $0.03 / 1M | $2.50 / 1M including thinking |
 | `gemini-2.5-flash-image` | $0.30 / 1M text/image tokens | — | $0.039 / image up to 1024×1024 |
 
 The image row is composite: $0.039 is not all-in because input is charged too.
@@ -102,8 +103,13 @@ or database URL, refuses the provider call before the socket opens. The global
 budget includes admin; the user budget resets by UTC day, and
 `ANIMIND_SPEND_REQUEST_CENTS` caps one request. The ledger is Postgres
 (`ANIMIND_SPEND_DATABASE_URL`),
-with one transaction around the row lock, the hold, and the insert. There is
-no in-memory fallback.
+with one transaction around the row lock, the hold, and the insert. One host
+with a persistent disk may use `ANIMIND_SPEND_LEDGER=sqlite` instead; it is
+refused on serverless hosts (`docs/deploy.md`). There is no in-memory fallback.
+
+A process killed between the provider call and its settlement leaves a reserved
+row. After 15 minutes the next reservation settles it as `uncertain`: the
+concurrency slot is freed and the money stays counted.
 
 ## Coverage
 
@@ -115,7 +121,8 @@ no in-memory fallback.
 | Gemini image | image count plus input tokens when observed | official composite rate; incomplete observation stays null |
 | Together / OpenRouter images | image count | unavailable unless the operator table has the model |
 | DashScope and fal adapters | no socket; the guard refuses when a request frame is active | unavailable |
-| Hosted BiRefNet matte (`fal-ai/birefnet`, `men1scus/birefnet`) | one image per cut | unavailable unless the operator table has the model |
+| Chroma matte | `not_charged`, reason `local` | no provider call |
+| Hosted BiRefNet matte (`fal-ai/birefnet`, `men1scus/birefnet`) | one image per distinct picture | unavailable unless the operator table has the model |
 | edge-tts retries | attempt count, cost null, reason `unpriced_transport` | not a keyed API |
 | Local script cache | `not_charged`, tokens null, reason `cache` | no provider call |
 | `POST /v1/plan` | no provider call | planner is local |

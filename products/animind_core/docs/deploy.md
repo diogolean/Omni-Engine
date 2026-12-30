@@ -1,108 +1,194 @@
 # Deploy Animind CORE
 
-Goal: host the CORE API so the web generation button can call
-`POST /v1/avatars` → `GET /v1/avatars/{id}` end to end. Paid spend stays
-blocked until Diogo sets `ANIMIND_AVATAR_SPEND_APPROVED=1` and the ledger
-limits.
+The web app (`diogolean/animindly`) calls CORE from its server routes through
+`ANIMINDLY_CORE_URL` and `ANIMINDLY_CORE_KEY`. While that URL is unset and
+`ANIMINDLY_CORE_MOCK=1`, the web's `/api/health` answers `{"mode":"mock"}`.
 
-## Image
+## Choice: a Vercel container function
 
-Build from the repository root:
+CORE is a second Vercel project built from this repository. `vercel.json`
+points at `deploy/docker/Dockerfile.animind-core-vercel`. It scales to zero, so
+it costs nothing while nobody generates, and it needs no server.
 
-```bash
-docker build -f deploy/docker/Dockerfile.animind-core -t animind-core .
-docker run --rm -p 8787:8787 \
-  -e CORE_API_KEY \
-  -e ANIMIND_ADMIN_TOKEN \
-  -e ANIMIND_DRY_RUN=1 \
-  -e ANIMIND_CORS_ORIGINS=https://app.example \
-  -e ANIMIND_DATA_DIR=/var/lib/animind-core \
-  -v animind-data:/var/lib/animind-core \
-  animind-core
-```
+| Option | Why not |
+| --- | --- |
+| Vercel Python function | No system ffmpeg. ffmpeg, Rhubarb and OpenCV would have to be vendored into the bundle. |
+| VPS, or the 16 GiB BiRefNet worker | Fixed monthly cost. The MVP does not need the local matte. |
+| Cloud Run, Fly, Render | They work, but add a second provider next to the Neon and Blob the web already has. |
 
-Healthcheck hits `GET /v1/health` (no API key). The process is ready when
-`ok: true`.
+Container functions are a Vercel beta, available on Hobby.
 
-## Host sizing
+The image holds Python 3.12, ffmpeg, and Rhubarb Lip Sync 1.14.0 (MIT,
+downloaded at build time and checked against a pinned SHA-256). If Rhubarb is
+missing or fails on a line, `render.envelope_visemes` picks one mouth per 90 ms
+window from the loudness. The job says which ran in `visemeSource`
+(`rhubarb` or `envelope`), and `/v1/health` says which is available.
 
-| Resource | Minimum | Notes |
+## How a job survives a serverless host
+
+Vercel pauses an instance after its last response, and each instance has its
+own disk. `ANIMIND_SERVERLESS=1` (set in the image) changes three things:
+
+- **Jobs are Postgres rows** (`job_rows.py`). A job is claimed once, so two
+  instances never render it twice.
+- **Files go to Vercel Blob** (`objects.py`), and any instance restores them.
+  `/v1/files/...` still checks the owner before it reads Blob.
+- **The render runs in its own request.** `POST /v1/render` stores the job and
+  calls `POST {CORE_PUBLIC_URL}/v1/internal/jobs/{id}/run`. That request stays
+  open while it renders. `GET /v1/jobs/{id}` offers a job again if no worker
+  took it, and reports `failed` when the worker ran out of time.
+
+## Setup
+
+1. In the Vercel team, create a project from this repository. Keep the root
+   directory at the repository root. `vercel.json` deploys only `main`
+   automatically; deploy another branch with `vercel deploy --prod`.
+2. Create a **private** Blob store, connect it to the project, and add its
+   read-write token to the connection.
+3. Set the variables below for Production. Variables belong to one project, so
+   `GEMINI_API_KEY` on the web project is not visible here.
+4. Set `CORE_PUBLIC_URL` to the production domain of this project, and deploy.
+   Preview URLs sit behind Deployment Protection, so CORE cannot call itself
+   there.
+5. Check `GET /v1/health` (next section).
+6. On the web project set `ANIMINDLY_CORE_URL`, `ANIMINDLY_CORE_KEY` and
+   `ANIMINDLY_ADMIN_TOKEN`, remove `ANIMINDLY_CORE_MOCK` and
+   `ANIMIND_CORE_MOCK`, and redeploy. Real generation there also needs the
+   `ANIMINDLY_GENERATION`, `ANIMINDLY_SPEND_*` and `ANIMINDLY_PRICE_TABLE_JSON`
+   gates of that repository.
+
+Local check, with no account: `npx vercel dev -L` builds and serves the same
+container.
+
+### Variables (names only)
+
+Required to serve and render:
+
+| Name | Notes |
+| --- | --- |
+| `CORE_API_KEY` | Same value as the web's `ANIMINDLY_CORE_KEY`. |
+| `CORE_PUBLIC_URL` | Production URL of this project, no path. |
+| `ANIMIND_SPEND_DATABASE_URL` | Neon connection string: spend ledger and jobs. The web's database works; tables are prefixed `animind_core_`. |
+| `ANIMIND_SPEND_SCHEMA` | Optional. Default `public`. |
+| `BLOB_READ_WRITE_TOKEN` | Or `BLOB_STORE_ID` with Vercel OIDC. |
+| `ANIMIND_BLOB_ACCESS` | `private` (default) or `public`. Must match the store. |
+
+Required for real avatars, with values that fit one full character:
+
+| Name | Suggested |
+| --- | --- |
+| `GEMINI_API_KEY` | secret |
+| `ANIMIND_ADMIN_TOKEN` | secret, 16 characters or more |
+| `ANIMIND_SUPER_ADMIN_TOKEN` | optional secret for `GET /v1/admin/spend` |
+| `ANIMIND_GENERATION` | `1` |
+| `ANIMIND_AVATAR_SPEND_APPROVED` | `1`, only after Diogo approves the ceiling |
+| `ANIMIND_SPEND_BUDGET_CENTS` | `500` (never resets) |
+| `ANIMIND_SPEND_USER_CENTS` | `210` (per user, per UTC day) |
+| `ANIMIND_SPEND_REQUEST_CENTS` | `105` |
+| `ANIMIND_SPEND_TIMEOUT_MS` | `60000` |
+| `ANIMIND_SPEND_MAX_RETRIES` | `2` |
+| `ANIMIND_SPEND_RATE_PER_MIN` | `60` |
+| `ANIMIND_SPEND_CONCURRENCY` | `4` |
+| `ANIMIND_SPEND_MAX_INPUT_TOKENS` | `8000` |
+| `ANIMIND_SPEND_MAX_OUTPUT_TOKENS` | `4000` |
+| `ANIMIND_SPEND_MAX_TOTAL_TOKENS` | `12000` |
+| `ANIMIND_SPEND_MAX_IMAGES` | `18`, or `30` with a hosted matte |
+| `ANIMIND_SPEND_MAX_AUDIO_SEC`, `ANIMIND_SPEND_MAX_VIDEO_SEC` | `180` |
+
+Optional:
+
+| Name | Effect |
+| --- | --- |
+| `ANIMIND_AVATAR_MAX_IMAGES` | 4 to 18. Fewer images per character. The last views to go are the right and the profile, and the character is then `review_required`. |
+| `ANIMIND_AVATAR_DEADLINE_S` | Default 170 on serverless. No new image is requested after this. |
+| `ANIMIND_MAX_DURATION_S` | Default 45 on serverless. Longer episodes are shortened, with a note in `warnings`. |
+| `ANIMIND_MATTE_PROVIDER` | See below. The image sets `auto`. |
+| `FAL_KEY`, `REPLICATE_API_TOKEN`, `ANIMIND_PRICE_TABLE_JSON` | Hosted matte. |
+| `ANIMIND_MATTE_TIMEOUT_S` | Default 180. Use 30 on serverless. |
+| `ANIMIND_CORS_ORIGINS` | Not needed while only the web server calls CORE. |
+| `ANIMIND_DRY_RUN`, `ANIMIND_FORCE_MOCK` | Mock art. |
+
+## Health
+
+`GET /v1/health` needs no key and makes no paid or database call.
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `real` when Gemini is configured and usable, else `mock`. |
+| `generator` | `gemini` or `mock`. |
+| `avatarsReady` | Every setting for a paid avatar is present. `POST /v1/admin/avatars/preflight` lists what is missing and tests the database. |
+| `matte` | `requested`, `active`, `paid`, and the `reason` when they differ. |
+| `matteProvider` | Same as `matte.active`. |
+| `ledger` | `postgres`, `sqlite`, or `null`. |
+| `render` | `ffmpeg`, `visemes` (`rhubarb` or `envelope`), `maxDurationS`. |
+| `storage` | `blob` or `disk`. |
+
+## Matte
+
+| `ANIMIND_MATTE_PROVIDER` | Needs | Behavior |
 | --- | --- | --- |
-| CPU | 4 vCPU | Mock dry-run is light; local BiRefNet is the bottleneck |
-| RAM | 16 GiB available | Required only when `ANIMIND_MATTE_PROVIDER=local`. Hosted fal/Replicate BiRefNet does not load the local worker, so a Vercel-sized host can run CORE without that RAM. |
-| GPU | not required | CUDA/ROCm recommended via `ANIMIND_MATTE_DEVICE` on the local path |
+| `auto` | nothing | fal, then Replicate, when the key **and** a published price exist. Otherwise `chroma`. A hosted call that fails also continues with `chroma`. |
+| `chroma` | nothing | Free. Keys out the flat magenta every rig prompt asks for. |
+| `fal` | `FAL_KEY` | `fal-ai/birefnet`. No fallback. |
+| `replicate` | `REPLICATE_API_TOKEN` | `men1scus/birefnet`. No fallback. |
+| `local` (default outside the image) | 16 GiB of RAM | rembg `birefnet-general`. Not installed in the Vercel image. |
 
-Dry-run uses `build_mock_rig` and does not load BiRefNet. Paid
-`create_character → build_rig` always mattes. The default provider is
-local BiRefNet. Set `ANIMIND_MATTE_PROVIDER=fal` or `replicate` to call
-hosted BiRefNet instead of the 16 GiB worker.
+The character's `matte` field says what cut it. `chroma` adds the defect
+`matte_backdrop_not_flat` when the picture did not have a flat backdrop.
 
-## Hosted matte (Vercel / no local BiRefNet)
+A hosted cut is a paid call: `ANIMIND_PRICE_TABLE_JSON` needs a sourced row for
+the model, and each view counts against `ANIMIND_SPEND_MAX_IMAGES`.
 
-`ANIMIND_MATTE_PROVIDER` selects the cut-out backend. Empty or unset keeps
-`local` for backwards compatibility.
+## Spend ledger without Postgres
 
-| Value | Required secret | Endpoint |
+`ANIMIND_SPEND_LEDGER=sqlite` keeps the ledger in
+`ANIMIND_DATA_DIR/spend/ledger.sqlite3`. Budget, per-user, per-request, rate and
+concurrency caps are the same, checked in one write-locked transaction, and they
+survive a restart. Use it only for one process on a persistent disk. Deleting
+the file resets the caps, like dropping the Postgres tables.
+
+It is refused on Vercel, Lambda and Cloud Run. Each instance would start an
+empty book there, so the caps would not hold. Without
+`ANIMIND_SPEND_DATABASE_URL`, those hosts answer `503 spend:ledger`.
+
+## Limits on Vercel Hobby
+
+One invocation has 300 s, 1 vCPU and 2 GB. Measured with this image in a
+container limited to 1 CPU and 2 GB, with mock characters:
+
+| Work | Wall time | Peak memory |
 | --- | --- | --- |
-| `local` (default) | none | rembg `birefnet-general` on this host |
-| `fal` | `FAL_KEY` | `fal-ai/birefnet` (`https://fal.run/fal-ai/birefnet`) |
-| `replicate` | `REPLICATE_API_TOKEN` | Replicate `men1scus/birefnet` |
+| Debate, 38 s of video | 156 s | 640 MB |
+| Monologue, 33 s of video | 120 s | same container |
+| Character cut, without image calls | about 5 s | |
 
-A hosted provider with its secret missing fails immediately and names the
-env var (`FAL_KEY` or `REPLICATE_API_TOKEN`). The call uses
-`ANIMIND_MATTE_TIMEOUT_S` (default 180). There is no chroma fallback and no
-silent return to the local worker.
+Vercel's CPU may be slower. The 45 s default leaves a margin of almost 2x. On
+Pro, raise the project's Function Max Duration (up to 800 s) and
+`ANIMIND_MAX_DURATION_S` together.
 
-Hosted BiRefNet is a paid provider call. With `ANIMIND_GENERATION=1` the
-spend guard refuses the socket until `ANIMIND_PRICE_TABLE_JSON` has a
-sourced row for `fal` / `fal-ai/birefnet` or `replicate` /
-`men1scus/birefnet`. Unknown cost stays `null`, never zero.
+- Hobby includes 4 hours of Active CPU a month, about 95 episodes like the ones
+  above. Past that, Vercel pauses the project. Hobby is for non-commercial use.
+- `POST /v1/avatars` answers when the character is finished, so the web route
+  needs its own `maxDuration` of 300.
+- A response over 4.5 MB must be streamed. CORE streams large videos and answers
+  range requests in 4 MB parts.
+- Blob on Hobby includes 2,000 uploads a month. A character is one, an episode
+  is three.
+- `POST /v1/personas/deep` builds in a background thread, which a serverless
+  host freezes. Renders then use the quick index.
 
-Measure on the target host:
+## Cost per character
 
-```bash
-python -m products.animind_core.capacity --out /tmp/animind-capacity.json
-```
+Ten images when nothing is redrawn, about US$0.40. At most 18 images, about
+US$0.72. The ledger holds 5 cents per image and 2 per detection at the token
+limits above, so one request can hold up to US$1.02. An episode costs nothing
+in APIs with the template writer (edge-tts is free) and at most 2 cents per
+Gemini call with the script writer.
 
-## Environment names only
-
-Never put secret values in git. Names the host must provide:
-
-- `CORE_API_KEY`
-- `CORE_PUBLIC_URL`
-- `ANIMIND_DATA_DIR`
-- `ANIMIND_CORS_ORIGINS`
-- `ANIMIND_DRY_RUN`
-- `ANIMIND_FORCE_MOCK`
-- `ANIMIND_GENERATION`
-- `GEMINI_API_KEY` or `GOOGLE_API_KEY`
-- `ANIMIND_ADMIN_TOKEN`
-- `ANIMIND_SUPER_ADMIN_TOKEN`
-- `ANIMIND_AVATAR_SPEND_APPROVED`
-- `ANIMIND_SPEND_DATABASE_URL`
-- `ANIMIND_SPEND_BUDGET_CENTS`
-- `ANIMIND_SPEND_USER_CENTS`
-- `ANIMIND_SPEND_REQUEST_CENTS`
-- `ANIMIND_SPEND_TIMEOUT_MS`
-- `ANIMIND_SPEND_MAX_RETRIES`
-- `ANIMIND_SPEND_RATE_PER_MIN`
-- `ANIMIND_SPEND_CONCURRENCY`
-- `ANIMIND_SPEND_MAX_INPUT_TOKENS`
-- `ANIMIND_SPEND_MAX_OUTPUT_TOKENS`
-- `ANIMIND_SPEND_MAX_TOTAL_TOKENS`
-- `ANIMIND_SPEND_MAX_IMAGES`
-- `ANIMIND_SPEND_MAX_AUDIO_SEC`
-- `ANIMIND_SPEND_MAX_VIDEO_SEC`
-- `ANIMIND_PRICE_TABLE_JSON` (only for non-built-in models)
-- `ANIMIND_MATTE_PROVIDER` (`fal`, `replicate`, or `local`; default `local`)
-- `FAL_KEY` (required when `ANIMIND_MATTE_PROVIDER=fal`)
-- `REPLICATE_API_TOKEN` (required when `ANIMIND_MATTE_PROVIDER=replicate`)
-- `ANIMIND_MATTE_MODE`
-- `ANIMIND_MATTE_DEVICE`
-- `ANIMIND_MATTE_TIMEOUT_S`
-
-Official Gemini rates for `gemini-2.5-flash` and `gemini-2.5-flash-image`
-are built into CORE. Unknown cost stays `null`, never zero.
+`gemini-2.5-flash-image` shuts down on 2027-03-15. Google's replacement is
+`gemini-3.1-flash-lite-image` (US$0.0336 per image). `gemini-2.5-flash` already
+routes to `gemini-3.5-flash-lite` at the same price. Both checked 2026-12-30 at
+<https://ai.google.dev/gemini-api/docs/deprecations>.
 
 ## Auth for the web
 
@@ -115,9 +201,6 @@ The browser never holds admin or spend tokens.
    `X-Animind-Admin` with the server-side token.
 5. Generation also needs `Idempotency-Key` and `X-Request-Id`.
 6. `X-Animind-Role` is ignored by CORE.
-
-CORS: set `ANIMIND_CORS_ORIGINS` to the web origin(s). Empty means no CORS
-middleware (server-to-server only).
 
 ## Dry-run mode
 
@@ -138,14 +221,21 @@ CLI equivalent:
 python -m products.animind_core.dry_run --out /tmp/animind-dry-run
 ```
 
-## Paid button (blocked until approval)
+## A normal host
 
-Keep `ANIMIND_AVATAR_SPEND_APPROVED` unset/empty until Diogo approves the
-ceiling. Preflight without spending:
+`deploy/docker/Dockerfile.animind-core` is the image for one long-lived host. It
+includes the local BiRefNet stack and keeps jobs and files on its disk.
 
-```http
-POST /v1/admin/avatars/preflight
+```bash
+docker build -f deploy/docker/Dockerfile.animind-core -t animind-core .
+docker run --rm -p 8787:8787 \
+  -e CORE_API_KEY \
+  -e ANIMIND_ADMIN_TOKEN \
+  -e ANIMIND_DRY_RUN=1 \
+  -v animind-data:/var/lib/animind-core \
+  animind-core
 ```
 
-Exact blockers are listed in `missing`. Contract details:
-`products/animind_core/docs/avatar-contract.md`.
+`ANIMIND_MATTE_PROVIDER=local` needs 16 GiB of free RAM there; the other
+providers do not. Measure with
+`python -m products.animind_core.capacity --out /tmp/animind-capacity.json`.

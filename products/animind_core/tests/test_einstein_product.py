@@ -97,7 +97,7 @@ def test_product_character_renders_the_bust(tmp_path, monkeypatch):
     head = next(layer for layer in rig.load_view(skin, "front")["layers"] if layer["name"] == "head")
     plate = np.asarray(Image.open(head["url"]).convert("RGB"))
     assert float(plate.std()) > 18
-    loaded = render._rig_views(built, "solo", 0)
+    loaded = render._rig_views(characters.find_skin(built["id"]), "solo", 0)
     assert loaded is not None and set(loaded) == {"front", "left", "right"}
     scene, _track = approval.monologue(skin, name="Albert Einstein")
     assert (scene.OW, scene.OH) == (1280, 720)
