@@ -15,6 +15,10 @@ It also fails an iris drawn outside its eye socket. A frame may carry ``eyes``, 
 output pixels like ``mouths``: ``{char, view, eye, socket: [[x, y], ...], irisR}``, where ``socket`` is the
 outline of the ``eye_socket`` layer. ``measure_eye`` then finds the iris in the decoded frame. Without those
 rows the check only has the rig-pixel ``humanEyes`` / ``eyes`` geometry of each face, and ``eyesMeasured`` is 0.
+
+Picture gates, independent of the mouth measurement: a logged head box cut by the frame, a debug
+outline in pure red, green or cyan, a grey silhouette standing in for a missing rig, and a missing
+set (both top corners near black). Synthetic mouth fixtures that fill the frame with skin still pass.
 """
 from __future__ import annotations
 
@@ -63,6 +67,12 @@ EYE_BLANK = 0.8  # x the sclera; an open eye with nothing darker than this has n
 EYE_LUM_MIN = 32.0  # a sclera darker than this is a fade to black, not an eye that can be read
 BLINK_RATE_MIN = 8.0
 BLINK_RATE_MAX = 36.0
+HEAD_EDGE = 2  # px; a head box this close to the border is cropped
+DEBUG_PIXELS = 40  # pure overlay primaries; lips and the parody chip stay below this
+SILHOUETTE_GREY = 0.70  # share of the head box that is flat grey
+SILHOUETTE_SKIN = 0.05  # a real face keeps more skin than this
+SET_CORNER = 12.0  # top-corner mean below this is a missing plate, not a dark studio
+FADE_LUMA = 16.0  # skip picture gates on a fade to black
 
 
 def measure(img: np.ndarray, box: Any, *, norm_w: int | None = None) -> dict[str, Any] | None:
@@ -513,6 +523,51 @@ def feature_positions(boxes: dict[str, Any], irises: list[Any] | None = None, *,
     return qa_mod.features_on_face(boxes, irises, tol=tol)
 
 
+def _luma(img: np.ndarray) -> np.ndarray:
+    return img.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def picture_faults(img: np.ndarray, frame: dict[str, Any], size: tuple[int, int]) -> list[str]:
+    """Crop, debug overlay, grey silhouette, missing set. Empty when the frame is a fade."""
+    h, w = img.shape[:2]
+    ow, oh = size
+    if (w, h) != (ow, oh):
+        return [f"frame size {w}x{h} != trace {ow}x{oh}"]
+    luma = _luma(img)
+    if float(luma.mean()) < FADE_LUMA:
+        return []
+    faults: list[str] = []
+    for face in frame.get("faces") or []:
+        who = f"char {face.get('char', '?')}"
+        if face.get("silhouette"):
+            faults.append(f"{who}: grey silhouette instead of a rig")
+        box = face.get("head")
+        if box and len(box) == 4:
+            x0, y0, x1, y1 = (int(v) for v in box)
+            if x0 < HEAD_EDGE or y0 < HEAD_EDGE or x1 > w - HEAD_EDGE or y1 > h - HEAD_EDGE:
+                faults.append(f"{who}: head cropped by the frame { [x0, y0, x1, y1] }")
+            elif x1 > x0 and y1 > y0:
+                crop = img[max(0, y0):min(h, y1), max(0, x0):min(w, x1)]
+                if crop.size:
+                    mx = crop.max(axis=2).astype(np.int16)
+                    mn = crop.min(axis=2).astype(np.int16)
+                    grey = ((mx - mn) <= 10) & (_luma(crop) >= 28) & (_luma(crop) <= 80)
+                    skin = (crop[:, :, 0] > 140) & (crop[:, :, 0] > crop[:, :, 2] + 15) & (crop[:, :, 1] > 90)
+                    if float(skin.mean()) < SILHOUETTE_SKIN and float(grey.mean()) > SILHOUETTE_GREY:
+                        faults.append(f"{who}: grey silhouette instead of a rig")
+    red = (img[:, :, 0] > 220) & (img[:, :, 1] < 40) & (img[:, :, 2] < 40)
+    green = (img[:, :, 1] > 220) & (img[:, :, 0] < 40) & (img[:, :, 2] < 40)
+    cyan = (img[:, :, 1] > 220) & (img[:, :, 2] > 220) & (img[:, :, 0] < 40)
+    overlay = int(red.sum() + green.sum() + cyan.sum())
+    if overlay >= DEBUG_PIXELS:
+        faults.append(f"debug overlay: {overlay} pure outline pixels")
+    corner = max(8, min(24, h // 20, w // 20))
+    top = (float(luma[:corner, :corner].mean()), float(luma[:corner, -corner:].mean()))
+    if top[0] < SET_CORNER and top[1] < SET_CORNER:
+        faults.append("missing background: both top corners are empty")
+    return faults
+
+
 def check(mp4: Path, trace: dict[str, Any]) -> dict[str, Any]:
     placed = feature_positions(trace["boxes"], trace.get("irises")) if trace.get("boxes") else None
     if placed is not None and not placed["pass"]:
@@ -539,6 +594,8 @@ def check(mp4: Path, trace: dict[str, Any]) -> dict[str, Any]:
         f = trace["frames"][i]
         if f["takes"] > 1 and f["blur"] == 0:
             bad.append((i, "dissolve: two framings blended"))
+        for fault in picture_faults(img, f, (w, h)):
+            bad.append((i, fault))
         for m in f["mouths"]:
             who = f"char {m['char']} {m['view']} {m['v']}"
             if m["layers"] != 1:
