@@ -180,28 +180,17 @@ class Isolated:
         self.frames.append(row)
         return rgb
 
-    def _view_plate(self, view: str, pose: puppet_actor.Pose) -> tuple[np.ndarray, list[float]]:
-        """One view, composited on the library, with the same lids and mouth as this frame."""
-        held = puppet_actor.Pose(
-            view=view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
-            expression=pose.expression, brows=pose.brows,
-        )
-        puppet, info = self.actor.draw(held, self.scale, self.origin, (W, H))
-        canvas = self.background.copy()
-        canvas.alpha_composite(puppet)
-        return np.asarray(canvas.convert("RGB")), info["head"]
-
     def _ghost(self, frame: np.ndarray, pose: puppet_actor.Pose, info: dict[str, Any]) -> dict[str, Any]:
-        other = pose.blend_to
-        plate_a, head_a = self._view_plate(pose.view, pose)
-        plate_b, head_b = self._view_plate(other, pose)
-        box = [
-            min(head_a[0], head_b[0], info["head"][0]),
-            min(head_a[1], head_b[1], info["head"][1]),
-            max(head_a[2], head_b[2], info["head"][2]),
-            max(head_a[3], head_b[3], info["head"][3]),
-        ]
+        warped_a, warped_b = self.actor.turn_pair(pose, self.scale, self.origin, (W, H))
+        plate_a = self._composite(warped_a)
+        plate_b = self._composite(warped_b)
+        box = info["head"]
         return ghost_score(frame, plate_a, plate_b, box)
+
+    def _composite(self, puppet: np.ndarray) -> np.ndarray:
+        canvas = self.background.copy()
+        canvas.alpha_composite(Image.fromarray(puppet, "RGBA"))
+        return np.asarray(canvas.convert("RGB"))
 
 
 def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t: float, speaking: bool) -> dict[str, Any]:

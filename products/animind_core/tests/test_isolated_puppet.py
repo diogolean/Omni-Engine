@@ -131,6 +131,46 @@ def test_a_hard_view_cut_fails_the_silhouette_gate():
     assert "silhouette_iou" in report["defects"]
 
 
+def test_a_turn_keeps_one_painting_and_a_short_blink(tmp_path):
+    skin = _pack(tmp_path)
+    actor = puppet_actor.load(skin)
+    assert actor is not None
+    script = [
+        {"speaker": 0, "text": "a", "startMs": 0, "endMs": 1500, "view": "front", "emotion": "neutral"},
+        {"speaker": 0, "text": "b", "startMs": 2700, "endMs": 4200, "view": "left", "emotion": "neutral"},
+    ]
+    performance = puppet_actor.Performance(actor, script, 0)
+    at, _old, _new = performance.turns[0]
+    swap_frame = int(round(at * 24))
+    shut = [swap_frame]
+    index = swap_frame - 1
+    while performance.pose(index / 24, "X").lids != "open":
+        shut.append(index)
+        index -= 1
+    index = swap_frame + 1
+    while performance.pose(index / 24, "X").lids != "open":
+        shut.append(index)
+        index += 1
+    shut.sort()
+    for index in range(int((at - puppet_actor.MORPH_S) * 24), int((at + puppet_actor.MORPH_S) * 24) + 1):
+        pose = performance.pose(index / 24, "X")
+        if not pose.blend_to:
+            continue
+        painted, _info = actor.draw(pose, 1.0, (0.0, 0.0), (120, 160))
+        outgoing, incoming = actor.turn_pair(pose, 1.0, (0.0, 0.0), (120, 160))
+        shown = np.asarray(painted)
+        mix = (outgoing.astype(np.float32) + incoming.astype(np.float32)) * 0.5
+        err_one = min(
+            float(np.mean(np.abs(shown.astype(np.float32) - outgoing.astype(np.float32)))),
+            float(np.mean(np.abs(shown.astype(np.float32) - incoming.astype(np.float32)))),
+        )
+        err_mix = float(np.mean(np.abs(shown.astype(np.float32) - mix)))
+        assert err_one < err_mix, (index, err_one, err_mix)
+    assert 4 <= len(shut) <= 6, shut
+    swap = performance.pose(at, "X")
+    assert swap.lids == "closed"
+
+
 def test_the_approval_sequence_returns_to_front_between_the_sides():
     lines = isolated.script_for(20.0)
     assert [line["view"] for line in lines] == ["front", "left", "front", "right", "front"]

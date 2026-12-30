@@ -37,7 +37,7 @@ _PAD = 24  # canvas px around the head parts, so a posed brow is never cut by th
 _ALPHA = 32  # layer alpha that counts as drawn, as on the site
 GAZE_TRAVEL = (8, 4)
 
-MORPH_S = 0.55  # half of a view change: the silhouette walks across the closed-eye frames
+MORPH_S = 0.68  # half of a view change: the silhouette walks while one painting stays on screen
 LEAD_S = 0.34  # the eyes leave first
 EASE_S = 0.35  # brows, from one line's mood to the next
 MAX_RAISE = 0.34  # of the brow's own height
@@ -74,8 +74,9 @@ class Pose:
     dy: float = 0.0
     breath: float = 0.0
     turn: float = 0.0
-    blend_to: str = ""  # the view this frame is walking toward, empty when the view is held
-    blend: float = 0.0  # 0 = ``view``, 1 = ``blend_to``
+    blend_from: str = ""  # outgoing view of a turn, empty when the view is held
+    blend_to: str = ""  # incoming view of a turn
+    blend: float = 0.0  # 0 = outgoing outline, 1 = incoming outline
 
 
 # ------------------------------------------------------------------ files
@@ -469,7 +470,7 @@ class Actor:
         One resample from the art to the stage, at sub-pixel positions. Also returns where the
         head and the mouth landed.
         """
-        if pose.blend_to and 0.0 < pose.blend < 1.0 and pose.blend_to in self.views:
+        if pose.blend_from and pose.blend_to and 0.0 < pose.blend < 1.0:
             return self._draw_blend(pose, scale, origin, size)
         return self._draw_view(pose, scale, origin, size)
 
@@ -502,9 +503,28 @@ class Actor:
     def _draw_blend(
         self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
     ) -> tuple[Image.Image, dict[str, Any]]:
-        """Walk the silhouette from ``pose.view`` to ``pose.blend_to`` and crossfade the paint."""
+        """One painting only. The outline walks; the view itself changes on a single frame."""
+        start, end, painted, info = self._turn_paint(pose, scale, origin, size)
+        warped = _warp_to_blend(np.asarray(painted), np.asarray(start), np.asarray(end), _outline_blend(pose.blend))
+        return Image.fromarray(warped, "RGBA"), info
+
+    def turn_pair(
+        self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The outgoing and incoming paintings, each warped to this frame's outline."""
+        start, end, _painted, _info = self._turn_paint(pose, scale, origin, size)
+        start_a, end_a = np.asarray(start), np.asarray(end)
+        outline = _outline_blend(pose.blend)
+        return (
+            _warp_to_blend(start_a, start_a, end_a, outline),
+            _warp_to_blend(end_a, start_a, end_a, outline),
+        )
+
+    def _turn_paint(
+        self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
+    ) -> tuple[Image.Image, Image.Image, Image.Image, dict[str, Any]]:
         held = Pose(
-            view=pose.view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            view=pose.blend_from, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
             breath=pose.breath,
         )
@@ -515,9 +535,9 @@ class Actor:
         )
         start, info_a = self._draw_view(held, scale, origin, size)
         end, info_b = self._draw_view(incoming, scale, origin, size)
-        mixed = _morph(np.asarray(start), np.asarray(end), pose.blend)
-        info = info_b if pose.blend >= 0.5 else info_a
-        return Image.fromarray(mixed, "RGBA"), info
+        if pose.blend < 0.5:
+            return start, end, start, info_a
+        return start, end, end, info_b
 
     def _turn_grid(
         self, view: ActorView, turn: float, scale: float, origin: tuple[float, float], size: tuple[int, int],
@@ -568,39 +588,40 @@ def _filled(edge: np.ndarray) -> np.ndarray:
 
 
 def _warp_outline(image: np.ndarray, src_l: np.ndarray, src_r: np.ndarray, dst_l: np.ndarray, dst_r: np.ndarray) -> np.ndarray:
-    """Stretch each row so its silhouette lands on the destination edges."""
+    """Move the contour toward the destination edges. The face inside the row stays put."""
     height, width = image.shape[:2]
     xs = np.arange(width, dtype=np.float32)
     map_x = np.empty((height, width), np.float32)
-    span_s = np.maximum(1.0, src_r - src_l)
-    span_d = np.maximum(1.0, dst_r - dst_l)
+    band = 48.0
     for y in range(height):
-        map_x[y] = src_l[y] + (xs - dst_l[y]) * (span_s[y] / span_d[y])
+        src_left, src_right = src_l[y], src_r[y]
+        dst_left, dst_right = dst_l[y], dst_r[y]
+        left_w = np.clip((dst_left + band - xs) / band, 0, 1)
+        right_w = np.clip((xs - (dst_right - band)) / band, 0, 1)
+        from_left = src_left + (xs - dst_left)
+        from_right = src_right + (xs - dst_right)
+        interior = np.clip(xs, src_left, src_right)
+        mapped = interior * (1 - left_w) * (1 - right_w) + from_left * left_w + from_right * right_w
+        both = (left_w > 0) & (right_w > 0)
+        mapped[both] = (from_left[both] + from_right[both]) * 0.5
+        map_x[y] = mapped
     map_y = np.repeat(np.arange(height, dtype=np.float32)[:, None], width, axis=1)
     return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
 
 
-def _morph(start: np.ndarray, end: np.ndarray, blend: float) -> np.ndarray:
-    """One in-between: both views warped to the blended outline, then crossfaded.
+def _outline_blend(blend: float) -> float:
+    """Hold the midpoint outline across the frame that changes the painting."""
+    return 0.5 if abs(blend - 0.5) <= 0.04 else blend
 
-    Alpha takes the stronger of the two, so the outline follows the warp instead of
-    thinning out in the middle of the fade.
-    """
+
+def _warp_to_blend(painted: np.ndarray, start: np.ndarray, end: np.ndarray, blend: float) -> np.ndarray:
+    """Warp one painting onto the outline between ``start`` and ``end``. No second painting is mixed in."""
     start_l, start_r = _filled(_edges(start[..., 3])[0]), _filled(_edges(start[..., 3])[1])
     end_l, end_r = _filled(_edges(end[..., 3])[0]), _filled(_edges(end[..., 3])[1])
+    src_l, src_r = _filled(_edges(painted[..., 3])[0]), _filled(_edges(painted[..., 3])[1])
     left = start_l * (1.0 - blend) + end_l * blend
     right = start_r * (1.0 - blend) + end_r * blend
-    warped_a = _warp_outline(start, start_l, start_r, left, right)
-    warped_b = _warp_outline(end, end_l, end_r, left, right)
-    alpha_a = warped_a[..., 3].astype(np.float32)
-    alpha_b = warped_b[..., 3].astype(np.float32)
-    weight = alpha_a * (1.0 - blend) + alpha_b * blend
-    out = np.zeros_like(start)
-    out[..., 3] = np.maximum(alpha_a, alpha_b).astype(np.uint8)
-    for channel in range(3):
-        colour = warped_a[..., channel] * alpha_a * (1.0 - blend) + warped_b[..., channel] * alpha_b * blend
-        out[..., channel] = np.where(weight > 1.0, colour / np.maximum(weight, 1.0), 0).astype(np.uint8)
-    return out
+    return _warp_outline(painted, src_l, src_r, left, right)
 
 
 def _remap(image: np.ndarray, matrix: np.ndarray, grid: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
@@ -699,8 +720,12 @@ class Performance:
     def _lids(self, t: float) -> str:
         turn = self._turning(t)
         if turn is not None:
+            # A normal blink around the one frame that changes the painting.
             off = abs(t - turn[0])
-            return "closed" if off <= MORPH_S - 0.05 else "half"
+            if off <= 1.5 / 24:
+                return "closed"
+            if off <= 2.5 / 24:
+                return "half"
         return eyes.blink(t, 7 + self.idx * 13)
 
     def _gaze(self, t: float, view: str) -> tuple[float, float]:
@@ -753,12 +778,13 @@ class Performance:
     def pose(self, t: float, viseme: str = "X") -> Pose:
         view = self.view_at(t)
         turn = self._turning(t)
-        blend_to, blend = "", 0.0
+        blend_from, blend_to, blend = "", "", 0.0
         if turn is not None:
             at, old, new = turn
             blend = look.ease((t - (at - MORPH_S)) / (2 * MORPH_S))
             if 0.0 < blend < 1.0:
-                view, blend_to = old, new
+                blend_from, blend_to = old, new
+                view = new if blend >= 0.5 else old
             else:
                 blend = 0.0
         rot = 0.10 * math.sin(0.7 * t + self.idx)
@@ -766,9 +792,9 @@ class Performance:
         for start, length, degrees, nod, _raise in self.moves:
             k = _swell(t, start, length)
             rot, dy = rot + degrees * k, dy + nod * k
-        shown = blend_to if blend >= 0.5 else view
         return Pose(
-            view=view, lids=self._lids(t), gaze=self._gaze(t, shown), viseme=viseme,
-            expression=self._expression(t, shown), brows=self._brows(t), rot=rot, dy=dy,
-            breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx), blend_to=blend_to, blend=blend,
+            view=view, lids=self._lids(t), gaze=self._gaze(t, view), viseme=viseme,
+            expression=self._expression(t, view), brows=self._brows(t), rot=rot, dy=dy,
+            breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx),
+            blend_from=blend_from, blend_to=blend_to, blend=blend,
         )
