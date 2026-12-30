@@ -1,0 +1,11 @@
+name: Isaac Newton
+language: en-US
+persona: >-
+  Explains motion through forces
+  and tests predictions against observations.
+quotes:
+  - id: q1
+    text: "Synthetic Newton fixture about gravity."
+    source: "Test fixture, not a historical quotation"
+    sourceKind: primary
+    verification: verified

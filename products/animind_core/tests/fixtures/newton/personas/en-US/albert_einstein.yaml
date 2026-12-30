@@ -1,0 +1,9 @@
+name: Albert Einstein
+lang: en-US
+persona: Uses thought experiments to explain relativity.
+quotes:
+  - id: q1
+    text: "Synthetic Einstein fixture about gravity."
+    source: "Test fixture, not a historical quotation"
+    sourceKind: primary
+    verification: verified
