@@ -39,6 +39,97 @@ def _lab(rgb: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
 
 
+def skin_mask(view: View) -> np.ndarray:
+    """Skin of this view. Hair and the backdrop are out. A head with no warm skin uses its opaque pixels."""
+    head = view.head_canvas
+    cached = getattr(view, "_skin_mask", None)
+    if cached is not None and cached.shape == head.shape[:2]:
+        return cached
+    opaque = head[..., 3] >= 250
+    tone = skin_tone(view)
+    if tone is None:
+        skin = head[..., 3] >= 200
+    else:
+        lab = _lab(head[..., :3])
+        delta = np.linalg.norm(lab - tone, axis=2)
+        # Shaded jaw stays near the cheek tone. Hair and the backdrop do not.
+        skin = opaque & (delta < 24) & (lab[..., 0] > float(tone[0]) - 28)
+        if int(skin.sum()) < 200:
+            skin = head[..., 3] >= 200
+        else:
+            # A moustache or a highlight is a hole in the lip, not the edge of the face.
+            closed = cv2.morphologyEx(skin.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)).astype(bool)
+            skin = closed & (head[..., 3] >= 200)
+    view._skin_mask = skin
+    return skin
+
+
+def midline_x(view: View, y: float) -> float | None:
+    """X on the nose-to-chin line of this view, at canvas row ``y``."""
+    ends = _nose_chin(view)
+    if ends is None:
+        return None
+    nose, chin = ends
+    span = chin[1] - nose[1]
+    if span < 4:
+        return None
+    t = (float(y) - nose[1]) / span
+    return float(nose[0] + t * (chin[0] - nose[0]))
+
+
+def lip_edge(view: View, y: float) -> int | None:
+    """Skin contour on the side the profile looks toward, at row ``y``."""
+    skin = skin_mask(view)
+    row = int(np.clip(round(y), 0, skin.shape[0] - 1))
+    xs = np.nonzero(skin[row])[0]
+    if xs.size == 0:
+        return None
+    return int(xs.min() if view.look < 0 else xs.max())
+
+
+def _nose_chin(view: View) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Nose shade and chin centre, both on the skin of this view."""
+    face = view.face
+    if face is None:
+        return None
+    head = view.head_canvas
+    skin = skin_mask(view)
+    unit = face.height
+    interior = cv2.erode(skin.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+    y0, y1 = int(face.eye_line + 0.22 * unit), int(face.eye_line + 0.55 * unit)
+    x0, x1 = int(face.eye_mid - 0.40 * unit), int(face.eye_mid + 0.40 * unit)
+    band = np.zeros(skin.shape, bool)
+    band[max(0, y0):y1, max(0, x0):x1] = True
+    band &= interior
+    if int(band.sum()) < 30:
+        return None
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    shade = band & (light < float(np.median(light[band])) - 8)
+    count, _labels, stats, centres = cv2.connectedComponentsWithStats(shade.astype(np.uint8), 8)
+    nose = None
+    for index in range(1, count):
+        if stats[index][4] < 20:
+            continue
+        cx, cy = centres[index]
+        score = float(stats[index][4]) - 2.0 * abs(float(cx) - face.eye_mid)
+        if nose is None or score > nose[0]:
+            nose = (score, float(cx), float(cy))
+    if nose is None:
+        return None
+    chin_y = int(face.chin)
+    centres_x = []
+    for row in range(max(0, chin_y - int(0.10 * unit)), min(skin.shape[0], chin_y + 1)):
+        xs = np.nonzero(skin[row])[0]
+        xs = xs[np.abs(xs - face.eye_mid) < 0.40 * unit]
+        if xs.size:
+            centres_x.append((float(xs[0] + xs[-1]) / 2, float(row)))
+    if len(centres_x) < 3:
+        return None
+    tail = centres_x[-max(3, len(centres_x) // 3):]
+    chin = (float(np.median([item[0] for item in tail])), float(tail[-1][1]))
+    return (nose[1], nose[2]), chin
+
+
 def skin_tone(view: View) -> np.ndarray | None:
     """Median Lab of the lit cheeks and nose. None when the view has no warm skin (a robot)."""
     face = view.face
@@ -123,16 +214,20 @@ def anchors(view: View) -> Check:
         if abs(offset) > LIMITS.mouth_front_offset:
             notes.append(f"mouth {offset:+.2f} F off the midline")
     elif view.name != "profile":
-        toward = offset * view.look
-        if not LIMITS.mouth_side_offset[0] <= toward <= LIMITS.mouth_side_offset[1]:
-            notes.append(f"mouth {toward:+.2f} F toward the look")
+        line = midline_x(view, face.mouth[1])
+        if line is None:
+            notes.append("no nose-chin line")
+        else:
+            drift = (face.mouth[0] - line) / unit
+            if abs(drift) > LIMITS.mouth_midline:
+                notes.append(f"mouth {drift:+.2f} F off the nose-chin line")
     seats = {(s.x + s.image.width / 2, s.y + s.image.height / 2) for s in view.visemes.values()}
     if seats:
         spread = max(max(p[i] for p in seats) - min(p[i] for p in seats) for i in (0, 1))
         if spread > 0.02 * unit:
             notes.append(f"visemes move {spread:.0f}px between shapes")
     return Check("anchors", view.name, not notes, [_round(along), _round(offset)],
-                 {"along": list(LIMITS.mouth_along), "front": LIMITS.mouth_front_offset, "side": list(LIMITS.mouth_side_offset)}, "; ".join(notes))
+                 {"along": list(LIMITS.mouth_along), "front": LIMITS.mouth_front_offset, "midline": LIMITS.mouth_midline}, "; ".join(notes))
 
 
 def _mouths(view: View) -> Iterable[tuple[str, str, Sprite]]:
@@ -151,20 +246,113 @@ def mouth_inside(view: View) -> Check:
     face = view.face
     if face is None:
         return Check("mouth_inside", view.name, False, None, LIMITS.mouth_outside, "no face")
-    solid = view.head_canvas[..., 3] >= 200
-    worst, marks = 0.0, []
+    skin = skin_mask(view)
+    dist = cv2.distanceTransform(skin.astype(np.uint8), cv2.DIST_L2, 5)
+    margin = max(2.0, LIMITS.mouth_edge * face.height)
+    worst, marks, notes = 0.0, [], []
     for mark, _key, sprite in _mouths(view):
         drawn = sprite.mask(view.size)
-        out = float((drawn & ~solid).sum()) / max(1, int(drawn.sum()))
-        # A profile mouth is cut by the lip line on its open side.
-        limit = 0.35 if view.name == "profile" else LIMITS.mouth_outside
+        if not drawn.any():
+            continue
+        out = float((drawn & ~skin).sum()) / max(1, int(drawn.sum()))
+        worst = max(worst, out)
         too_wide = (sprite.box[2] - sprite.box[0]) / face.height > LIMITS.mouth_width
         low = sprite.box[3] > face.chin - 0.02 * face.height or sprite.box[1] < face.eye_line
-        worst = max(worst, out)
-        if out > limit or too_wide or low:
+        close = view.name != "profile" and float(dist[drawn].min()) < margin
+        ahead = view.name == "profile" and _ahead_of_lip(view, drawn)
+        if out > LIMITS.mouth_outside or too_wide or low or close or ahead:
             marks.append(mark)
-    return Check("mouth_inside", view.name, not marks, _round(worst), LIMITS.mouth_outside,
-                 "mouth leaves the face: " + ", ".join(marks) if marks else "", marks)
+            if ahead:
+                notes.append(f"{mark} sits in front of the lip")
+            elif close:
+                notes.append(f"{mark} is on the face edge")
+            elif out > LIMITS.mouth_outside:
+                notes.append(f"{mark} leaves the skin")
+    note = "; ".join(notes) if notes else ("mouth leaves the face: " + ", ".join(marks) if marks else "")
+    return Check("mouth_inside", view.name, not marks, _round(worst), LIMITS.mouth_outside, note, marks)
+
+
+def _ahead_of_lip(view: View, drawn: np.ndarray) -> bool:
+    """True when a profile mouth crosses the lip contour or floats off the lip."""
+    rows = np.nonzero(drawn.any(axis=1))[0]
+    if rows.size == 0 or view.face is None:
+        return True
+    skin = skin_mask(view)
+    gap = []
+    for row in rows:
+        xs_skin = np.nonzero(skin[int(row)])[0]
+        edge = None if xs_skin.size == 0 else int(xs_skin.min() if view.look < 0 else xs_skin.max())
+        xs = np.nonzero(drawn[row])[0]
+        if edge is None or xs.size == 0:
+            return True
+        if view.look < 0:
+            if int(xs.min()) < edge:
+                return True
+            gap.append(int(xs.min()) - edge)
+        else:
+            if int(xs.max()) > edge:
+                return True
+            gap.append(edge - int(xs.max()))
+    # The lip is the front of the profile. A mouth parked on the cheek is behind it, not on it.
+    return bool(gap) and float(np.median(gap)) > 0.16 * view.face.height
+
+
+def mouth_style(pack: Pack) -> list[Check]:
+    """Each mouth keeps the front set's palette and drawing: lip, teeth, tongue."""
+    front = pack.views.get("front")
+    checks = []
+    for name, view in pack.views.items():
+        if front is None:
+            checks.append(Check("mouth_style", name, False, None, LIMITS.mouth_palette, "no front mouth set"))
+            continue
+        marks, notes, worst = [], [], 0.0
+        for mark, key, sprite in _mouths(view):
+            code = mark.split(":", 1)[1]
+            reference = front.mouth(code) if key != "rest" else front.mouth(contract.expression(code).mouth)
+            if reference is None:
+                reference = front.mouth("D") or front.mouth("X")
+            reason, delta = _style_fault(sprite, reference)
+            worst = max(worst, delta)
+            if reason:
+                marks.append(mark)
+                notes.append(f"{mark} {reason}")
+        checks.append(Check(
+            "mouth_style", name, not marks, _round(worst), LIMITS.mouth_palette,
+            "; ".join(notes), marks,
+        ))
+    return checks
+
+
+def _ink_pixels(sprite: Sprite) -> np.ndarray:
+    pixels = sprite.array
+    drawn = pixels[..., 3] >= INK
+    return pixels[..., :3][drawn]
+
+
+def _style_fault(sprite: Sprite, reference: Sprite | None) -> tuple[str, float]:
+    ink = _ink_pixels(sprite)
+    if ink.size == 0:
+        return "is empty", 0.0
+    rgb = ink.astype(np.int16)
+    flat = float((rgb.max(axis=1) < 50).mean()) >= 0.92 and float((rgb.max(axis=1) > 140).mean()) < 0.02
+    green = float(((rgb[:, 1] > rgb[:, 0] + 2) & (rgb[:, 1] > rgb[:, 2] + 2)).mean()) > 0.08
+    pale = float(np.median(rgb.max(axis=1))) > 90 and float(np.median(rgb.max(axis=1) - rgb.min(axis=1))) < 22
+    teeth = float((rgb.max(axis=1) > 140).mean())
+    delta = 0.0
+    if reference is not None and reference.drawn:
+        other = _ink_pixels(reference)
+        if other.size:
+            delta = float(np.linalg.norm(np.median(_lab(ink.reshape(-1, 1, 3)).reshape(-1, 3), axis=0) - np.median(_lab(other.reshape(-1, 1, 3)).reshape(-1, 3), axis=0)))
+            ref_teeth = float((other.astype(np.int16).max(axis=1) > 140).mean())
+            if ref_teeth >= 0.05 and teeth < 0.02:
+                return "has no teeth", delta
+    if flat:
+        return "is a flat black mouth", delta
+    if green or pale:
+        return "is outside the lip palette", delta
+    if delta > LIMITS.mouth_palette:
+        return "leaves the front palette", delta
+    return "", delta
 
 
 def mouth_open(view: View) -> Check:
@@ -711,6 +899,7 @@ def run(pack: Pack) -> list[Check]:
         checks.append(body(view))
     checks.append(true_front(pack))
     checks.append(side_mouths(pack))
+    checks += mouth_style(pack)
     pair = mirrored_mouths(pack)
     if pair is not None:
         checks.append(pair)

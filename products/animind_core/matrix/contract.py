@@ -163,11 +163,16 @@ class Limits:
     mouth_range: float = 0.06
     # Mouth centre between the eye line (0) and the chin (1).
     mouth_along: tuple[float, float] = (0.54, 0.80)
-    # Mouth centre from the eye midpoint, share of F. On a side view it is signed toward the look.
+    # Mouth centre from the eye midpoint, share of F.
     mouth_front_offset: float = 0.09
-    # Three-quarter mouths sit toward the look. Einstein's approved sides are about 0.03 F.
-    mouth_side_offset: tuple[float, float] = (0.02, 0.42)
-    mouth_outside: float = 0.01
+    # Three-quarter mouths sit on the nose-to-chin line of that view. Share of F.
+    mouth_midline: float = 0.03
+    # Every drawn mouth pixel stays on the skin. A share above this is outside.
+    mouth_outside: float = 0.0
+    # Front and three-quarter mouths keep this margin to the skin edge, share of F.
+    mouth_edge: float = 0.04
+    # Lab distance from the same front mouth. Flat black and a missing tooth row also fail.
+    mouth_palette: float = 14.0
     ghost_ink: float = 0.012
     ghost_smear: float = 0.08
     brow_raise: float = 0.09
@@ -192,7 +197,7 @@ class Limits:
 LIMITS = Limits()
 
 GATES = (
-    "completeness", "views_complete", "anchors", "mouth_inside", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
+    "completeness", "views_complete", "anchors", "mouth_inside", "mouth_style", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
     "brows", "eyes", "true_front", "scale", "skin", "cutout", "side_mouths", "body",
 )
 
