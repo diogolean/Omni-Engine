@@ -323,6 +323,43 @@ def test_the_7083f91_crossfade_fails_the_ghost_gate():
     assert not held["ghost"]
 
 
+SMEAR_CLIP = Path("/tmp/work/einstein_11437a6.mp4")
+
+
+@pytest.mark.skipif(
+    not SMEAR_CLIP.is_file() or not (PACK / "views" / "left" / "view.json").is_file(),
+    reason="the 11437a6 clip or the validated pack is not on this machine",
+)
+def test_the_11437a6_scanline_smear_fails_the_smear_gate():
+    """The 11437a6 turn shears the hair into horizontal shelves. Held views stay clean."""
+    import subprocess
+
+    background = isolated.library()
+
+    def frame_at(index: int) -> np.ndarray:
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(SMEAR_CLIP),
+            "-vf", f"select=eq(n\\,{index})", "-vsync", "0", "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ])
+        return np.frombuffer(raw, np.uint8).reshape(isolated.H, isolated.W, 3)
+
+    show = isolated.Isolated(PACK, Path("/tmp/work/voice.wav"), cues=[{"t": 0.0, "v": "X"}])
+    smeared = []
+    for index in range(97, 109):
+        pose = show.performance.pose(index / isolated.FPS, "X")
+        score = isolated.smear_score(frame_at(index), background, show._smear_sprites(pose))
+        smeared.append(score["smear"])
+    assert all(smeared), smeared
+    for index in (40, 130, 250, 350, 450):
+        assert not isolated.smear_score(frame_at(index), background)["smear"], index
+
+    for index in (40, 97, 99, 102, 107, 130, 202, 306, 411):
+        frame = np.asarray(show.frame(index / isolated.FPS))
+        assert not show.frames[-1]["smear"], (index, show.frames[-1])
+        assert frame.shape == (isolated.H, isolated.W, 3)
+
+
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
 def test_the_validated_front_is_not_the_left_view():
     actor = puppet_actor.load(PACK)

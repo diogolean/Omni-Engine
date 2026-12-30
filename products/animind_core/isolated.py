@@ -173,6 +173,11 @@ class Isolated:
         mask = silhouette(rgb, self.background)
         row.update(swap_step(self._prev_mask, mask, int(info["head"][3])))
         row["turning"] = bool(pose.blend_to)
+        row.update(smear_score(np.asarray(rgb), self.background))
+        if row["smear"]:
+            row.update(smear_score(np.asarray(rgb), self.background, self._smear_sprites(pose)))
+        if row["smear"]:
+            row["defects"].append("smear")
         if pose.blend_to:
             row.update(self._ghost(np.asarray(rgb), pose, info))
             if row["ghost"]:
@@ -192,6 +197,23 @@ class Isolated:
         canvas = self.background.copy()
         canvas.alpha_composite(Image.fromarray(puppet, "RGBA"))
         return np.asarray(canvas.convert("RGB"))
+
+    def _smear_sprites(self, pose: puppet_actor.Pose) -> list[np.ndarray]:
+        """Held paintings of the views this frame may still be carrying."""
+        views = []
+        for view in (pose.view, pose.blend_from, pose.blend_to):
+            if view and view not in views:
+                views.append(view)
+        plates = []
+        for view in views:
+            held = puppet_actor.Pose(
+                view=view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+                expression=pose.expression, brows=pose.brows, rot=pose.rot,
+                dx=pose.dx, dy=pose.dy, breath=pose.breath, turn=pose.turn,
+            )
+            puppet, _info = self.actor.draw(held, self.scale, self.origin, (W, H))
+            plates.append(self._composite(np.asarray(puppet)))
+        return plates
 
 
 def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t: float, speaking: bool) -> dict[str, Any]:
@@ -332,6 +354,120 @@ def _doubled_edges(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, bo
     }
 
 
+def _figure_mask(frame: np.ndarray, background: Image.Image | np.ndarray) -> np.ndarray:
+    """Largest blob that is not the library set."""
+    plate = np.asarray(background.convert("RGB") if isinstance(background, Image.Image) else background, dtype=np.int16)
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    mask = (np.abs(drawn.astype(np.int16) - plate).max(axis=2) > 18).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    if count <= 1:
+        return mask.astype(bool)
+    index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return labels == index
+
+
+def _hair_shelves(frame: np.ndarray, background: Image.Image | np.ndarray) -> list[dict[str, Any]]:
+    """Short hair shelves: one contour jumps out, holds for a few rows, then snaps back.
+
+    A cel strand tip rises over several rows. A scanline smear jumps on one row and returns.
+    The shelf has to be hair-coloured, so a dark outline step is not a smear.
+    """
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    mask = _figure_mask(drawn, background)
+    rows = np.flatnonzero(mask.any(axis=1))
+    if rows.size == 0:
+        return []
+    scale = H / 1080
+    y0 = int(rows[0])
+    y1 = min(H - 1, y0 + int(round(190 * scale)))
+    x0 = int(round(620 * W / 1920))
+    x1 = int(round(1320 * W / 1920))
+    jump_need = 8 * scale
+    back_need = 24 * scale
+    flat = 6 * scale
+    hair = (drawn.max(axis=2) > 140) & ((drawn.max(axis=2) - drawn.min(axis=2)) < 80)
+    found: list[dict[str, Any]] = []
+    for sign, pick, side in ((-1.0, 0, "L"), (1.0, -1, "R")):
+        edge = np.full(y1 - y0, np.nan)
+        for index, y in enumerate(range(y0, y1)):
+            xs = np.flatnonzero(mask[y, x0:x1])
+            if xs.size >= 4:
+                edge[index] = float(xs[pick] + x0)
+        index = 1
+        while index < len(edge) - 2:
+            if np.isnan(edge[index - 1]) or np.isnan(edge[index]):
+                index += 1
+                continue
+            jump = sign * (edge[index] - edge[index - 1])
+            if jump < jump_need or jump > 80 * scale:
+                index += 1
+                continue
+            end = index
+            base = edge[index]
+            while end + 1 < len(edge) and not np.isnan(edge[end + 1]) and abs(edge[end + 1] - base) <= flat:
+                end += 1
+            thick = end - index + 1
+            if thick > 6:
+                index = end + 1
+                continue
+            back = 0.0
+            for step in range(1, 4):
+                if end + step < len(edge) and not np.isnan(edge[end + step]):
+                    back = max(back, sign * (edge[end] - edge[end + step]))
+            if back >= back_need:
+                hair_frac = 0.0
+                for plateau in range(index, end + 1):
+                    y = y0 + plateau
+                    tip = int(edge[plateau])
+                    if side == "R":
+                        span = hair[y, max(0, tip - 17): tip + 1]
+                    else:
+                        span = hair[y, tip: min(W, tip + 18)]
+                    if span.size:
+                        hair_frac = max(hair_frac, float(span.mean()))
+                if hair_frac >= 0.62:
+                    found.append({
+                        "side": side,
+                        "row": y0 + index,
+                        "jump": round(float(jump), 1),
+                        "back": round(float(back), 1),
+                        "hair": round(hair_frac, 2),
+                    })
+            index = max(end + 1, index + 1)
+    return found
+
+
+def _shelf_on_sprite(shelf: dict[str, Any], sprites: list[dict[str, Any]]) -> bool:
+    """A shelf the held painting already draws is the strand, not a smear."""
+    for sprite in sprites:
+        if sprite["side"] != shelf["side"]:
+            continue
+        if abs(sprite["row"] - shelf["row"]) <= 16 and shelf["jump"] <= sprite["jump"] + 6:
+            return True
+    return False
+
+
+def smear_score(
+    frame: np.ndarray, background: Image.Image | np.ndarray, sprites: list[np.ndarray] | tuple[()] = (),
+) -> dict[str, Any]:
+    """Fail a hair contour that has been sliced into a horizontal shelf the sprites do not draw."""
+    shelves = _hair_shelves(frame, background)
+    if sprites:
+        refs = [shelf for sprite in sprites for shelf in _hair_shelves(sprite, background)]
+        shelves = [shelf for shelf in shelves if not _shelf_on_sprite(shelf, refs)]
+    worst = max(shelves, key=lambda shelf: (shelf["back"], shelf["jump"]), default=None)
+    return {
+        "smear": bool(shelves),
+        "smearCount": len(shelves),
+        "smearJump": 0.0 if worst is None else worst["jump"],
+        "smearBack": 0.0 if worst is None else worst["back"],
+    }
+
+
 def ghost_score(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: list[float]) -> dict[str, Any]:
     """A face is a ghost when the mix explains it, or when both views' strokes are drawn."""
     err_a = _face_error(frame, view_a, box)
@@ -350,7 +486,7 @@ def ghost_score(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: 
 
 
 def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Fail the clip when a held view lets the head bounce, a frame lost a part, a view jumps, or a face is doubled."""
+    """Fail the clip when a held view lets the head bounce, a frame lost a part, a view jumps, a face is doubled, or a hair contour is sliced into scanline shelves."""
     defects = [defect for row in rows for defect in row["defects"]]
     bounce = 0.0
     previous = None
@@ -397,6 +533,9 @@ def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "swapIouMin": min((row["silhouetteIou"] for row in turn_rows), default=None),
         "swapEdgePx": max((row["edgePx"] for row in turn_rows), default=None),
         "ghostFrames": sum(1 for row in rows if row.get("ghost")),
+        "smearFrames": sum(1 for row in rows if row.get("smear")),
+        "smearJump": max((row.get("smearJump") or 0.0 for row in rows), default=0.0),
+        "smearBack": max((row.get("smearBack") or 0.0 for row in rows), default=0.0),
         "swaps": swaps,
         "defects": sorted(set(defects)),
         "badFrames": [row for row in rows if row["defects"]][:12],
@@ -480,7 +619,7 @@ def main(argv: list[str] | None = None) -> None:
     report = render(args.pack, args.audio, args.out)
     print(json.dumps({key: report[key] for key in (
         "pass", "width", "height", "views", "headBouncePx", "blinkFrames",
-        "swapIouMin", "swapEdgePx", "defects", "video", "contact", "qa",
+        "swapIouMin", "swapEdgePx", "smearFrames", "smearJump", "smearBack", "defects", "video", "contact", "qa",
     )}))
     if not report["pass"]:
         raise SystemExit(1)
