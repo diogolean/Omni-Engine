@@ -326,11 +326,37 @@ def cast(chars: list[dict[str, Any]], lang: str, overrides: list[Any] | None = N
             if out[i]["auto"]:
                 out[i]["pitchHz"] += 9 * k if k % 2 else -9 * k
     for p in out:
-        p["label"] = VOICE_INFO.get(p["voice"], (re.sub(r"^[a-z]{2}-[A-Z]{2}-|(Multilingual)?Neural$", "", p["voice"]),))[0]
+        p["label"] = _label(p["voice"])
         p["voiceId"] = p["voice"]
         p["gender"] = PUBLIC_GENDER[p["traits"]["gender"]]
         p["language"] = languages.normalize(lang)
     return out
+
+
+def _label(voice: str) -> str:
+    return VOICE_INFO.get(voice, (re.sub(r"^[a-z]{2}-[A-Z]{2}-|(Multilingual)?Neural$", "", voice),))[0]
+
+
+def understudy(pick: dict[str, Any], lang: str, down: set[str], others: set[str]) -> dict[str, Any] | None:
+    """The same character in another voice of the same gender, for when Edge stops serving the cast one.
+
+    A voice nobody else in ``others`` uses comes first, then the locale's own pool, then the
+    Multilingual voices, which read any language. ``None`` when every candidate is in ``down``.
+    """
+    gender = next((g for pool in POOL.values() for g in pool if pick["voice"] in pool[g]), pick["traits"]["gender"])
+    try:
+        native = voice_pool(lang)[gender]
+    except ValueError:
+        native = []
+    multilingual = [voice for voice in POOL["pt-BR"][gender] if "Multilingual" in voice]
+    left = [voice for voice in dict.fromkeys([*native, *multilingual]) if voice not in down]
+    if not left:
+        return None
+    voice = min(left, key=lambda v: (
+        v in others, v not in native, any(frozenset((v, other)) in CLOSE for other in others),
+        _cost("", pick["traits"], v),
+    ))
+    return {**pick, "voice": voice, "voiceId": voice, "label": _label(voice)}
 
 
 def edge_args(pick: dict[str, Any], extra_rate: int = 0) -> dict[str, str]:

@@ -124,10 +124,68 @@ def _tts_attempts() -> int:
 
 
 def _tts_retryable(exc: BaseException) -> bool:
-    """edge-tts ``NoAudioReceived`` is transient: the same call succeeds on a later try."""
+    """edge-tts ``NoAudioReceived`` is transient: the same call succeeds on a later try.
+
+    ``ConnectionClosedBeforeAudio`` is not retried here. edge-tts already did, for about ten
+    seconds, and the voice can stay down for minutes: see ``_voice_down``.
+    """
     name = type(exc).__name__.lower()
     text = str(exc).lower()
-    return "noaudioreceived" in name or "no audio" in text or "noaudioreceived" in text
+    return "noaudioreceived" in name or "incompleteaudio" in name or "no audio" in text or "noaudioreceived" in text
+
+
+VOICE_SWAPS = 4  # voices given up per job; each costs about 10 s of edge-tts retries
+
+
+class VoiceUnavailable(RuntimeError):
+    """Edge answered with no voice this job could use."""
+
+
+def _voice_down(exc: BaseException) -> bool:
+    """Edge gave no usable audio in this voice. Matched by name so edge-tts stays a lazy import."""
+    return bool({"NoAudioReceived", "IncompleteAudio"} & {cls.__name__ for cls in type(exc).__mro__})
+
+
+def _recast(voices: list[dict[str, Any]], speaker: int, lang: str, down: set[str], exc: Exception) -> str:
+    """Replace a speaker's dead voice in ``voices`` and return the note for the job's warnings."""
+    lost = voices[speaker]
+    down.add(lost["voice"])
+    others = {pick["voice"] for i, pick in enumerate(voices) if i != speaker}
+    spare = casting.understudy(lost, lang, down, others) if len(down) <= VOICE_SWAPS else None
+    if spare is None:
+        raise VoiceUnavailable(f"no Edge voice answered ({', '.join(sorted(down))}): {exc}") from exc
+    voices[speaker] = spare
+    _LOG.warning("edge-tts %s: %s replaced by %s", type(exc).__name__, lost["voice"], spare["voice"])
+    return f"voice {lost['label']} is not answering; {spare['label']} was used instead"
+
+
+def _probe_voices(voices: list[dict[str, Any]], lang: str, work: Path, down: set[str]) -> tuple[float, list[str]]:
+    """Hear every cast voice once, replacing the ones that are down. Returns the first speaker's words per second.
+
+    This runs before the script, so a voice outage cannot waste a paid text call.
+    """
+    text = "Keep the facts and leave room to daydream."
+    notes: list[str] = []
+    heard: dict[str, float] = {}
+    for speaker in range(len(voices)):
+        while voices[speaker]["voice"] not in heard:
+            try:
+                pcm, _rate = _voice_line(text, voices[speaker], work / "probe.mp3", work / "probe.wav", 8.0, 0)
+            except Exception as exc:  # noqa: BLE001 — only a dead voice is replaced
+                if not _voice_down(exc):
+                    raise
+                notes.append(_recast(voices, speaker, lang, down, exc))
+                continue
+            heard[voices[speaker]["voice"]] = len(pcm) / SAMPLE_RATE
+    return scripts.measured_rate(text, heard[voices[0]["voice"]]), notes
+
+
+def _failure_code(exc: BaseException) -> str:
+    from .spend.guard import SpendDenied  # noqa: PLC0415
+
+    if isinstance(exc, SpendDenied):
+        return exc.block
+    return "voice_unavailable" if isinstance(exc, VoiceUnavailable) or _voice_down(exc) else "render_failed"
 
 
 async def _tts(text: str, voice: str, out: Path, rate: str = "+0%", pitch: str = "+0Hz") -> None:
@@ -515,11 +573,8 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         voices = casting.cast(cast, lang, req.get("voices"))
         # One short take measures this cast's real pace so the beat plan is not
         # built on a word-count guess that runs long.
-        probe = "Keep the facts and leave room to daydream."
-        probe_pcm, _probe_rate = _voice_line(
-            probe, voices[0], work / "probe.mp3", work / "probe.wav", 8.0, 0,
-        )
-        words_per_s = scripts.measured_rate(probe, len(probe_pcm) / SAMPLE_RATE)
+        voices_down: set[str] = set()
+        words_per_s, voice_notes = _probe_voices(voices, lang, work, voices_down)
         with personas.user_scope(req.get("personaUser") if isinstance(req.get("personaUser"), str) else None):
             written = scripts.write(
                 template, topic, [str(c.get("name") or "") for c in chars], language.script, mode=mode,
@@ -548,15 +603,27 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         silence = lambda s: np.zeros(int(s * SAMPLE_RATE), dtype=np.int16)  # noqa: E731
         # A line keeps the index of its own take. Two lines can share a text and still be
         # voiced at different rates, so the text does not identify the audio.
-        takes: list[dict[str, Any]] = []
-        for i, planned in enumerate(lines):
-            speaker, text = planned["speaker"], planned["text"]
+        slots = [min(int(planned["speaker"]), len(voices) - 1) for planned in lines]
+        spoken: dict[int, dict[str, Any]] = {}
+        while len(spoken) < len(lines):
+            i = next(k for k in range(len(lines)) if k not in spoken)
+            planned = lines[i]
             mp3, clip = work / f"line_{i}.mp3", work / f"line_{i}.wav"
-            pcm, rate = _voice_line(text, voices[min(speaker, len(voices) - 1)], mp3, clip, planned["maxS"],
-                                    int(planned.get("rateAdj", 0)))
-            planned["_take"] = len(takes)
-            takes.append({"pcm": pcm, "rate": rate})
-            _set(job_id, progress=0.1 + 0.2 * (i + 1) / max(1, len(lines)))
+            try:
+                pcm, rate = _voice_line(planned["text"], voices[slots[i]], mp3, clip, planned["maxS"],
+                                        int(planned.get("rateAdj", 0)))
+            except Exception as exc:  # noqa: BLE001 — only a dead voice is replaced
+                if not _voice_down(exc):
+                    raise
+                voice_notes.append(_recast(voices, slots[i], lang, voices_down, exc))
+                # A character keeps one voice: its earlier lines are spoken again.
+                spoken = {k: take for k, take in spoken.items() if slots[k] != slots[i]}
+                continue
+            spoken[i] = {"pcm": pcm, "rate": rate}
+            _set(job_id, progress=0.1 + 0.2 * len(spoken) / max(1, len(lines)))
+        takes: list[dict[str, Any]] = [spoken[i] for i in range(len(lines))]
+        for i, planned in enumerate(lines):
+            planned["_take"] = i
 
         def _respeak(text: str, line: dict[str, Any]) -> float:
             speaker = int(line["speaker"])
@@ -704,7 +771,7 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
             "cameraPlan": sc.camera_plan(),
             "frameQa": frame_qa,
             "frameQaUrl": f"{files}/frame_qa.json",
-            "warnings": [*req.get("hostNotes", []), *(frame_qa.get("warnings") or [])],
+            "warnings": [*req.get("hostNotes", []), *voice_notes, *(frame_qa.get("warnings") or [])],
             "language": lang,
             "rhubarbRecognizer": language.rhubarb,
         }
@@ -725,7 +792,7 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         )
     except Exception as exc:  # noqa: BLE001 — surfaced on the job
         _LOG.exception("render job %s failed", job_id)
-        _set(job_id, status="failed", error=str(exc)[:500])
+        _set(job_id, status="failed", code=_failure_code(exc), error=(str(exc) or type(exc).__name__)[:500])
         telemetry.record(
             "render", latency_ms=(time.perf_counter() - started) * 1000,
             status="failed", metadata={"jobId": job_id, "errorType": type(exc).__name__},
