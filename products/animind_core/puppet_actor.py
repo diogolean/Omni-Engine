@@ -505,19 +505,23 @@ class Actor:
     ) -> tuple[Image.Image, dict[str, Any]]:
         """One painting only. The outline walks; the view itself changes on a single frame."""
         start, end, painted, info = self._turn_paint(pose, scale, origin, size)
-        warped = _warp_to_blend(np.asarray(painted), np.asarray(start), np.asarray(end), _outline_blend(pose.blend))
+        chin = int(info["head"][3])
+        warped = _warp_to_blend(
+            np.asarray(painted), np.asarray(start), np.asarray(end), _outline_blend(pose.blend), chin,
+        )
         return Image.fromarray(warped, "RGBA"), info
 
     def turn_pair(
         self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
     ) -> tuple[np.ndarray, np.ndarray]:
         """The outgoing and incoming paintings, each warped to this frame's outline."""
-        start, end, _painted, _info = self._turn_paint(pose, scale, origin, size)
+        start, end, _painted, info = self._turn_paint(pose, scale, origin, size)
         start_a, end_a = np.asarray(start), np.asarray(end)
         outline = _outline_blend(pose.blend)
+        chin = int(info["head"][3])
         return (
-            _warp_to_blend(start_a, start_a, end_a, outline),
-            _warp_to_blend(end_a, start_a, end_a, outline),
+            _warp_to_blend(start_a, start_a, end_a, outline, chin),
+            _warp_to_blend(end_a, start_a, end_a, outline, chin),
         )
 
     def _turn_paint(
@@ -587,24 +591,54 @@ def _filled(edge: np.ndarray) -> np.ndarray:
     return out.astype(np.float32)
 
 
-def _warp_outline(image: np.ndarray, src_l: np.ndarray, src_r: np.ndarray, dst_l: np.ndarray, dst_r: np.ndarray) -> np.ndarray:
-    """Move the contour toward the destination edges. The face inside the row stays put."""
+def _smooth_edge(edge: np.ndarray, sigma: float) -> np.ndarray:
+    """Vertical blur of one silhouette edge. A single row cannot jump on its own."""
+    column = np.asarray(edge, np.float32).reshape(-1, 1)
+    return cv2.GaussianBlur(column, (0, 0), sigmaX=0, sigmaY=sigma).ravel()
+
+
+def _warp_outline(
+    image: np.ndarray, src_l: np.ndarray, src_r: np.ndarray, dst_l: np.ndarray, dst_r: np.ndarray,
+    chin: int | None = None,
+) -> np.ndarray:
+    """Move the contour on a coarse mesh. Displacement is bilinear and smoothed on both axes.
+
+    Hair rows share one displacement field, so a strand cannot shear into a one-row slice.
+    Below the chin the raw outline stays, so the shoulder edge still tracks the previous frame.
+    """
     height, width = image.shape[:2]
-    xs = np.arange(width, dtype=np.float32)
-    map_x = np.empty((height, width), np.float32)
-    band = 48.0
-    for y in range(height):
-        src_left, src_right = src_l[y], src_r[y]
-        dst_left, dst_right = dst_l[y], dst_r[y]
-        left_w = np.clip((dst_left + band - xs) / band, 0, 1)
-        right_w = np.clip((xs - (dst_right - band)) / band, 0, 1)
-        from_left = src_left + (xs - dst_left)
-        from_right = src_right + (xs - dst_right)
-        interior = np.clip(xs, src_left, src_right)
-        mapped = interior * (1 - left_w) * (1 - right_w) + from_left * left_w + from_right * right_w
+    if chin is None or chin >= height:
+        chin = height
+    sigma, band, mesh = 3.5, 56.0, 8
+    fade = np.clip((chin - np.arange(height, dtype=np.float32)) / 24.0, 0.0, 1.0)
+    src_l = src_l * (1.0 - fade) + _smooth_edge(src_l, sigma) * fade
+    src_r = src_r * (1.0 - fade) + _smooth_edge(src_r, sigma) * fade
+    dst_l = dst_l * (1.0 - fade) + _smooth_edge(dst_l, sigma) * fade
+    dst_r = dst_r * (1.0 - fade) + _smooth_edge(dst_r, sigma) * fade
+    grid_h = (height + mesh - 1) // mesh + 1
+    grid_w = (width + mesh - 1) // mesh + 1
+    grid = np.empty((grid_h, grid_w), np.float32)
+    sample_x = np.minimum(width - 1, np.arange(grid_w, dtype=np.float32) * mesh)
+    for iy in range(grid_h):
+        y = min(height - 1, iy * mesh)
+        src_left, src_right = float(src_l[y]), float(src_r[y])
+        dst_left, dst_right = float(dst_l[y]), float(dst_r[y])
+        left_w = np.clip((dst_left + band - sample_x) / band, 0.0, 1.0)
+        left_w = left_w * left_w * (3.0 - 2.0 * left_w)
+        right_w = np.clip((sample_x - (dst_right - band)) / band, 0.0, 1.0)
+        right_w = right_w * right_w * (3.0 - 2.0 * right_w)
+        from_left = src_left + (sample_x - dst_left)
+        from_right = src_right + (sample_x - dst_right)
+        interior = np.clip(sample_x, src_left, src_right)
+        mapped = interior * (1.0 - left_w) * (1.0 - right_w) + from_left * left_w + from_right * right_w
         both = (left_w > 0) & (right_w > 0)
-        mapped[both] = (from_left[both] + from_right[both]) * 0.5
-        map_x[y] = mapped
+        mapped[both] = 0.5 * (from_left[both] + from_right[both])
+        grid[iy] = mapped
+    map_x = cv2.resize(grid, (width, height), interpolation=cv2.INTER_LINEAR)
+    disp = map_x - np.arange(width, dtype=np.float32)[None, :]
+    hair = cv2.GaussianBlur(disp, (0, 0), sigmaX=0.8, sigmaY=2.2)
+    disp = hair * fade[:, None] + disp * (1.0 - fade[:, None])
+    map_x = (disp + np.arange(width, dtype=np.float32)[None, :]).astype(np.float32)
     map_y = np.repeat(np.arange(height, dtype=np.float32)[:, None], width, axis=1)
     return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
 
@@ -614,14 +648,16 @@ def _outline_blend(blend: float) -> float:
     return 0.5 if abs(blend - 0.5) <= 0.04 else blend
 
 
-def _warp_to_blend(painted: np.ndarray, start: np.ndarray, end: np.ndarray, blend: float) -> np.ndarray:
+def _warp_to_blend(
+    painted: np.ndarray, start: np.ndarray, end: np.ndarray, blend: float, chin: int | None = None,
+) -> np.ndarray:
     """Warp one painting onto the outline between ``start`` and ``end``. No second painting is mixed in."""
     start_l, start_r = _filled(_edges(start[..., 3])[0]), _filled(_edges(start[..., 3])[1])
     end_l, end_r = _filled(_edges(end[..., 3])[0]), _filled(_edges(end[..., 3])[1])
     src_l, src_r = _filled(_edges(painted[..., 3])[0]), _filled(_edges(painted[..., 3])[1])
     left = start_l * (1.0 - blend) + end_l * blend
     right = start_r * (1.0 - blend) + end_r * blend
-    return _warp_outline(painted, src_l, src_r, left, right)
+    return _warp_outline(painted, src_l, src_r, left, right, chin)
 
 
 def _remap(image: np.ndarray, matrix: np.ndarray, grid: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
