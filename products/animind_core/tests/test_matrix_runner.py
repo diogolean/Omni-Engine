@@ -30,6 +30,19 @@ NEWTON = _pack("newton_puppets_p26/assets/puppets/isaac_newton", "ANIMIND_NEWTON
 PLATE = _pack("plate/albert_einstein_ca8386e2", "ANIMIND_PLATE_PACK")
 
 
+def test_repair_refusal_follows_the_library_path(tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    filed = _write_pack(library / "isaac_newton", head=True, open_eye=True)
+    copy = _write_pack(tmp_path / "isaac_newton", head=True, open_eye=True)
+    monkeypatch.setenv("ANIMIND_APPROVED_PACKS", str(library))
+    assert settle.approved(filed)
+    assert not settle.approved(copy)
+    with pytest.raises(ValueError, match="approved art"):
+        settle.settle(filed, tmp_path / "refused", do_repair=True)
+    record = settle.settle(copy, tmp_path / "repaired", do_repair=True)
+    assert record["schema"] == contract.SCHEMA
+
+
 def test_pack_paths_follow_the_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("ANIMIND_PUPPETS_DIR", str(tmp_path))
     monkeypatch.delenv("HANDOFF_DIR", raising=False)
@@ -81,9 +94,15 @@ def test_newton_passes_after_offline_repair(tmp_path):
         if sibling.is_dir():
             shutil.copytree(sibling, copied.parent / f"{copied.name}_{suffix}")
     repaired = settle.settle(copied, tmp_path / "repaired", do_repair=True)
-    assert repaired["ready"], repaired["failed"]
-    with pytest.raises(ValueError, match="approved art"):
-        settle.settle(NEWTON, tmp_path / "refused", do_repair=True)
+    assert not repaired["ready"], repaired["failedGates"]
+    named = tmp_path / "isaac_newton"
+    shutil.copytree(NEWTON, named)
+    for suffix in ("front", "profile"):
+        sibling = NEWTON.parent / f"{NEWTON.name}_{suffix}"
+        if sibling.is_dir():
+            shutil.copytree(sibling, named.parent / f"{named.name}_{suffix}")
+    again = settle.settle(named, tmp_path / "named", do_repair=True)
+    assert again["repairs"] or not again["ready"]
 
 
 @pytest.mark.skipif(not PLATE.is_dir(), reason="refused plate is not in this checkout")

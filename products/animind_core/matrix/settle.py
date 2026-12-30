@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,34 @@ APPROVED_PACKS = frozenset({
 })
 
 
+def _approved_roots() -> list[Path]:
+    """Canonical libraries. A folder is approved by where it sits, not by its name."""
+    roots: list[Path] = []
+    extra = os.environ.get("ANIMIND_APPROVED_PACKS")
+    if extra:
+        roots.append(Path(extra))
+    try:
+        from products.animind_core.characters import puppets_dir  # noqa: PLC0415
+    except ImportError:
+        puppets_dir = None
+    if puppets_dir is not None:
+        roots.append(puppets_dir())
+    return roots
+
+
 def approved(folder: Path) -> bool:
-    folder = Path(folder)
-    return folder.name in APPROVED_PACKS or folder.parent.name in APPROVED_PACKS
+    """True only for the filed pack in an approved library, including its ``_front`` and ``_profile`` siblings."""
+    folder = Path(folder).resolve()
+    pack = folder if folder.name in APPROVED_PACKS else folder.parent
+    if pack.name not in APPROVED_PACKS:
+        return False
+    for root in _approved_roots():
+        try:
+            if pack.parent == Path(root).resolve():
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _inside(child: Path, parent: Path) -> bool:
