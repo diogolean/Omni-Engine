@@ -21,7 +21,7 @@ from products.aiwake.models.base import LLMProvider, LLMResponse
 from products.aiwake.room import DebateAborted, DebateRoom, Participant
 from products.aiwake.settings import AiwakeSettings, MemoryConfig, ModelSpec
 
-from . import languages, objects, personas, script, settings
+from . import casting, characters, languages, objects, personas, script, settings
 from .spend.contract import publish as publish_usage
 
 _LOCK = threading.Lock()
@@ -58,14 +58,25 @@ class FixtureProvider(LLMProvider):
 
 
 def create(body: dict[str, Any], owner_id: str | None) -> dict[str, Any]:
-    """Run one fixture debate and keep it for this owner."""
+    """Run a fixture debate, or preview a local cast with dryRun and a 'Name vs Name' prompt."""
+    if not isinstance(body.get("dryRun", False), bool):
+        raise ValueError("dryRun")
+    dry = body.get("dryRun") is True
     names, theme, tag = _request(body)
     public_lang = "pt" if tag == "pt-BR" else "en"
+    if dry:
+        try:
+            cast = casting.select_characters(names, characters.local_characters(owner_id))
+        except LookupError as exc:
+            raise SheetDenied() from exc
+        names = [ch["name"] for ch in cast]
     with personas.user_scope(owner_id):
-        sheets = [personas.load(name, tag, fetch=settings.personas_online()) for name in names]
-    if any(sheet.get("found") is False for sheet in sheets):
+        sheets = [personas.load(name, tag, fetch=not dry and settings.personas_online()) for name in names]
+    if not dry and any(sheet.get("found") is False for sheet in sheets):
         raise SheetDenied()
-    spoken = _room(theme, len(names))
+    # A ready puppet without a quote sheet still gets a labeled fixture turn.
+    # No model dispatch (including the fixture provider) is needed to preview it.
+    spoken = [] if dry else _room(theme, len(names))
     lines = _lines(names, sheets, theme)
     debate_id = uuid.uuid4().hex[:12]
     record = {
@@ -80,6 +91,8 @@ def create(body: dict[str, Any], owner_id: str | None) -> dict[str, Any]:
         "_engine": {"room": "products.aiwake.room.DebateRoom", "provider": "fixture", "spoken": spoken},
         "usage": _usage(owner_id, debate_id),
     }
+    if dry:
+        record.update(dryRun=True, characters=cast, providerCalls=0, qa={"costUsd": None})
     _write(record)
     with _LOCK:
         _DEBATES[debate_id] = record
@@ -100,6 +113,16 @@ def get(debate_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
 
 def _request(body: dict[str, Any]) -> tuple[list[str], str, str]:
     raw_names = body.get("personas")
+    theme = body.get("theme", body.get("topic"))
+    raw_lang = body.get("language", body.get("lang"))
+    if body.get("dryRun") is True:
+        prompt = body.get("prompt")
+        if raw_names is None and isinstance(prompt, str):
+            raw_names = re.split(r"\s+vs\.?\s+", prompt, flags=re.I)
+            if theme is None:
+                theme = prompt
+        if raw_lang is None:
+            raw_lang = "en"
     if not isinstance(raw_names, list) or not 2 <= len(raw_names) <= 6:
         raise ValueError("personas")
     names: list[str] = []
@@ -110,10 +133,8 @@ def _request(body: dict[str, Any]) -> tuple[list[str], str, str]:
         if not name:
             raise ValueError("personas")
         names.append(name)
-    theme = body.get("theme", body.get("topic"))
     if not isinstance(theme, str) or not theme.strip():
         raise ValueError("theme")
-    raw_lang = body.get("language", body.get("lang"))
     if not isinstance(raw_lang, str) or not raw_lang.strip():
         raise ValueError("language")
     tag = languages.normalize(raw_lang)
@@ -197,7 +218,8 @@ def _write(record: dict[str, Any]) -> None:
     path = settings.data_dir() / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(_public(record), ensure_ascii=False), encoding="utf-8")
-    objects.push_file(path)
+    if not record.get("dryRun"):
+        objects.push_file(path)
 
 
 def _rel(owner_id: str | None, debate_id: str) -> str:
