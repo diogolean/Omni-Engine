@@ -458,7 +458,7 @@ def run_audit(
         report.caption_errors = verify_engine_separation([], approved_rows)
         report.captions_ok = not report.caption_errors
         for row in approved_rows:
-            for field in (
+            for field_name in (
                 str(row.get("post_planner_caption") or ""),
                 str(row.get("humanized_caption") or ""),
                 str(row.get("linkedin_caption") or ""),
@@ -468,7 +468,7 @@ def run_audit(
                 # Social captions allow 3–5. The SEO pack writes four
                 # (topic, both models, #AIvsAI). MAX_HASHTAGS stays 3 for the
                 # older planner path that prunes to that cap.
-                if field and len(extract_hashtags(field)) > 5:
+                if field_name and len(extract_hashtags(field_name)) > 5:
                     report.caption_errors.append(f"{session_id_of(row)}: >5 hashtags")
                     report.captions_ok = False
             from products.aiwake.tools.metadata_generator import TITLE_MAX_CHARS, has_chapter_timestamps
