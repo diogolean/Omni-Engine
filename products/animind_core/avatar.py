@@ -1127,7 +1127,7 @@ def _reuse_photographed_cut(skin: Path, character_id: str, name: str, edit: bool
     """Repair the photographed plate in place. Other Einstein cuts still re-cut.
 
     The plate folder always takes this path. A product copy does too when
-    ``--no-edit`` is set. A procedural bust and a generic ``albert_einstein``
+    ``--no-edit`` is set. A procedural bust and any other Einstein
     folder keep the older re-cut path.
     """
     del character_id, name

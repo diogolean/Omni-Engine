@@ -38,6 +38,32 @@ own disk. `ANIMIND_SERVERLESS=1` (set in the image) changes three things:
   open while it renders. `GET /v1/jobs/{id}` offers a job again if no worker
   took it, and reports `failed` when the worker ran out of time.
 
+## Einstein and Newton are validated packs
+
+`albert_einstein` and `isaac_newton` are approved art. A request for either
+person returns that pack under its own id. It is not copied, repaired or
+redrawn, and the rerig and front-redraw routes refuse it with 409. The older
+plate `albert_einstein_ca8386e2` was refused: it is never a source, and an
+episode that still names it gets `albert_einstein`.
+
+CORE never draws a stand-in for Albert Einstein. Without a Gemini key and
+without his pack, the request fails with 503 `einstein_plate_missing` and the
+folders it searched.
+
+The packs are private, so they are not in this repository or in the image. An
+instance restores them from Blob. Upload them once, from a machine that has one
+folder per id:
+
+```bash
+ANIMIND_SERVERLESS=1 BLOB_READ_WRITE_TOKEN=<core store token> \
+  python -m products.animind_core.push_puppets <packs> <core url> \
+  albert_einstein albert_einstein_front isaac_newton isaac_newton_front isaac_newton_profile
+```
+
+`--check` runs every check and uploads nothing. After the upload,
+`GET /v1/files/assets/puppets/albert_einstein/character.json` answers 200. Files
+under `assets/puppets` are readable by anyone who knows the URL.
+
 ## Setup
 
 1. In the Vercel team, create a project from this repository. Keep the root
