@@ -23,11 +23,14 @@ import shutil
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fastapi import HTTPException
 
 from . import (
     avatar,
@@ -44,6 +47,8 @@ from . import (
     telemetry,
 )
 from .image_models import BudgetExceeded
+from .spend.guard import SpendDenied
+from .spend.ledger import LedgerUnavailable
 
 _LOG = logging.getLogger("animind_core")
 _BUILD_LOCK = threading.Lock()  # one character at a time: BiRefNet needs ~8 GB on CPU
@@ -57,6 +62,24 @@ AIWAKE_AVATAR_SOURCES = (
     "products/aiwake/animator/vision/head_analyzer.py",
     "animation/parametric/factory/landmark_detector.py",
 )
+
+
+class AvatarBuildFailed(HTTPException):
+    """The paid build broke. ``detail`` names the step and the error, never the message.
+
+    A provider message can quote the prompt or a path, so the full text goes to the log only.
+    """
+
+    def __init__(self, exc: BaseException) -> None:
+        core = [
+            frame.name for frame in traceback.extract_tb(exc.__traceback__)
+            if Path(frame.filename).parent == Path(__file__).parent
+        ]
+        code = getattr(exc, "code", None)
+        provider = isinstance(code, int)
+        what = str(code) if provider else getattr(exc, "name", None) if isinstance(exc, ImportError) else None
+        parts = ["avatar_build", core[-1] if core else "build", type(exc).__name__, *([what] if what else [])]
+        super().__init__(502 if provider else 500, ":".join(parts))
 
 
 def avatar_pipeline() -> dict[str, Any]:
@@ -495,9 +518,13 @@ def create_character(
         elif mode == "gemini":
             try:
                 built = rig.build_rig(subject, skin, url, raw_prompt=req.get("rawPrompt"), style=art_style)
+            except (SpendDenied, LedgerUnavailable, HTTPException, NotImplementedError):
+                raise
             except Exception as exc:  # noqa: BLE001
                 if not settings.is_billing_error(exc):
-                    raise
+                    failure = AvatarBuildFailed(exc)
+                    _LOG.exception("character %s: %s", character_id, failure.detail)
+                    raise failure from exc
                 # No credit / bad key: never a 500. Draw stand-in art and say why.
                 _LOG.warning("character %s: Gemini unavailable (%s); stand-in art instead", character_id, str(exc)[:160])
                 shutil.rmtree(skin, ignore_errors=True)
@@ -507,6 +534,10 @@ def create_character(
                 if built.get("generator") in {"procedural", "cached-plate"}:
                     mode = str(built["generator"])
                     note = str(built.get("note") or "")
+            finally:
+                # The guardrail total is per process. Left standing, one character refuses every
+                # later script call this instance makes.
+                rig.reset_budget()
         if built is None and character_type != "stick" and rig.is_einstein(subject, name):
             built = rig.build_einstein_product(skin, url)
             mode = str(built.get("generator") or "procedural")

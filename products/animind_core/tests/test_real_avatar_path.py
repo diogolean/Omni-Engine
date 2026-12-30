@@ -3,14 +3,21 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from products.animind_core import objects, render, rig
-from products.animind_core.spend import ledger
+from products.animind_core import image_models, objects, render, rig
+from products.animind_core.spend import guard, ledger
+
+ROOT = Path(__file__).resolve().parents[3]
 
 KEY, ADMIN = "core-test-key", "admin-server-token"
 OWN = {"Authorization": f"Bearer {KEY}", "X-Animind-User": "user_one"}
@@ -68,7 +75,8 @@ def google(monkeypatch):
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     for name in ("ANIMIND_FORCE_MOCK", "ANIMIND_DRY_RUN", "ANIMIND_SPEND_DATABASE_URL", "FAL_KEY",
-                 "REPLICATE_API_TOKEN", "GOOGLE_API_KEY", "ANIMIND_AVATAR_MAX_IMAGES", "ANIMIND_PRICE_TABLE_JSON"):
+                 "REPLICATE_API_TOKEN", "GOOGLE_API_KEY", "ANIMIND_AVATAR_MAX_IMAGES", "ANIMIND_PRICE_TABLE_JSON",
+                 "MAX_GOOGLE_COST_PER_RUN_USD", "GOOGLE_COST_ALLOW_ABOVE_CEILING"):
         monkeypatch.delenv(name, raising=False)
     for name, value in {
         "CORE_API_KEY": KEY, "ANIMIND_ADMIN_TOKEN": ADMIN, "GEMINI_API_KEY": "not-a-real-key",
@@ -156,3 +164,109 @@ def test_a_serverless_host_refuses_the_file_ledger(client, google, monkeypatch):
     assert response.json()["detail"] == "spend:ledger"
     assert google == []
     assert objects.configured() is False
+
+
+class _GoogleClient:
+    """Stands in for ``google.genai.Client``, so the guardrail and the Aiwake factory run for real."""
+
+    error: Exception | None = None
+
+    def __init__(self, **_kwargs):
+        self.models = self
+
+    def generate_content(self, **_kwargs):
+        if self.error is not None:
+            raise self.error
+        part = SimpleNamespace(inline_data=SimpleNamespace(data=_bust(True, 0)))
+        return SimpleNamespace(
+            candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))],
+            usage_metadata=SimpleNamespace(prompt_token_count=1300, candidates_token_count=1290),
+        )
+
+
+@pytest.fixture()
+def google_client(monkeypatch):
+    from production.formats.economic_reel.artefact import provider_health
+
+    provider_health.reset_providers()
+    rig.reset_budget()
+    monkeypatch.setattr("google.genai.Client", _GoogleClient)
+    yield monkeypatch
+    provider_health.reset_providers()
+    rig.reset_budget()
+
+
+def _open_frame():
+    return guard.open_frame(user_ref="u" * 24, role="admin", request="req_cap_0001", origin="test")
+
+
+def test_a_second_paid_image_is_kept_when_the_ledger_owns_the_cap(client, google_client, tmp_path):
+    from production.cost.google_guardrail import get_google_cost_tracker, max_google_cost_usd
+
+    with guard.frame_scope(_open_frame()) as frame:
+        for number in range(3):
+            rig._paid_image(f"picture {number}", tmp_path / f"{number}.png")
+    assert [row["status"] for row in frame.events] == ["succeeded"] * 3
+    assert all((tmp_path / f"{number}.png").is_file() for number in range(3))
+    assert get_google_cost_tracker().total_usd() > max_google_cost_usd() == 0.05
+    assert "MAX_GOOGLE_COST_PER_RUN_USD" not in os.environ
+
+
+def test_the_guardrail_keeps_its_cap_without_a_ledger(client, google_client):
+    from production.cost.google_guardrail import max_google_cost_usd
+
+    with image_models.ledger_cap():
+        assert max_google_cost_usd() == 0.05
+
+
+def test_the_vercel_image_can_reach_the_gemini_client(tmp_path):
+    """Only the files the Dockerfile copies. A full checkout hides a missing root module."""
+    dockerfile = (ROOT / "deploy/docker/Dockerfile.animind-core-vercel").read_text(encoding="utf-8")
+    image = tmp_path / "image"
+    for source, dest in re.findall(r"^COPY (?!--)(\S+) (\S+)$", dockerfile, re.M):
+        target = image / dest / Path(source).name if dest.endswith("/") else image / dest
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(ROOT / source)
+    code = """
+import google.genai
+from pathlib import Path
+from products.animind_core import app, rig
+from products.animind_core.tests.test_real_avatar_path import _GoogleClient
+google.genai.Client = _GoogleClient
+rig._paid_image("a bust", Path("out.png"))
+assert Path("out.png").stat().st_size
+"""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith("ANIMIND_")}
+    env |= {"GEMINI_API_KEY": "not-a-real-key", "PYTHONDONTWRITEBYTECODE": "1", "OUTPUT_PATH": str(tmp_path / "out")}
+    done = subprocess.run([sys.executable, "-c", code], cwd=image, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+class _Quota(Exception):
+    code = 429
+
+
+@pytest.mark.parametrize(("error", "status", "detail"), [
+    (_Quota("quota for a private prompt"), 502, "avatar_build:_paid_image:_Quota:429"),
+    (ModuleNotFoundError("No module named 'gone'", name="gone"), 500,
+     "avatar_build:_paid_image:ModuleNotFoundError:gone"),
+])
+@pytest.mark.parametrize("path", ["/v1/avatars", "/v1/characters"])
+def test_a_broken_paid_build_names_its_reason(client, google_client, path, error, status, detail):
+    google_client.setattr(_GoogleClient, "error", error)
+    body = BODY if path == "/v1/avatars" else {"name": "Ada", "source": {"kind": "prompt", "prompt": "Ada Lovelace"}}
+    response = client.post(path, headers=PAID, json=body)
+    assert (response.status_code, response.json()) == (status, {"detail": detail})
+    assert ledger.holds()["global"]["reserved"] == 0
+
+
+def test_a_finished_build_leaves_the_process_cap_for_the_script_writer(client, google_client):
+    from production.cost.google_guardrail import get_google_cost_tracker
+
+    def build(*_args, **_kwargs):
+        get_google_cost_tracker().record(model="gemini-2.5-flash-image", kind="image", images=1)
+        raise RuntimeError("after a paid image")
+
+    google_client.setattr("products.animind_core.rig.build_rig", build)
+    assert client.post("/v1/avatars", headers=PAID, json=BODY).status_code == 500
+    assert get_google_cost_tracker().total_usd() == 0.0

@@ -14,16 +14,40 @@ Config (env):
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 import os
+import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from types import ModuleType
+from typing import Any, Iterator
 
 import httpx
+
+
+def wire_layers() -> None:
+    """Provide ``layer_wiring`` when the host ships only the packages.
+
+    The Aiwake factory reaches the Gemini guardrail through ``shared.layer_bridge``, which imports
+    that module from the repository root. The Vercel image copies no root file, so every picture
+    died there before a request was sent. The repository's own module wins when it exists.
+    """
+    try:
+        import layer_wiring  # noqa: F401, PLC0415
+    except ModuleNotFoundError as exc:
+        if exc.name != "layer_wiring":
+            raise
+        module = ModuleType("layer_wiring")
+        module.load = importlib.import_module  # type: ignore[attr-defined]
+        sys.modules["layer_wiring"] = module
+
+
+wire_layers()
 
 
 @dataclass(frozen=True)
@@ -225,6 +249,43 @@ def run_budget(cap_usd: float | None = None) -> RunBudget:
     return RunBudget(settings.run_budget_usd() if cap_usd is None else max(0.0, float(cap_usd)))
 
 
+@contextmanager
+def google_cap(cap_usd: float) -> Iterator[None]:
+    """Set the Google guardrail's process cap for one call."""
+    values = {"GOOGLE_COST_ALLOW_ABOVE_CEILING": "1", "MAX_GOOGLE_COST_PER_RUN_USD": f"{cap_usd:.4f}"}
+    previous = {name: os.environ.get(name) for name in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+@contextmanager
+def ledger_cap() -> Iterator[None]:
+    """One Google call whose money the spend ledger already reserved.
+
+    The guardrail checks its own US$0.05 process cap again after Google answered. From the second
+    picture on, that check raised, and a billed image was thrown away. Inside a request the ledger
+    enforces the request, user and global caps before the call, so the guardrail gets the request
+    ceiling on top of what this process already spent. Without a ledger its cap stays.
+    """
+    from .spend.guard import current  # noqa: PLC0415
+
+    frame = current()
+    if frame is None or not frame.enforce or frame.limits is None:
+        yield
+        return
+    from production.cost.google_guardrail import get_google_cost_tracker  # noqa: PLC0415
+
+    with google_cap(float(get_google_cost_tracker().total_usd()) + frame.limits.request_cents / 100):
+        yield
+
+
 def public_list() -> list[dict[str, Any]]:
     """For the UI picker: no key names, only whether the model can be used now."""
     return [
@@ -297,28 +358,17 @@ def _gemini_image(spec: ImageModel, prompt: str, **options: Any) -> ImageResult:
         from production.cost.google_guardrail import get_google_cost_tracker  # noqa: PLC0415
         from products.aiwake.animator.factory.create_puppet import generate_character_image  # noqa: PLC0415
 
-        previous = {
-            name: os.environ.get(name)
-            for name in ("MAX_GOOGLE_COST_PER_RUN_USD", "GOOGLE_COST_ALLOW_ABOVE_CEILING")
-        }
-        os.environ["GOOGLE_COST_ALLOW_ABOVE_CEILING"] = "1"
-        os.environ["MAX_GOOGLE_COST_PER_RUN_USD"] = f"{max(budget.remaining(), spec.usdPerImage):.4f}"
         before = float(get_google_cost_tracker().total_usd())
         try:
-            model = generate_character_image(
-                prompt, destination,
-                aspect_ratio=str(options.get("aspect_ratio") or "4:5"),
-                reference_path=options.get("reference_path"),
-            )
+            with google_cap(max(budget.remaining(), spec.usdPerImage)):
+                model = generate_character_image(
+                    prompt, destination,
+                    aspect_ratio=str(options.get("aspect_ratio") or "4:5"),
+                    reference_path=options.get("reference_path"),
+                )
         except Exception:
             _record_image(spec, cost=0.0, status="failed", path=None, latency_ms=(time.perf_counter() - started) * 1000)
             raise
-        finally:
-            for name, value in previous.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
         spent = max(0.0, float(get_google_cost_tracker().total_usd()) - before)
         cost = spent if spent > 0 else spec.usdPerImage
         budget.charge(cost)
