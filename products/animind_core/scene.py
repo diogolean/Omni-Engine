@@ -408,7 +408,8 @@ class Scene:
     def __init__(self, *, template: str, scenario: str, rigs: list[dict[str, RigView] | None], script: list[dict[str, Any]],
                  envelope: np.ndarray, env_fps: int, duration_s: float, disclaimer: str, fps: int = FPS,
                  names: list[str] | None = None, roles: list[str] | None = None, lang: str = "pt-BR",
-                 fmt: str = "16:9", style: str = "cartoon", topic: str = "") -> None:
+                 fmt: str = "16:9", style: str = "cartoon", topic: str = "",
+                 actors: list[Any] | None = None) -> None:
         # 9:16 shoots a vertical window (VWIN frame px wide) of the same 16:9 set at 1080x1920.
         self.vertical = fmt == "9:16"
         self.OW, self.OH = (1080, 1920) if self.vertical else (W, H)
@@ -469,6 +470,15 @@ class Scene:
         self._mouth_ref: dict[Any, Any] = {}
         n = len(self.rigs)
         self.lights = [look.light_for(self.scenario, self.template, i, self.places[min(i, len(self.places) - 1)][0]) for i in range(n)]
+        # A finished pack is drawn by the same compositor as the character page.
+        # Anything else stays on the layer stack below.
+        from . import puppet_actor  # noqa: PLC0415
+
+        self.actors = list(actors or [])
+        self.performances = [
+            puppet_actor.Performance(actor, script, i) if actor is not None else None
+            for i, actor in enumerate(self.actors)
+        ]
 
     # ------------------------------------------------------------ titles
     def _plan_titles(self) -> None:
@@ -921,6 +931,10 @@ class Scene:
                     {"char": idx, "v": "X", "layers": 1, "view": view, "box": box, "ref": self._mouth_ref[key]}
                 )
             return
+        performance = self.performances[idx] if idx < len(self.performances) else None
+        if performance is not None and not soft:
+            self._draw_performance(stage, idx, t, vis, speaking=speaking)
+            return
         lids = eyes.blink(t, 7 + idx * 13)
         from . import brow_draw  # noqa: PLC0415
 
@@ -928,9 +942,9 @@ class Scene:
         # Angry, sad, evil and perplexed squint. Happy and surprise stay wide.
         if lids == "open" and brow_draw.lid_amount(emotion) >= brow_draw.SQUINT_AT and blend >= 0.45:
             lids = "half"
-        # head micro-movements: slow sway + a small nod with the speech envelope (whole head group, mouth included)
+        # head micro-movements: a slow sway (whole head group, mouth included). Never the speech envelope:
+        # a nod that follows loudness shakes the head on every syllable.
         hx = round((math.sin(t * 0.63 + seed * 2.1) * 0.9 + math.sin(t * 1.37 + seed) * 0.4) * SS)
-        hy = round(amp * 1.5 * SS)
         brow_pose = tuple(v * blend for v in EMO_BROW_POSE.get(brow_draw.pose_key(emotion), EMO_BROW_POSE["neutro"]))
         arm_pose = tuple(v * blend for v in EMO_ARM_ROT.get(emotion, (0.0, 0.0)))
         brow = self._brow(idx, t) * SS  # legacy rigs keep their single combined brow layer
@@ -970,8 +984,8 @@ class Scene:
         face_w = rv.face_w or (layer_image(head[1]).width if head is not None else 0)
         if rv.head_ink is not None:
             face_row["head"] = [
-                int(x0 + rv.head_ink[0] + hx), int(y0 + rv.head_ink[1] + hy),
-                int(x0 + rv.head_ink[2] + hx), int(y0 + rv.head_ink[3] + hy),
+                int(x0 + rv.head_ink[0] + hx), int(y0 + rv.head_ink[1]),
+                int(x0 + rv.head_ink[2] + hx), int(y0 + rv.head_ink[3]),
             ]
         if mouth is not None and not rv.human_mouth:
             # A human set is already one canvas and one anchor. Rescaling a
@@ -987,14 +1001,16 @@ class Scene:
         parts = dock.seat_parts(parts)
         mouths = [p for p in parts if p[0] == "mouth"]
         mouth_drop = 0
-        if mouths and cur_v not in "XA":
+        # A human set is filed on one canvas and one anchor. Lining an open mouth's ink up with the
+        # rest lip throws that anchor away, and the mouth hops every time it opens.
+        if mouths and cur_v not in "XA" and not rv.human_mouth:
             mouth_drop = rest_lip_drop(rv, mouths[-1], face_w)
         if mouths:  # frame trace for the video QA: how many mouth layers were drawn, and where
             m0 = mouths[-1]
             sprite = layer_image(m0[1])
             bx = sprite.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox() or (0, 0, *sprite.size)
             # Mouth follows the head's breathing offset; trace the actual painted position.
-            ox, oy = x0 + m0[2][0] + hx, y0 + m0[2][1] + round(breathe) + hy + mouth_drop
+            ox, oy = x0 + m0[2][0] + hx, y0 + m0[2][1] + round(breathe) + mouth_drop
             self._mouth_log.append({"char": idx, "v": mouth_tag, "layers": len(mouths), "view": view,
                                     "box": _qa_box((ox + bx[0], oy + bx[1], ox + bx[2], oy + bx[3]))})
         names = {p[0] for p in parts}
@@ -1012,7 +1028,7 @@ class Scene:
                 continue
             # The face no longer rides the jaw: only the mouth layer changes with speech.
             dy = breathe * BREATH_SHARE.get(name, 1.0) - (amp * 2 * SS if name == "brows" else 0) + (brow if name == "brows" else 0)
-            hdx, hdy = (0, 0) if name in BODY_LAYERS else (hx, hy)
+            hdx = 0 if name in BODY_LAYERS else hx
             img = layer_image(img)
             if name == "mouth":
                 if head is not None and cur_v not in "XA":
@@ -1039,9 +1055,14 @@ class Scene:
                     from . import human_eyes as human_mod  # noqa: PLC0415
                     side = 0 if name == "brow_left" else 1
                     info = rv.human_eyes or {}
+                    # The sprite is already at stage scale. The forehead is measured on the canvas.
+                    scale = rv.px_scale or 1.0
+                    tall = info.get("browHeight")
+                    forehead = info.get("forehead")
                     img, (lx, ly) = human_mod.pose_brow(
                         img, (lx, ly), brow_pose[side] * SS, brow_pose[2 + side],
-                        info.get("browHeight") or max(8, img.height), info.get("forehead"),
+                        tall * scale if tall else max(8, img.height),
+                        [float(v) * scale for v in forehead] if forehead else None,
                     )
                 box = [lx, ly, lx + img.width, ly + img.height]
                 brow_box = box if brow_box is None else [
@@ -1055,7 +1076,7 @@ class Scene:
                 img = img.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
                 lx -= (img.width - original.width) // 2
                 ly -= (img.height - original.height) // 2
-            stage.alpha_composite(img, (x0 + lx + hdx, y0 + ly + round(dy) + hdy))
+            stage.alpha_composite(img, (x0 + lx + hdx, y0 + ly + round(dy)))
         if brow_box and rv.human_eyes and rv.human_eyes.get("forehead"):
             face_row["browBox"] = brow_box
             face_row["forehead"] = [int(v) for v in rv.human_eyes["forehead"]]
@@ -1110,6 +1131,30 @@ class Scene:
             bias += 0.35
         facing = {"left": -1, "right": 1}.get(view, 0)
         return eyes.gaze(t, 101 + idx * 57, toward=toward, view=view, facing=facing, camera_bias=bias)
+
+    def _draw_performance(
+        self, stage: Image.Image, idx: int, t: float, vis: tuple[str, str, float], *, speaking: bool,
+    ) -> None:
+        """Draw a finished pack the way the character page does. The voice only picks the mouth."""
+        actor = self.actors[idx]
+        pose = self.performances[idx].pose(t, vis[0] if speaking else "X")
+        canvas_h = actor.canvas[1]
+        scale = fit_scale(canvas_h, self.template, idx) * SS
+        cx = W * self.places[min(idx, len(self.places) - 1)][0] * SS
+        bottom = H * BUST_BOTTOM * SS
+        origin = (cx - actor.canvas[0] * scale / 2, bottom - canvas_h * scale)
+        puppet, info = actor.draw(pose, scale, origin, stage.size)
+        stage.alpha_composite(puppet)
+        self._face_log.append({
+            "char": idx, "blink": pose.lids, "emotion": self.performances[idx].mood(t)[1],
+            "view": pose.view, "gaze": [round(pose.gaze[0], 3), round(pose.gaze[1], 3)],
+            "head": [int(v) for v in info["head"]],
+        })
+        mouth = info["mouth"]
+        self._mouth_log.append({
+            "char": idx, "v": pose.viseme, "layers": 1, "view": pose.view,
+            "box": _qa_box((int(mouth[0]), int(mouth[1]), int(mouth[2]), int(mouth[3]))),
+        })
 
     def _iris(self, iris: Image.Image, xy: tuple[int, int], socket: tuple, shift: tuple[float, float],
               gx: float, gy: float) -> tuple[Image.Image, tuple[int, int]]:

@@ -138,7 +138,8 @@ def test_line_views():
     from products.animind_core.render import line_view
 
     assert [line_view("debate", s, i) for i, s in enumerate((0, 1))] == ["right", "left"]
-    assert line_view("solo", 0, 1) == "right"
+    assert line_view("solo", 0, 1) == "left"
+    assert line_view("solo", 0, 3) == "right"
     assert line_view("solo", 0, 0, "gancho") == "front"
     assert line_view("solo", 0, 1, available=("left",)) == "left"
     assert line_view("debate", 1, 6, "fechamento") == "front" and line_view("debate", 0, 0, "gancho") == "front"
