@@ -340,7 +340,8 @@ def brows(view: View) -> Check:
         # On a turned head the far brow ends at the outline of the face. That end is meant to be blunt.
         far = view.look != 0 and side == ("left" if view.look < 0 else "right")
         upright = max(tight[:, 0].mean(), tight[:, -1].mean()) if not far and tight.shape[1] >= 4 and tight.shape[0] > 0.08 * face.height else 0.0
-        if flat > LIMITS.brow_flat_edge or upright > 0.9:
+        # A thick brow fills most of its underside. A sliced brow fills a whole edge.
+        if flat > 0.92 or upright > 0.9:
             notes.append(f"{side} brow is cut straight ({max(flat, upright):.2f})")
     compositor = Compositor(view)
     opening = view.layer("eye_socket") or view.layer("eyes")

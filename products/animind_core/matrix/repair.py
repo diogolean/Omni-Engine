@@ -106,7 +106,13 @@ def seat_mouth(view: View) -> View | None:
         box = (document.get("mouthQA") or {}).get(key)
         if box:
             document["mouthQA"][key] = [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy]
-    return changed(view, visemes=moved(view.visemes), expressions=moved(view.expressions), document=document)
+    moved = changed(view, visemes=moved(view.visemes), expressions=moved(view.expressions), document=document)
+    # The old seat can hide a painted line. Once the mouth moves, that line has to go.
+    if not gates.erased_mouth(moved).passed:
+        cleaned = clean_mouth(moved)
+        if cleaned is not None:
+            return cleaned
+    return moved
 
 
 def cap_mouth(view: View) -> View | None:
@@ -154,9 +160,11 @@ def rests(view: View) -> View | None:
 
 def visemes(view: View) -> View | None:
     """Mouth shapes the pack does not have, from the shared drawn set."""
-    gone = [code for code in contract.VISEMES if view.mouth(code) is None]
     face = view.face
-    if not gone or face is None or view.name == "profile":
+    rest = view.mouth("X")
+    thin = bool(face and rest and rest.box and (rest.box[3] - rest.box[1]) < 0.03 * face.height)
+    gone = [code for code in contract.VISEMES if view.mouth(code) is None or thin]
+    if not gone or face is None:
         return None
     from .. import mouthset  # noqa: PLC0415
 
@@ -306,8 +314,13 @@ def lids(view: View) -> View | None:
     """Half and closed lids, in the character's own skin and ink."""
     face = view.face
     gone = [name for name in contract.LID_LAYERS if view.layer(name) is None]
-    if face is None or not face.eyes or not gone:
+    if face is None or not face.eyes:
         return None
+    if not gone:
+        check = gates.eyes(view)
+        if check.passed or ("closed lid" not in check.note and "half lid" not in check.note and "lid missing" not in check.note):
+            return None
+        gone = list(contract.LID_LAYERS)
     socket = view.layer("eye_socket")
     if socket:
         opening = socket.mask(view.size)
@@ -338,25 +351,24 @@ def _full_lid(canvas: np.ndarray, opening: np.ndarray, skin: tuple[int, int, int
 
 
 def heal_scars(view: View) -> View | None:
-    """Repaint torn pixels where a brow was cut out of the head."""
+    """Replace torn brow pixels with the skin beside them. The brow layer itself is not touched."""
     face = view.face
     if face is None:
         return None
     specks = gates.scar_mask(view)
     if specks.sum() < 4:
         return None
-    reach = max(5, int(0.035 * face.height)) | 1
-    cloud = cv2.morphologyEx(specks.astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach, reach)))
-    total, labels, stats, _ = cv2.connectedComponentsWithStats(cloud, connectivity=8)
-    # Lone specks are hatching. A cloud of them is a tear.
-    torn = np.isin(labels, [i for i in range(1, total) if stats[i][4] > (0.03 * face.height) ** 2])
-    hole = cv2.dilate(torn.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(5, reach // 2) | 1,) * 2)).astype(bool)
+    hole = cv2.dilate(specks.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     eye = view.layer("eye_socket") or view.layer("eyes")
     if eye:
-        hole &= ~cv2.dilate((eye.mask(view.size)).astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
-    if not hole.any():
+        hole &= ~cv2.dilate(eye.mask(view.size).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+    if hole.sum() < 4:
         return None
-    return changed(view, layers={"head": _head(view, paint.cel_fill(view.head_canvas, hole))})
+    head = view.head_canvas.copy()
+    # A 5px median ignores a one-pixel tear and keeps the cel edge. Specks take that median.
+    smooth = cv2.medianBlur(head, 5)
+    head[hole] = smooth[hole]
+    return changed(view, layers={"head": _head(view, head)})
 
 
 def _brow_cut(view: View, side: str) -> bool:
@@ -364,10 +376,125 @@ def _brow_cut(view: View, side: str) -> bool:
     return f"{side} brow is cut straight" in check.note
 
 
+def solid_ink(view: View) -> View | None:
+    """A mouth drawn too faint to count as ink is the same drawing at full opacity."""
+    def boost(sprite: Sprite) -> Sprite:
+        peak = sprite.image.getchannel("A").getextrema()[1]
+        if peak < 12 or peak >= 250:
+            return sprite
+        image = sprite.image.copy()
+        image.putalpha(image.getchannel("A").point(lambda a, gain=255 / peak: min(255, int(a * gain))))
+        return Sprite(image, sprite.x, sprite.y)
+
+    visemes = {name: boost(sprite) for name, sprite in view.visemes.items()}
+    expressions = {name: boost(sprite) for name, sprite in view.expressions.items()}
+    if all(visemes[name] is view.visemes[name] for name in visemes) and all(expressions[name] is view.expressions[name] for name in expressions):
+        return None
+    return changed(view, visemes=visemes, expressions=expressions)
+
+
+def open_speech(view: View) -> View | None:
+    """Open D until speech is visibly wider than the rest mouth."""
+    face, rest, wide = view.face, view.mouth("X"), view.mouth("D")
+    if face is None or rest is None or wide is None or rest.box is None or wide.box is None:
+        return None
+    gain = ((wide.box[3] - wide.box[1]) - (rest.box[3] - rest.box[1])) / face.height
+    if gain >= LIMITS.mouth_range:
+        return None
+    need = (rest.box[3] - rest.box[1]) + LIMITS.mouth_range * face.height * 1.15
+    ky = need / max(1, wide.box[3] - wide.box[1])
+    opened = _scaled(wide, 1.0, ky)
+    # Keep the top of the mouth on the lip line.
+    opened = Sprite(opened.image, opened.x, wide.box[1])
+    return changed(view, visemes={"D": opened})
+
+
+def inside_face(view: View) -> View | None:
+    """Slide a mouth that left the head back onto the skin, without changing its drawing."""
+    face = view.face
+    if face is None:
+        return None
+    solid = view.head_canvas[..., 3] >= 200
+    target = face.mouth[0] if face.mouth else face.eye_mid
+
+    def slide(sprite: Sprite) -> Sprite:
+        if not sprite.drawn or sprite.box is None:
+            return sprite
+        drawn = sprite.mask(view.size)
+        if float((drawn & ~solid).sum()) / max(1, int(drawn.sum())) <= (0.35 if view.name == "profile" else LIMITS.mouth_outside):
+            return sprite
+        best, best_out = sprite, 1.0
+        for step in range(-40, 41):
+            trial = Sprite(sprite.image, sprite.x + step, sprite.y)
+            mask = trial.mask(view.size)
+            out = float((mask & ~solid).sum()) / max(1, int(mask.sum()))
+            if out < best_out:
+                best, best_out = trial, out
+        # Prefer the seat nearest the resting mouth when two shifts tie.
+        if best_out < 0.99 and abs((best.box[0] + best.box[2]) / 2 - target) > face.height:
+            return sprite
+        return best
+
+    visemes = {name: slide(sprite) for name, sprite in view.visemes.items()}
+    expressions = {name: slide(sprite) for name, sprite in view.expressions.items()}
+    moved = any(visemes[name].x != view.visemes[name].x for name in visemes) or any(
+        expressions[name].x != view.expressions[name].x for name in expressions
+    )
+    return changed(view, visemes=visemes, expressions=expressions) if moved else None
+
+
+def _largest_blob(mask: np.ndarray) -> np.ndarray:
+    total, labels, stats, _centres = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    if total <= 1:
+        return mask.astype(bool)
+    best = max(range(1, total), key=lambda i: stats[i][4])
+    return labels == best
+
+
+def drop_stray_iris(view: View) -> View | None:
+    """Keep the eye that sits on the face. A profile pack sometimes stores a second eye on the nose."""
+    if view.face is None:
+        return None
+    socket = view.layer("eye_socket")
+    if socket is None:
+        return None
+    visible = _largest_blob(socket.mask(view.size))
+    layers = {}
+    for name in ("eye_socket", "eye_white", "iris", "eyes"):
+        layer = view.layer(name)
+        if layer is None:
+            continue
+        canvas = layer.on(view.size).copy()
+        keep = cv2.dilate(visible.astype(np.uint8), np.ones((11, 11), np.uint8)).astype(bool)
+        stray = (canvas[..., 3] >= 40) & ~keep
+        if stray.any():
+            canvas[stray] = 0
+            layers[name] = paint.crop(canvas)
+    return changed(view, layers=layers) if layers else None
+
+
+def same_mouth_canvas(view: View) -> View | None:
+    """One canvas for the visemes, so speech does not jump."""
+    drawn = {name: sprite for name, sprite in view.visemes.items() if sprite.drawn}
+    if len(drawn) < 2:
+        return None
+    centres = {(round(s.x + s.image.width / 2), round(s.y + s.image.height / 2)) for s in drawn.values()}
+    if len(centres) == 1 and len({s.image.size for s in drawn.values()}) == 1:
+        return None
+    return changed(view, visemes={**view.visemes, **one_canvas(drawn)})
+
+
 def brows(view: View) -> View | None:
     """A missing or sliced brow from its good twin, else two drawn ones."""
     face = view.face
-    if face is None or len(face.eyes) < 2:
+    if face is None or not face.eyes:
+        return None
+    if view.name == "profile":
+        side = "right" if view.layer("brow_right") or not view.layer("brow_left") else "left"
+        if view.layer(f"brow_{side}") is not None and not _brow_cut(view, side):
+            return None
+        return changed(view, layers={f"brow_{side}": paint.crop(paint.brow(view.size, face.eyes[0], side, face.height, _ink(view)))})
+    if len(face.eyes) < 2:
         return None
     broken = {side: view.layer(f"brow_{side}") is None or _brow_cut(view, side) for side in ("left", "right")}
     if not any(broken.values()):
@@ -525,13 +652,14 @@ def mirror(view: View, name: str) -> View:
 # Gate -> repairs tried in order. The parts a view lacks come first because later gates measure them.
 Repair = Callable[[View], "View | None"]
 REPAIRS: dict[str, tuple[tuple[str, Repair], ...]] = {
-    "completeness": (("blank_sockets", blank_sockets), ("irises", irises), ("visemes", visemes), ("rests", rests), ("lids", lids), ("brows", brows)),
-    "anchors": (("seat_mouth", seat_mouth),),
-    "mouth_inside": (("seat_mouth", seat_mouth), ("cap_mouth", cap_mouth)),
+    "completeness": (("solid_ink", solid_ink), ("blank_sockets", blank_sockets), ("irises", irises), ("visemes", visemes), ("rests", rests), ("lids", lids), ("brows", brows)),
+    "anchors": (("same_mouth_canvas", same_mouth_canvas), ("seat_mouth", seat_mouth)),
+    "mouth_inside": (("inside_face", inside_face), ("seat_mouth", seat_mouth), ("cap_mouth", cap_mouth)),
     "mouth_open": (("cap_mouth", cap_mouth),),
+    "mouth_range": (("visemes", visemes), ("open_speech", open_speech)),
     "erased_mouth": (("split_moustache", split_moustache), ("clean_mouth", clean_mouth)),
     "brows": (("brows", brows), ("heal_scars", heal_scars)),
-    "eyes": (("blank_sockets", blank_sockets), ("irises", irises), ("lids", lids)),
+    "eyes": (("drop_stray_iris", drop_stray_iris), ("blank_sockets", blank_sockets), ("irises", irises), ("lids", lids)),
 }
 
 
@@ -544,6 +672,10 @@ def _faults(view: View) -> dict[str, int]:
         check = gate(view)
         if not check.passed:
             found[check.gate] = 1 + check.note.count(";") + check.note.count(",") + len(check.marks)
+    if view.face is not None:
+        scars = int(gates.brow_scar(view))
+        if scars > LIMITS.brow_scar:
+            found["scars"] = scars
     return found
 
 
@@ -562,7 +694,8 @@ def repair_view(view: View, rounds: int = 3) -> tuple[View, list[str]]:
                     continue
                 after = _faults(trial)
                 gained = after.get("completeness", 0) < faults.get("completeness", 0)
-                if gained or sum(after.values()) < sum(faults.values()):
+                quieter = after.get("scars", 0) < faults.get("scars", 0)
+                if gained or quieter or sum(after.values()) < sum(faults.values()):
                     view, faults = trial, after
                     done.append(name)
         if view is before or not faults:
