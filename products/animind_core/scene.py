@@ -928,9 +928,9 @@ class Scene:
         # Angry, sad, evil and perplexed squint. Happy and surprise stay wide.
         if lids == "open" and brow_draw.lid_amount(emotion) >= brow_draw.SQUINT_AT and blend >= 0.45:
             lids = "half"
-        # head micro-movements: slow sway + a small nod with the speech envelope (whole head group, mouth included)
+        # head micro-movements: a slow sway (whole head group, mouth included). Never the speech envelope:
+        # a nod that follows loudness shakes the head on every syllable.
         hx = round((math.sin(t * 0.63 + seed * 2.1) * 0.9 + math.sin(t * 1.37 + seed) * 0.4) * SS)
-        hy = round(amp * 1.5 * SS)
         brow_pose = tuple(v * blend for v in EMO_BROW_POSE.get(brow_draw.pose_key(emotion), EMO_BROW_POSE["neutro"]))
         arm_pose = tuple(v * blend for v in EMO_ARM_ROT.get(emotion, (0.0, 0.0)))
         brow = self._brow(idx, t) * SS  # legacy rigs keep their single combined brow layer
@@ -970,8 +970,8 @@ class Scene:
         face_w = rv.face_w or (layer_image(head[1]).width if head is not None else 0)
         if rv.head_ink is not None:
             face_row["head"] = [
-                int(x0 + rv.head_ink[0] + hx), int(y0 + rv.head_ink[1] + hy),
-                int(x0 + rv.head_ink[2] + hx), int(y0 + rv.head_ink[3] + hy),
+                int(x0 + rv.head_ink[0] + hx), int(y0 + rv.head_ink[1]),
+                int(x0 + rv.head_ink[2] + hx), int(y0 + rv.head_ink[3]),
             ]
         if mouth is not None and not rv.human_mouth:
             # A human set is already one canvas and one anchor. Rescaling a
@@ -994,7 +994,7 @@ class Scene:
             sprite = layer_image(m0[1])
             bx = sprite.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox() or (0, 0, *sprite.size)
             # Mouth follows the head's breathing offset; trace the actual painted position.
-            ox, oy = x0 + m0[2][0] + hx, y0 + m0[2][1] + round(breathe) + hy + mouth_drop
+            ox, oy = x0 + m0[2][0] + hx, y0 + m0[2][1] + round(breathe) + mouth_drop
             self._mouth_log.append({"char": idx, "v": mouth_tag, "layers": len(mouths), "view": view,
                                     "box": _qa_box((ox + bx[0], oy + bx[1], ox + bx[2], oy + bx[3]))})
         names = {p[0] for p in parts}
@@ -1012,7 +1012,7 @@ class Scene:
                 continue
             # The face no longer rides the jaw: only the mouth layer changes with speech.
             dy = breathe * BREATH_SHARE.get(name, 1.0) - (amp * 2 * SS if name == "brows" else 0) + (brow if name == "brows" else 0)
-            hdx, hdy = (0, 0) if name in BODY_LAYERS else (hx, hy)
+            hdx = 0 if name in BODY_LAYERS else hx
             img = layer_image(img)
             if name == "mouth":
                 if head is not None and cur_v not in "XA":
@@ -1060,7 +1060,7 @@ class Scene:
                 img = img.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
                 lx -= (img.width - original.width) // 2
                 ly -= (img.height - original.height) // 2
-            stage.alpha_composite(img, (x0 + lx + hdx, y0 + ly + round(dy) + hdy))
+            stage.alpha_composite(img, (x0 + lx + hdx, y0 + ly + round(dy)))
         if brow_box and rv.human_eyes and rv.human_eyes.get("forehead"):
             face_row["browBox"] = brow_box
             face_row["forehead"] = [int(v) for v in rv.human_eyes["forehead"]]

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from products.animind_core import render, scene
+from products.animind_core import scene
 
 SCALE = 0.4
 CANVAS = (1080, 1920)
@@ -82,3 +82,12 @@ def test_sprite_brows_stay_on_the_forehead(emotion):
     x, y = _centre(np.abs(with_brows - without).max(axis=2) > 25, origin)
     assert abs(x - 540) < 12
     assert 560 < y < EYE_Y - 15
+
+
+def test_the_voice_does_not_move_the_head():
+    rv = human_rig()
+    rv.visemes = {code: rv.visemes["X"] for code in rv.visemes}
+    built = _scene(rv)
+    quiet, _ = _paint(built, "B", amp=0.0)
+    loud, _ = _paint(built, "B", amp=1.0)
+    assert np.array_equal(quiet, loud)
