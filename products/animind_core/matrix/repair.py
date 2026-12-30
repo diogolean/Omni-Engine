@@ -17,7 +17,6 @@ from .pack import Pack, Sprite, View
 
 LIMITS = contract.LIMITS
 MOUTH_ALONG = 0.64
-MOUTH_LEAN = 0.05  # toward the look on a three-quarter, share of F
 
 
 def changed(view: View, *, layers: dict[str, Sprite] | None = None, visemes: dict[str, Sprite] | None = None,
@@ -85,13 +84,41 @@ def one_canvas(sprites: dict[str, Sprite]) -> dict[str, Sprite]:
     return found
 
 
-def seat_mouth(view: View) -> View | None:
-    """Move every mouth so the resting one is under the nose, leaning to the look."""
+def _mouth_seat(view: View) -> tuple[float, float] | None:
+    """Where this view's mouth centre belongs. Three-quarter uses the nose-to-chin line."""
     face = view.face
-    if face is None or face.mouth is None or view.name == "profile":
+    if face is None:
         return None
     unit = face.height
-    want = (face.eye_mid + view.look * MOUTH_LEAN * unit, face.eye_line + MOUTH_ALONG * unit)
+    y = face.eye_line + MOUTH_ALONG * unit
+    if view.name == "profile":
+        edge = gates.lip_edge(view, face.mouth[1] if face.mouth else y)
+        if edge is None:
+            return None
+        # Centre the mouth behind the lip contour, fully on the skin.
+        rest = view.mouth("X")
+        half = 0.0 if rest is None or rest.box is None else (rest.box[2] - rest.box[0]) / 2
+        inset = max(3.0, 0.04 * unit) + half
+        x = edge + inset if view.look < 0 else edge - inset
+        return (x, face.mouth[1] if face.mouth else y)
+    if view.look:
+        line = gates.midline_x(view, face.mouth[1] if face.mouth else y)
+        if line is None:
+            return None
+        return (line, y)
+    return (face.eye_mid, y)
+
+
+def seat_mouth(view: View) -> View | None:
+    """Move every mouth onto the seat of this view. Three-quarter follows the nose-to-chin line."""
+    face = view.face
+    if face is None or face.mouth is None:
+        return None
+    unit = face.height
+    seat = _mouth_seat(view)
+    if seat is None:
+        return None
+    want = seat
     low, high = LIMITS.mouth_along
     along = (face.mouth[1] - face.eye_line) / unit
     dx, dy = round(want[0] - face.mouth[0]), 0 if low <= along <= high else round(want[1] - face.mouth[1])
@@ -219,8 +246,9 @@ def visemes(view: View) -> View | None:
 
     unit = face.height
     have = view.mouth("X")
+    seat = _mouth_seat(view)
     centre = ((have.box[0] + have.box[2]) / 2, (have.box[1] + have.box[3]) / 2) if have else (
-        face.eye_mid + view.look * MOUTH_LEAN * unit, face.eye_line + MOUTH_ALONG * unit)
+        seat if seat is not None else (face.eye_mid, face.eye_line + MOUTH_ALONG * unit))
     colours = {"outline": (*_ink(view), 255), "cavity": (30, 14, 16, 255), "teeth": (246, 242, 236, 255), "tongue": (178, 80, 84, 255)}
     caps = {code: 0.9 * LIMITS.mouth_open[code] * unit for code in contract.VISEMES}
     drawn = mouthset.draw_set(0.28 * unit, colours, squeeze=0.86 if view.look else 1.0, open_cap=caps)
@@ -238,7 +266,8 @@ def split_moustache(view: View) -> View | None:
     if view.layer("mustache") or face is None or not view.eyes_track or view.name == "profile":
         return None
     unit, head = face.height, view.head_canvas
-    middle = face.mouth[0] if face.mouth else face.eye_mid + view.look * MOUTH_LEAN * unit
+    seat = _mouth_seat(view)
+    middle = face.mouth[0] if face.mouth else (seat[0] if seat is not None else face.eye_mid)
     y0, y1 = int(face.eye_line + 0.38 * unit), int(face.eye_line + 0.78 * unit)
     x0, x1 = max(0, int(middle - 0.62 * unit)), min(view.size[0], int(middle + 0.62 * unit))
     part = head[y0:y1, x0:x1]
@@ -477,30 +506,42 @@ def open_speech(view: View) -> View | None:
 
 
 def inside_face(view: View) -> View | None:
-    """Slide a mouth that left the head back onto the skin, without changing its drawing."""
+    """Slide a mouth that left the skin back onto it, without changing its drawing."""
     face = view.face
     if face is None:
         return None
-    solid = view.head_canvas[..., 3] >= 200
-    target = face.mouth[0] if face.mouth else face.eye_mid
+    skin = gates.skin_mask(view)
+    dist = cv2.distanceTransform(skin.astype(np.uint8), cv2.DIST_L2, 5)
+    margin = 0.0 if view.name == "profile" else max(2.0, LIMITS.mouth_edge * face.height)
+    seat = _mouth_seat(view)
+    target = seat[0] if seat is not None else (face.mouth[0] if face.mouth else face.eye_mid)
+
+    def placed(sprite: Sprite) -> bool:
+        drawn = sprite.mask(view.size)
+        if not drawn.any() or float((drawn & ~skin).sum()):
+            return False
+        if view.name == "profile":
+            return not gates._ahead_of_lip(view, drawn)
+        return float(dist[drawn].min()) >= margin
 
     def slide(sprite: Sprite) -> Sprite:
         if not sprite.drawn or sprite.box is None:
             return sprite
-        drawn = sprite.mask(view.size)
-        # Stay inside the profile gate (0.35), with a margin so a later scale does not cross it.
-        if float((drawn & ~solid).sum()) / max(1, int(drawn.sum())) <= (0.33 if view.name == "profile" else LIMITS.mouth_outside):
+        if placed(sprite):
             return sprite
-        best, best_out = sprite, 1.0
-        for step in range(-40, 41):
+        best, best_score = sprite, 1e9
+        for step in range(-80, 81):
             trial = Sprite(sprite.image, sprite.x + step, sprite.y)
-            mask = trial.mask(view.size)
-            out = float((mask & ~solid).sum()) / max(1, int(mask.sum()))
-            if out < best_out:
-                best, best_out = trial, out
-        # Prefer the seat nearest the resting mouth when two shifts tie.
-        if best_out < 0.99 and abs((best.box[0] + best.box[2]) / 2 - target) > face.height:
-            return sprite
+            if not trial.drawn or trial.box is None:
+                continue
+            drawn = trial.mask(view.size)
+            out = float((drawn & ~skin).sum()) / max(1, int(drawn.sum()))
+            centre = (trial.box[0] + trial.box[2]) / 2
+            score = out * 1000 + abs(centre - target)
+            if placed(trial):
+                score = abs(centre - target)
+            if score < best_score:
+                best, best_score = trial, score
         return best
 
     visemes = {name: slide(sprite) for name, sprite in view.visemes.items()}
@@ -803,7 +844,7 @@ def repair(pack: Pack) -> tuple[Pack, dict[str, list[str]]]:
                 done.setdefault(check.view, []).append("match_tone")
     # Scaling can thin a drawn mouth or push it off the face. Draw and seat again at the final size.
     for name, view in list(views.items()):
-        for step_name, step in (("visemes", visemes), ("rests", rests), ("inside_face", inside_face), ("same_mouth_canvas", same_mouth_canvas)):
+        for step_name, step in (("visemes", visemes), ("rests", rests), ("seat_mouth", seat_mouth), ("inside_face", inside_face), ("same_mouth_canvas", same_mouth_canvas)):
             trial = step(view)
             if trial is None:
                 continue

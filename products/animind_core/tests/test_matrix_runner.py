@@ -94,8 +94,10 @@ def test_newton_passes_after_offline_repair(tmp_path):
         if sibling.is_dir():
             shutil.copytree(sibling, copied.parent / f"{copied.name}_{suffix}")
     repaired = settle.settle(copied, tmp_path / "repaired", do_repair=True)
-    assert repaired["ready"], repaired["failed"]
     assert (tmp_path / "repaired" / "matrix_sheet.png").is_file()
+    # Flat mouths and a mouth off the skin stay unready. Repair does not redraw the art.
+    assert not repaired["ready"]
+    assert {"mouth_style", "mouth_inside"} & set(repaired["failedGates"])
     named = tmp_path / "isaac_newton"
     shutil.copytree(NEWTON, named)
     for suffix in ("front", "profile"):
@@ -103,7 +105,8 @@ def test_newton_passes_after_offline_repair(tmp_path):
         if sibling.is_dir():
             shutil.copytree(sibling, named.parent / f"{named.name}_{suffix}")
     again = settle.settle(named, tmp_path / "named", do_repair=True)
-    assert again["ready"], again["failed"]
+    assert not again["ready"]
+    assert again["failedGates"]
 
 
 @pytest.mark.skipif(not PLATE.is_dir(), reason="refused plate is not in this checkout")
@@ -295,11 +298,38 @@ def test_one_pixel_mouth_fails_completeness_and_mouth_open(tmp_path):
     assert any(item["gate"] == "mouth_open" and item["view"] == "front" and "X" in item["note"] for item in record["failed"])
 
 
+def test_mouth_off_the_skin_fails_mouth_inside(tmp_path):
+    import json
+
+    pack_dir = _write_pack(tmp_path / "off_skin", head=True, open_eye=True)
+    view = pack_dir / "views" / "front"
+    doc = json.loads((view / "view.json").read_text(encoding="utf-8"))
+    doc["visemes"]["D"]["x"] = 8
+    (view / "view.json").write_text(json.dumps(doc), encoding="utf-8")
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    assert any(item["gate"] == "mouth_inside" and item["view"] == "front" for item in record["failed"])
+
+
+def test_flat_black_side_mouth_fails_mouth_style(tmp_path):
+    from PIL import Image, ImageDraw
+
+    pack_dir = _write_pack(tmp_path / "flat_side", head=True, open_eye=True)
+    front = pack_dir / "views" / "front" / "mouths" / "D.png"
+    image = Image.open(front).convert("RGBA")
+    ImageDraw.Draw(image).rectangle((8, 4, 28, 10), fill=(240, 236, 230, 255))
+    image.save(front)
+    left = pack_dir / "views" / "left" / "mouths" / "D.png"
+    Image.new("RGBA", Image.open(left).size, (18, 10, 12, 255)).save(left)
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    notes = " ".join(item["note"] for item in record["failed"] if item["gate"] == "mouth_style" and item["view"] == "left")
+    assert "flat black" in notes or "no teeth" in notes
+
+
 def test_three_quarter_mouth_must_shift_toward_the_look(tmp_path):
     pack_dir = _write_pack(tmp_path / "centered", head=True, open_eye=True)
     record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
     notes = " ".join(item["note"] for item in record["failed"] if item["gate"] == "anchors")
-    assert "toward the look" in notes
+    assert "nose-chin line" in notes
 
 
 def test_mirrored_heads_reject_identical_side_mouths(tmp_path):
