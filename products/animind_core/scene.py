@@ -500,10 +500,23 @@ class Scene:
     def _view(self, idx: int, t: float) -> str:
         line = self._line_at(t, 0.35)
         if line and line["speaker"] == idx and line.get("view"):
-            return line["view"]
-        if self.template == "debate":
-            return "right" if idx == 0 else "left"
-        return "front"
+            wanted = str(line["view"])
+        elif self.template == "debate":
+            wanted = "right" if idx == 0 else "left"
+        else:
+            wanted = "front"
+        return self._available_view(idx, wanted)
+
+    def _available_view(self, idx: int, wanted: str) -> str:
+        views = self.rigs[idx] if idx < len(self.rigs) else None
+        if not views:
+            return wanted
+        if views.get(wanted) is not None:
+            return wanted
+        for name in ("front", "right", "left"):
+            if views.get(name) is not None:
+                return name
+        return wanted
 
     def shot_for(self, speaker: int, i: int) -> Shot:
         """Shot grammar per line: a wide establishing shot, over-the-shoulder singles, a close-up
@@ -744,7 +757,9 @@ class Scene:
         breathe = math.sin(t * 1.6 + seed) * 2 * SS
         views = self.rigs[idx] if idx < len(self.rigs) else None
         view = self._view(idx, t)
-        rv = (views.get(view) or views.get("front")) if views else None
+        rv = None
+        if views:
+            rv = views.get(view) or views.get("front") or views.get("right") or views.get("left")
         bottom = H * BUST_BOTTOM * SS
         if rv is None:
             d = ImageDraw.Draw(stage)

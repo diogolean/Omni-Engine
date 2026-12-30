@@ -163,7 +163,7 @@ def generate_avatar(
             "products.animind_core.rig.build_rig",
             "products.aiwake.animator.factory.create_puppet.generate_character_image",
             "products.animind_core.rig.detect_features",
-            "products.animind_core.rig.BiRefNetMatte",
+            "products.animind_core.hosted_matte.open_matte",
             "products.animind_core.rig.assemble",
             "products.animind_core.mouthset",
             "products.animind_core.brow_draw",

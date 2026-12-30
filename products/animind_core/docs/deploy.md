@@ -28,12 +28,43 @@ Healthcheck hits `GET /v1/health` (no API key). The process is ready when
 
 | Resource | Minimum | Notes |
 | --- | --- | --- |
-| CPU | 4 vCPU | Mock dry-run is light; BiRefNet is the bottleneck |
-| RAM | 16 GiB available | Isolated BiRefNet worker; VMs under this OOM-kill the matte |
-| GPU | not required | CUDA/ROCm recommended via `ANIMIND_MATTE_DEVICE` |
+| CPU | 4 vCPU | Mock dry-run is light; local BiRefNet is the bottleneck |
+| RAM | 16 GiB available | Required only when `ANIMIND_MATTE_PROVIDER=local`. Auto, fal, Replicate, Gemini, and chroma do not load the local worker. |
+| GPU | not required | CUDA/ROCm recommended via `ANIMIND_MATTE_DEVICE` on the local path |
 
 Dry-run uses `build_mock_rig` and does not load BiRefNet. Paid
-`create_character → build_rig` always does.
+`create_character → build_rig` always mattes. Unset or `auto` never loads
+the 16 GiB local worker.
+
+## Hosted matte (Vercel / no local BiRefNet)
+
+`ANIMIND_MATTE_PROVIDER` selects the cut-out backend. Empty, unset, or
+`auto` picks the first available hosted path and never requires local
+BiRefNet:
+
+1. `fal` when `FAL_KEY` is set
+2. `replicate` when `REPLICATE_API_TOKEN` is set
+3. `gemini` when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set
+4. `chroma`, the existing non-BiRefNet cut-out, when no hosted key is present
+
+| Value | Required secret | Endpoint |
+| --- | --- | --- |
+| `auto` (default) | whichever key the cascade finds | see the order above |
+| `fal` | `FAL_KEY` | `fal-ai/birefnet` (`https://fal.run/fal-ai/birefnet`) |
+| `replicate` | `REPLICATE_API_TOKEN` | Replicate `men1scus/birefnet` |
+| `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-2.5-flash-image` segmentation |
+| `chroma` | none | existing chroma key |
+| `local` | none | rembg `birefnet-general` on this host |
+
+An explicit hosted provider with its secret missing fails immediately and
+names the env var. The call uses `ANIMIND_MATTE_TIMEOUT_S` (default 180).
+Auto does not fall back to local BiRefNet.
+
+Paid hosted and Gemini mattes sit inside the spend guard. With
+`ANIMIND_GENERATION=1` a spend denial fails closed and does not switch to
+chroma. fal and Replicate also need a sourced `ANIMIND_PRICE_TABLE_JSON`
+row. Gemini image uses the built-in `gemini-2.5-flash-image` rate. Unknown
+cost stays `null`, never zero.
 
 Measure on the target host:
 
@@ -71,6 +102,10 @@ Never put secret values in git. Names the host must provide:
 - `ANIMIND_SPEND_MAX_AUDIO_SEC`
 - `ANIMIND_SPEND_MAX_VIDEO_SEC`
 - `ANIMIND_PRICE_TABLE_JSON` (only for non-built-in models)
+- `ANIMIND_MATTE_PROVIDER` (`auto`, `fal`, `replicate`, `gemini`, `chroma`, or `local`; default `auto`)
+- `FAL_KEY` (used by `auto`, required when `ANIMIND_MATTE_PROVIDER=fal`)
+- `REPLICATE_API_TOKEN` (used by `auto`, required when `ANIMIND_MATTE_PROVIDER=replicate`)
+- `GEMINI_API_KEY` or `GOOGLE_API_KEY` (used by `auto` for Gemini segmentation)
 - `ANIMIND_MATTE_MODE`
 - `ANIMIND_MATTE_DEVICE`
 - `ANIMIND_MATTE_TIMEOUT_S`

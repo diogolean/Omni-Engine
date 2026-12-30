@@ -82,7 +82,10 @@ full current plan is at most 18 image calls and 6
 
 ## Matte backend
 
-BiRefNet uses the existing matte extension. `ANIMIND_MATTE_MODE=isolated`
+`ANIMIND_MATTE_PROVIDER` is `auto` (default), `fal`, `replicate`, `gemini`,
+`chroma`, or `local`. Auto never loads local BiRefNet.
+
+Local BiRefNet uses the existing matte extension. `ANIMIND_MATTE_MODE=isolated`
 (default) runs a persistent spawned worker so an OS OOM kill does not kill the
 API process. `ANIMIND_MATTE_DEVICE=cpu|cuda|rocm|auto` selects an available
 ONNX provider and `ANIMIND_MATTE_TIMEOUT_S` defaults to 180 seconds.
@@ -91,6 +94,12 @@ CPU mode requires a dedicated worker with at least 16 GiB available memory.
 The observed 14.6 GiB VM could not fit the model. Unsupported devices,
 timeouts, worker exits, and OOM/SIGKILL fail explicitly. There is no silent
 chroma fallback.
+
+Hosted BiRefNet (`fal` needs `FAL_KEY`, `replicate` needs
+`REPLICATE_API_TOKEN`) is the path that lets CORE run without that 16 GiB
+worker. Auto tries fal, then Replicate, then Gemini segmentation, then the
+existing chroma cut-out. A missing secret on an explicit provider names the
+env var. Paid calls sit inside the spend guard and fail closed.
 
 ## Controlled real proof (prepared, not executed)
 

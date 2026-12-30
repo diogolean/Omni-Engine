@@ -16,6 +16,7 @@ from . import (
     casting,
     characters,
     debate,
+    hosted_matte,
     illustrated_scene,
     knowledge,
     languages,
@@ -74,7 +75,8 @@ def health() -> dict:
            "futureModes": [illustrated_scene.capability()],
            "dryRun": settings.dry_run(),
            "matteMode": (os.getenv("ANIMIND_MATTE_MODE") or "isolated"),
-           "matteDevice": (os.getenv("ANIMIND_MATTE_DEVICE") or "cpu")}
+           "matteDevice": (os.getenv("ANIMIND_MATTE_DEVICE") or "cpu"),
+           "matteProvider": hosted_matte.resolve_provider()}
     if settings.gemini_dead_reason():  # a 402 / depleted credit seen in this process: art falls back to mock
         out["generatorNote"] = f"Gemini indisponível: {settings.gemini_dead_reason()[:200]}"
     return out

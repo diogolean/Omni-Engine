@@ -326,10 +326,12 @@ def monologue(
         else:
             raw = render.envelope_visemes(clip)
             cues = render.smooth_visemes([{"t": round(start + float(t), 3), "v": str(v)} for t, v in raw])
+        index = len(lines)
+        beat = "gancho" if index == 0 else ("fechamento" if index == len(BEATS) - 1 else "argumento")
         lines.append({
-            "speaker": 0, "text": text, "kind": "paraphrase", "beat": "argumento",
+            "speaker": 0, "text": text, "kind": "paraphrase", "beat": beat,
             "emotion": emotion, "startMs": int(start * 1000), "endMs": int(end * 1000),
-            "view": "front", "visemes": cues,
+            "view": render.line_view("solo", 0, index, beat), "visemes": cues,
         })
         cursor = end
     duration = BEATS[-1][1] + 0.35
