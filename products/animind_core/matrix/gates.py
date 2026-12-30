@@ -609,6 +609,38 @@ def skin(pack: Pack) -> list[Check]:
 PER_VIEW = (completeness, anchors, mouth_inside, single_mouth, mouth_open, mouth_range, erased_mouth, brows, eyes, cutout)
 
 
+def _same_pixels(left: Sprite | None, right: Sprite | None) -> bool:
+    if left is None or right is None:
+        return False
+    a, b = np.asarray(left.image), np.asarray(right.image)
+    return a.shape == b.shape and bool(np.array_equal(a, b))
+
+
+def _heads_mirrored(left: View, right: View) -> bool:
+    a, b = left.head_canvas, right.head_canvas
+    if a.shape != b.shape:
+        return False
+    flipped = a[:, ::-1]
+    inked = (flipped[..., 3] >= INK) | (b[..., 3] >= INK)
+    if int(inked.sum()) < 200:
+        return False
+    delta = np.abs(flipped.astype(np.int16) - b.astype(np.int16)).mean(axis=2)
+    return float(delta[inked].mean()) <= 12.0
+
+
+def mirrored_mouths(pack: Pack) -> Check | None:
+    """Mirrored three-quarter heads cannot share the same mouth files."""
+    left, right = pack.views.get("left"), pack.views.get("right")
+    if left is None or right is None or not _heads_mirrored(left, right):
+        return None
+    same = [code for code in contract.MOUTHS if _same_pixels(left.mouth(code), right.mouth(code))]
+    return Check(
+        "anchors", "left/right", not same, len(same), 0,
+        "" if not same else "left and right mouths are identical on mirrored heads: " + ", ".join(same),
+        [f"mouth:{code}" for code in same],
+    )
+
+
 def views_complete(pack: Pack) -> Check:
     """The 112-cell matrix needs front, both three-quarters and the profile."""
     missing_views = [name for name in contract.REQUIRED_VIEWS if name not in pack.views]
@@ -629,5 +661,8 @@ def run(pack: Pack) -> list[Check]:
             continue
         checks += [gate(view) for gate in PER_VIEW]
     checks.append(true_front(pack))
+    pair = mirrored_mouths(pack)
+    if pair is not None:
+        checks.append(pair)
     checks += scale(pack) + skin(pack)
     return checks

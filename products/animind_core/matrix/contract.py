@@ -162,7 +162,8 @@ class Limits:
     mouth_along: tuple[float, float] = (0.54, 0.80)
     # Mouth centre from the eye midpoint, share of F. On a side view it is signed toward the look.
     mouth_front_offset: float = 0.09
-    mouth_side_offset: tuple[float, float] = (-0.02, 0.42)
+    # Three-quarter mouths sit toward the look. Einstein's approved sides are about 0.03 F.
+    mouth_side_offset: tuple[float, float] = (0.02, 0.42)
     mouth_outside: float = 0.01
     ghost_ink: float = 0.012
     ghost_smear: float = 0.08

@@ -99,10 +99,10 @@ def _write_view(folder: Path, *, head: bool, open_eye: bool) -> None:
     visemes = {}
     for code in contract.VISEMES:
         height = 8 if code == "X" else 22
-        visemes[code] = {"name": f"mouth_{code}", **_sprite(folder / "mouths" / f"{code}.png", (96, 168, 48, height), (80, 30, 30, 255)), "z": 10}
+        visemes[code] = {"name": f"mouth_{code}", **_sprite(folder / "mouths" / f"{code}.png", (96, 168, 48, height), (80, 30, 30, 255)), "url": f"mouths/{code}.png", "z": 10}
     expressions = {}
     for name in contract.EXPRESSION_ORDER:
-        expressions[name] = {"name": f"expression_{name}", **_sprite(folder / "expressions" / f"{name}.png", (96, 168, 48, 10), (80, 30, 30, 255)), "z": 10}
+        expressions[name] = {"name": f"expression_{name}", **_sprite(folder / "expressions" / f"{name}.png", (96, 168, 48, 10), (80, 30, 30, 255)), "url": f"expressions/{name}.png", "z": 10}
     (folder / "view.json").write_text(json.dumps({
         "canvas": {"w": 240, "h": 400},
         "layers": layers,
@@ -125,6 +125,36 @@ def test_synthetic_pack_is_scored(tmp_path):
     assert record["checks"]
     assert (tmp_path / "score" / "matrix_sheet.png").is_file()
     assert "head" not in " ".join(item["note"] for item in record["failed"] if item["gate"] == "completeness")
+
+
+def test_three_quarter_mouth_must_shift_toward_the_look(tmp_path):
+    pack_dir = _write_pack(tmp_path / "centered", head=True, open_eye=True)
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    notes = " ".join(item["note"] for item in record["failed"] if item["gate"] == "anchors")
+    assert "toward the look" in notes
+
+
+def test_mirrored_heads_reject_identical_side_mouths(tmp_path):
+    import json
+    import shutil
+
+    from PIL import Image
+
+    pack_dir = _write_pack(tmp_path / "mirrored", head=True, open_eye=True)
+    left = pack_dir / "views" / "left"
+    right = pack_dir / "views" / "right"
+    head = Image.open(left / "head.png")
+    head.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(right / "head.png")
+    # Same mouth files on both sides.
+    for code in contract.VISEMES:
+        shutil.copyfile(left / "mouths" / f"{code}.png", right / "mouths" / f"{code}.png")
+    for name in contract.EXPRESSION_ORDER:
+        shutil.copyfile(left / "expressions" / f"{name}.png", right / "expressions" / f"{name}.png")
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    assert any(
+        item["gate"] == "anchors" and "identical" in item["note"]
+        for item in record["failed"]
+    ), record["failed"]
 
 
 def test_pack_without_profile_fails_views_complete(tmp_path):
@@ -162,8 +192,8 @@ def test_app_layout_loads_four_views_and_tracks_human_eyes(tmp_path):
         dest = root / "layers" / app_name
         shutil.copytree(source, dest)
         doc = json.loads((source / "view.json").read_text(encoding="utf-8"))
-        visemes = {code: {**row, "url": f"mouths/{row['url']}"} for code, row in doc["visemes"].items()}
-        expressions = {name: {**row, "url": f"expressions/{row['url']}"} for name, row in doc["expressions"].items()}
+        visemes = doc["visemes"]
+        expressions = doc["expressions"]
         views[app_name] = {
             "base": f"layers/{app_name}/",
             "canvas": doc["canvas"],
