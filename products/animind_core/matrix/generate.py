@@ -6,6 +6,7 @@ Diogo sets ``ANIMIND_AVATAR_SPEND_APPROVED=1``. Dry-run never opens that socket.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,9 @@ def generate(folder: Path, out: Path) -> dict[str, Any]:
         raise ValueError("generation writes a new folder, not the source pack")
     from products.aiwake.animator.factory.create_puppet import generate_character_image
 
+    from ..image_models import ledger_cap
+    from ..spend.guard import billable
+
     record = plan(folder)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -113,7 +117,20 @@ def generate(folder: Path, out: Path) -> dict[str, Any]:
         destination = out / "generated" / f"{job['view']}_{job['part']}.png"
         prompt = _prompt(job)
         reference = _reference(Path(folder), job)
-        generate_character_image(prompt, destination, aspect_ratio="1:1", reference_path=reference)
+        edited = hashlib.sha256(reference.read_bytes()).hexdigest() if reference is not None else "none"
+        with billable(
+            provider="google", model=MODEL, operation="image",
+            prompt=f"{prompt}\nreference-sha256:{edited}", images=1,
+        ) as attempt, ledger_cap():
+            attempt.mark_sent()
+
+            def observe(usage: Any) -> None:
+                attempt.observe(images=1, input_tokens=getattr(usage, "prompt_token_count", None))
+
+            generate_character_image(
+                prompt, destination, aspect_ratio="1:1", reference_path=reference,
+                external_spend_guard=True, on_usage=observe,
+            )
         drawn.append(str(destination))
     record["paid"] = True
     record["written"] = drawn
