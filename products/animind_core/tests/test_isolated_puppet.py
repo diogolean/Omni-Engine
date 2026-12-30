@@ -190,6 +190,17 @@ def test_a_turn_keeps_one_painting_and_a_short_blink(tmp_path):
     assert swap.lids == "closed"
 
 
+def test_a_turning_frame_scores_the_ghost_gate(tmp_path):
+    skin = _pack(tmp_path)
+    audio = tmp_path / "line.wav"
+    _wav(audio, 12.0)
+    show = isolated.Isolated(skin, audio, cues=[{"t": 0.0, "v": "X"}])
+    at, _old, _new = show.performance.turns[0]
+    show.frame(at)
+    assert "ghost" in show.frames[-1]
+    assert show.frames[-1]["ghost"] is False
+
+
 def test_the_approval_sequence_returns_to_front_between_the_sides():
     lines = isolated.script_for(20.0)
     assert [line["view"] for line in lines] == ["front", "left", "front", "right", "front"]

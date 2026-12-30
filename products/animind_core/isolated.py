@@ -174,7 +174,7 @@ class Isolated:
         row.update(swap_step(self._prev_mask, mask, int(info["head"][3])))
         row["turning"] = bool(pose.blend_to)
         if pose.blend_to:
-            row.update(self._ghost(rgb, pose, info))
+            row.update(self._ghost(np.asarray(rgb), pose, info))
             if row["ghost"]:
                 row["defects"].append("ghost")
         self._prev_mask = mask
