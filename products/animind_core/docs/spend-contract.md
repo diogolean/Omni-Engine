@@ -121,6 +121,7 @@ concurrency slot is freed and the money stays counted.
 | Gemini image | image count plus input tokens when observed | official composite rate; incomplete observation stays null |
 | Together / OpenRouter images | image count | unavailable unless the operator table has the model |
 | DashScope and fal adapters | no socket; the guard refuses when a request frame is active | unavailable |
+| Gemini segmentation matte (`gemini-2.5-flash-image`) | one image per cut | official composite rate |
 | Chroma matte | `not_charged`, reason `local` | no provider call |
 | Hosted BiRefNet matte (`fal-ai/birefnet`, `men1scus/birefnet`) | one image per distinct picture | unavailable unless the operator table has the model |
 | edge-tts retries | attempt count, cost null, reason `unpriced_transport` | not a keyed API |

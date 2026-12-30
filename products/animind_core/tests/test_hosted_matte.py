@@ -43,9 +43,40 @@ def plate() -> Image.Image:
     return image
 
 
-def test_default_provider_is_local(monkeypatch):
+def _clear_matte_keys(monkeypatch) -> None:
+    for key in ("FAL_KEY", "REPLICATE_API_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_default_provider_is_auto_and_skips_local_birefnet(monkeypatch):
     monkeypatch.delenv("ANIMIND_MATTE_PROVIDER", raising=False)
-    assert hosted_matte.provider_name() == "local"
+    _clear_matte_keys(monkeypatch)
+    assert hosted_matte.configured_provider() == "auto"
+    assert hosted_matte.resolve_provider() == "chroma"
+    matte = hosted_matte.open_matte()
+    try:
+        assert isinstance(matte, hosted_matte.AutoMatte)
+        assert not isinstance(matte, rig.BiRefNetMatte)
+    finally:
+        matte.close()
+
+
+def test_auto_skips_hosted_cutout_without_keys(monkeypatch):
+    monkeypatch.delenv("ANIMIND_MATTE_PROVIDER", raising=False)
+    _clear_matte_keys(monkeypatch)
+    monkeypatch.delenv("ANIMIND_GENERATION", raising=False)
+    plate = Image.new("RGB", (64, 80), (255, 0, 255))
+    for y in range(20, 60):
+        for x in range(16, 48):
+            plate.putpixel((x, y), (240, 200, 160))
+    out = hosted_matte.open_matte()(plate)
+    assert out.mode == "RGBA"
+    assert out.getpixel((0, 0))[3] < 16
+    assert out.getpixel((32, 40))[3] > 200
+
+
+def test_explicit_local_still_opens_birefnet(monkeypatch):
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "local")
     matte = hosted_matte.open_matte()
     try:
         assert isinstance(matte, rig.BiRefNetMatte)
@@ -54,9 +85,9 @@ def test_default_provider_is_local(monkeypatch):
 
 
 def test_unknown_provider_is_rejected(monkeypatch):
-    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "rembg")
-    with pytest.raises(hosted_matte.MatteError, match="fal, replicate, local, chroma, or auto"):
-        hosted_matte.provider_name()
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "magic")
+    with pytest.raises(hosted_matte.MatteError, match="auto, fal, replicate, gemini, chroma, or local"):
+        hosted_matte.resolve_provider()
 
 
 def test_fal_missing_key_names_the_env_var(monkeypatch, plate):
@@ -252,6 +283,36 @@ def test_timeout_must_be_positive(monkeypatch):
         hosted_matte.timeout_s()
 
 
+def test_gemini_segmentation_is_mocked_and_masks_black(monkeypatch, plate):
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("ANIMIND_GENERATION", raising=False)
+
+    def fake_generate(prompt, destination, **_kwargs):
+        mask = Image.new("RGB", plate.size, (0, 0, 0))
+        mask.putpixel((4, 4), (240, 200, 160))
+        mask.save(destination, format="PNG")
+        return "gemini-2.5-flash-image"
+
+    monkeypatch.setattr(
+        "products.aiwake.animator.factory.create_puppet.generate_character_image",
+        fake_generate,
+    )
+    out = hosted_matte.open_matte()(plate)
+    assert out.mode == "RGBA"
+    assert out.getpixel((0, 0))[3] == 0
+    assert out.getpixel((4, 4))[3] == 255
+    assert out.getpixel((4, 4))[:3] == (240, 200, 160)
+
+
+def test_gemini_missing_key_names_the_env_var(monkeypatch):
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with pytest.raises(hosted_matte.MatteError, match="GEMINI_API_KEY is not set"):
+        hosted_matte.open_matte()
+
+
 PRICED = """{"version": "t1", "entries": [{"provider": "fal", "model": "fal-ai/birefnet", "unit": "image",
  "microUsd": 5000, "source": "test", "sourceDate": "2026-12-30"}]}"""
 
@@ -265,7 +326,8 @@ def bust() -> Image.Image:
 
 @pytest.fixture()
 def auto(monkeypatch):
-    for name in ("FAL_KEY", "REPLICATE_API_TOKEN", "ANIMIND_PRICE_TABLE_JSON", "ANIMIND_GENERATION"):
+    _clear_matte_keys(monkeypatch)
+    for name in ("ANIMIND_PRICE_TABLE_JSON", "ANIMIND_GENERATION"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "auto")
 
@@ -282,7 +344,7 @@ def test_auto_without_a_hosted_key_cuts_the_backdrop_for_free(auto, bust):
     assert matte.report() == {"provider": "chroma", "warnings": []}
 
 
-def test_chroma_says_when_the_backdrop_was_not_flat(auto):
+def test_auto_says_when_the_backdrop_was_not_flat(auto):
     noise = Image.effect_noise((200, 250), 120).convert("RGB")
     matte = hosted_matte.open_matte()
     matte(noise)
@@ -297,6 +359,72 @@ def test_auto_needs_a_published_price_as_well_as_the_key(auto, monkeypatch):
     assert hosted_matte.describe() == {"requested": "auto", "active": "fal", "paid": True, "reason": None}
 
 
+def test_auto_takes_fal_then_replicate(auto, monkeypatch):
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED.replace("]}", """,
+        {"provider": "replicate", "model": "men1scus/birefnet", "unit": "image", "microUsd": 5000,
+         "source": "test", "sourceDate": "2026-12-30"}]}"""))
+    monkeypatch.setenv("REPLICATE_API_TOKEN", "r8-test-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    assert hosted_matte.resolve_provider() == "replicate"
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    assert hosted_matte.resolve_provider() == "fal"
+
+
+def _gemini(monkeypatch, answer) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def generate(_prompt, destination, **kwargs):
+        calls.append(kwargs)
+        answer(destination)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setattr("products.aiwake.animator.factory.create_puppet.generate_character_image", generate)
+    return calls
+
+
+def test_a_flat_backdrop_never_pays_gemini(auto, monkeypatch, bust):
+    calls = _gemini(monkeypatch, lambda _path: pytest.fail("the free key was enough"))
+    matte = hosted_matte.open_matte()
+    matte(bust)
+    assert calls == []
+    assert matte.report()["provider"] == "chroma"
+
+
+def test_gemini_rescues_a_backdrop_the_key_cannot_read(auto, monkeypatch):
+    noise = Image.effect_noise((200, 250), 120).convert("RGB")
+
+    def segment(path):
+        mask = Image.new("RGB", (400, 500), (0, 0, 0))
+        draw = ImageDraw.Draw(mask)
+        draw.ellipse((100, 80, 300, 420), fill=(240, 200, 160))
+        draw.ellipse((180, 200, 220, 240), fill=(0, 0, 0))  # a pupil
+        mask.save(path, format="PNG")
+
+    calls = _gemini(monkeypatch, segment)
+    matte = hosted_matte.open_matte()
+    cut = matte(noise)
+    assert calls[0]["aspect_ratio"] == "4:5", "a square plate would be stretched over a 4:5 picture"
+    assert cut.getpixel((2, 2))[3] == 0
+    assert cut.getpixel((100, 110))[3] == 255, "dark ink inside the subject is not a hole"
+    assert cut.getpixel((100, 160))[:3] == noise.getpixel((100, 160))
+    assert matte.report() == {"provider": "gemini", "warnings": []}
+
+
+def test_a_refused_spend_opens_no_socket_and_keeps_the_free_cut(auto, monkeypatch, bust):
+    calls = _gemini(monkeypatch, lambda _path: pytest.fail("paid Gemini socket opened"))
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
+    monkeypatch.setenv("ANIMIND_GENERATION", "1")
+    monkeypatch.delenv("ANIMIND_SPEND_DATABASE_URL", raising=False)
+    monkeypatch.setattr(httpx, "post", lambda *_a, **_k: pytest.fail("paid socket opened"))
+    matte = hosted_matte.open_matte()
+    assert matte(bust).getpixel((100, 120))[3] == 255
+    matte(Image.effect_noise((200, 250), 120).convert("RGB"))
+    assert calls == []
+    assert [fault.split(":")[0] for fault in matte.report()["faults"]] == ["fal", "gemini"]
+    assert matte.report()["warnings"], "an uneven backdrop is still reported"
+
+
 def test_auto_keeps_the_character_when_the_provider_fails(auto, monkeypatch, bust):
     monkeypatch.setenv("FAL_KEY", "fal-test-key")
     monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
@@ -307,7 +435,7 @@ def test_auto_keeps_the_character_when_the_provider_fails(auto, monkeypatch, bus
     matte(bust)
     assert len(calls) == 1, "a provider that failed is not asked again for this character"
     assert matte.report()["provider"] == "chroma"
-    assert "HTTP 500" in matte.report()["fallbackFrom"]
+    assert "HTTP 500" in matte.report()["faults"][0]
 
 
 def test_health_names_a_missing_secret_without_failing(monkeypatch):

@@ -102,7 +102,7 @@ Optional:
 | `ANIMIND_AVATAR_MAX_IMAGES` | 4 to 18. Fewer images per character. The last views to go are the right and the profile, and the character is then `review_required`. |
 | `ANIMIND_AVATAR_DEADLINE_S` | Default 170 on serverless. No new image is requested after this. |
 | `ANIMIND_MAX_DURATION_S` | Default 45 on serverless. Longer episodes are shortened, with a note in `warnings`. |
-| `ANIMIND_MATTE_PROVIDER` | See below. The image sets `auto`. |
+| `ANIMIND_MATTE_PROVIDER` | See below. Default `auto`. |
 | `FAL_KEY`, `REPLICATE_API_TOKEN`, `ANIMIND_PRICE_TABLE_JSON` | Hosted matte. |
 | `ANIMIND_MATTE_TIMEOUT_S` | Default 180. Use 30 on serverless. |
 | `ANIMIND_CORS_ORIGINS` | Not needed while only the web server calls CORE. |
@@ -127,14 +127,16 @@ Optional:
 
 | `ANIMIND_MATTE_PROVIDER` | Needs | Behavior |
 | --- | --- | --- |
-| `auto` | nothing | fal, then Replicate, when the key **and** a published price exist. Otherwise `chroma`. A hosted call that fails also continues with `chroma`. |
+| `auto` (default) | nothing | fal, then Replicate, when the key **and** a published price exist. Otherwise `chroma`. A hosted call that fails or is refused by the spend guard continues with `chroma`. When a picture has no flat backdrop to key, Gemini segmentation is tried for that picture. |
 | `chroma` | nothing | Free. Keys out the flat magenta every rig prompt asks for. |
 | `fal` | `FAL_KEY` | `fal-ai/birefnet`. No fallback. |
 | `replicate` | `REPLICATE_API_TOKEN` | `men1scus/birefnet`. No fallback. |
-| `local` (default outside the image) | 16 GiB of RAM | rembg `birefnet-general`. Not installed in the Vercel image. |
+| `gemini` | `GEMINI_API_KEY` | Gemini segmentation for every view, at the image price. The mask is redrawn, so it is less exact than the key. |
+| `local` | 16 GiB of RAM | rembg `birefnet-general`. Not installed in the Vercel image. |
 
-The character's `matte` field says what cut it. `chroma` adds the defect
-`matte_backdrop_not_flat` when the picture did not have a flat backdrop.
+The character's `matte` field says what cut it, and lists `faults` of providers
+that did not answer. A view left with an uneven key adds the defect
+`matte_backdrop_not_flat`.
 
 A hosted cut is a paid call: `ANIMIND_PRICE_TABLE_JSON` needs a sourced row for
 the model, and each view counts against `ANIMIND_SPEND_MAX_IMAGES`.

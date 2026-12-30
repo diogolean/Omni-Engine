@@ -82,9 +82,9 @@ full current plan is at most 18 image calls and 6
 
 ## Matte backend
 
-`ANIMIND_MATTE_PROVIDER` is `local` (default), `fal`, `replicate`, `chroma`, or
-`auto`. The Vercel image sets `auto`: a hosted provider when its key and price
-exist, else the free chroma key. See `docs/deploy.md`.
+`ANIMIND_MATTE_PROVIDER` is `auto` (default), `fal`, `replicate`, `gemini`,
+`chroma`, or `local`. Auto never loads local BiRefNet: it uses a hosted provider
+when its key and price exist, else the free chroma key. See `docs/deploy.md`.
 
 Local BiRefNet uses the existing matte extension. `ANIMIND_MATTE_MODE=isolated`
 (default) runs a persistent spawned worker so an OS OOM kill does not kill the

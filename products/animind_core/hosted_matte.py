@@ -2,13 +2,16 @@
 
 ``ANIMIND_MATTE_PROVIDER`` selects the backend:
 
-- ``local`` (default): in-process / isolated rembg BiRefNet, same as before.
+- ``auto`` (default, also when unset): fal, then Replicate, when the key and a
+  published price exist, else ``chroma``. A hosted call that fails continues
+  with ``chroma``. If a picture has no flat backdrop to key, Gemini
+  segmentation is tried for that picture. It never picks ``local``.
 - ``fal``: ``POST https://fal.run/fal-ai/birefnet`` with ``FAL_KEY``.
 - ``replicate``: Replicate ``men1scus/birefnet`` with ``REPLICATE_API_TOKEN``.
 - ``chroma``: free key on the flat magenta backdrop every rig prompt asks for.
-- ``auto``: the first hosted provider with a key and a published price, else
-  ``chroma``. A hosted call that fails also falls back to ``chroma``. It never
-  picks ``local``.
+- ``gemini``: Gemini Flash image segmentation with ``GEMINI_API_KEY``. One paid
+  image per view, and a redrawn mask is less exact than the key.
+- ``local``: in-process / isolated rembg BiRefNet, only when asked.
 
 Hosted calls use standard HTTP, a strict timeout, and the fail-closed spend
 guard. A missing key is a named error. Only ``auto`` falls back; a provider
@@ -22,7 +25,9 @@ import io
 import json
 import logging
 import os
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -31,7 +36,7 @@ from PIL import Image
 from .spend.prices import lookup
 
 _LOG = logging.getLogger("animind_core")
-PROVIDERS = ("fal", "replicate", "local", "chroma", "auto")
+PROVIDERS = ("auto", "fal", "replicate", "gemini", "chroma", "local")
 # A bust on a clean key fills roughly half the frame. Outside this share the
 # backdrop was not flat, or the key ate the character.
 CHROMA_COVERAGE = (0.10, 0.92)
@@ -41,6 +46,13 @@ REPLICATE_PREDICTIONS = "https://api.replicate.com/v1/predictions"
 REPLICATE_MODEL = "men1scus/birefnet"
 # Pinned version from the official Replicate model page for men1scus/birefnet.
 REPLICATE_VERSION = "f74986db0355b58403ed20963af156525e2891ea3c2d499bfbfb2a28cd87c5d7"
+GEMINI_MODEL = "gemini-2.5-flash-image"
+GEMINI_SEGMENT_PROMPT = (
+    "Segment the foreground subject in this image. Return a PNG the same size. "
+    "Keep the subject pixels unchanged. Replace every background pixel with pure black #000000. "
+    "Do not add text, borders, or a new backdrop colour."
+)
+_GEMINI_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9")
 _HOSTED = {"fal": ("FAL_KEY", FAL_MODEL), "replicate": ("REPLICATE_API_TOKEN", REPLICATE_MODEL)}
 _DEFAULT_TIMEOUT_S = 180.0
 _POLL_S = 0.4
@@ -50,24 +62,30 @@ class MatteError(RuntimeError):
     """Hosted or local matte failed. The message names the missing setting or the provider fault."""
 
 
-def provider_name() -> str:
-    raw = (os.getenv("ANIMIND_MATTE_PROVIDER") or "local").strip().lower()
+def configured_provider() -> str:
+    raw = (os.getenv("ANIMIND_MATTE_PROVIDER") or "auto").strip().lower() or "auto"
     if raw not in PROVIDERS:
-        raise MatteError("ANIMIND_MATTE_PROVIDER must be fal, replicate, local, chroma, or auto")
+        raise MatteError("ANIMIND_MATTE_PROVIDER must be auto, fal, replicate, gemini, chroma, or local")
     return raw
+
+
+def resolve_provider() -> str:
+    """The backend that cuts first. Auto never selects local BiRefNet."""
+    requested = configured_provider()
+    return str(describe()["active"]) if requested == "auto" else requested
 
 
 def describe() -> dict[str, Any]:
     """Requested and active backend for ``/v1/health``. Names settings, never values."""
     try:
-        requested = provider_name()
+        requested = configured_provider()
     except MatteError as exc:
         return {"requested": "invalid", "active": None, "paid": False, "reason": str(exc)}
     if requested != "auto":
         missing = _missing(requested)
         return {
             "requested": requested, "active": None if missing else requested,
-            "paid": requested in _HOSTED, "reason": f"{missing} is not set" if missing else None,
+            "paid": requested in {*_HOSTED, "gemini"}, "reason": f"{missing} is not set" if missing else None,
         }
     reasons = []
     for name, (_key, model) in _HOSTED.items():
@@ -79,7 +97,9 @@ def describe() -> dict[str, Any]:
 
 
 def _missing(provider: str) -> str | None:
-    """Name of the unset secret a hosted provider needs."""
+    """Name of the unset secret a paid provider needs."""
+    if provider == "gemini":
+        return None if _gemini_key() else "GEMINI_API_KEY"
     key = _HOSTED.get(provider, (None, None))[0]
     return key if key and not (os.getenv(key) or "").strip() else None
 
@@ -97,16 +117,18 @@ def timeout_s() -> float:
 
 def open_matte() -> Any:
     """Return the matte callable selected by ``ANIMIND_MATTE_PROVIDER``."""
-    name = provider_name()
+    name = configured_provider()
     if name == "local":
         from .rig import BiRefNetMatte  # noqa: PLC0415
 
         return BiRefNetMatte()
     if name == "chroma":
         return ChromaMatte()
+    if name == "gemini":
+        return GeminiMatte()
     if name == "auto":
-        active = describe()["active"]
-        return AutoMatte(active) if active in _HOSTED else ChromaMatte()
+        active = resolve_provider()
+        return AutoMatte(HostedMatte(active) if active in _HOSTED else None)
     return HostedMatte(name)
 
 
@@ -122,7 +144,7 @@ class ChromaMatte:
         from .spend.guard import note_unbilled  # noqa: PLC0415
 
         note_unbilled(provider="local", model="chroma-key", operation="matte", reason="local")
-        cut = chroma_key_cutout(image)
+        cut = chroma_key_cutout(image.convert("RGBA"))
         coverage = float((np.asarray(cut.getchannel("A")) > 127).mean())
         low, high = CHROMA_COVERAGE
         if not low <= coverage <= high:
@@ -137,29 +159,66 @@ class ChromaMatte:
 
 
 class AutoMatte:
-    """Hosted BiRefNet that keeps the character when the provider does not answer."""
+    """Cuts every view with what is available. A provider fault never loses the character."""
 
-    def __init__(self, provider: str) -> None:
-        self.hosted = HostedMatte(provider)
-        self.chroma: ChromaMatte | None = None
-        self.reason = ""
+    def __init__(self, hosted: HostedMatte | None) -> None:
+        self.hosted = hosted
+        self.chroma = ChromaMatte()
+        self.used: list[str] = []
+        self.faults: list[str] = []
 
     def __call__(self, image: Image.Image) -> Image.Image:
+        if self.hosted is not None:
+            cut = self._attempt(self.hosted, self.hosted.provider, image)
+            if cut is not None:
+                return cut
+            self.hosted = None  # a provider that failed is not asked again for this character
+        flagged = len(self.chroma.warnings)
+        cut = self.chroma(image)
+        if len(self.chroma.warnings) > flagged and _gemini_key():
+            segmented = self._attempt(GeminiMatte(), "gemini", image)
+            if segmented is not None:
+                self.chroma.warnings.pop()
+                return segmented
+        self._note("chroma")
+        return cut
+
+    def _attempt(self, matte: Any, name: str, image: Image.Image) -> Image.Image | None:
         from .spend.guard import SpendDenied  # noqa: PLC0415
 
-        if self.chroma is None:
-            try:
-                return self.hosted(image)
-            except (MatteError, SpendDenied) as exc:
-                self.reason = f"{self.hosted.provider}: {exc}"
-                _LOG.warning("hosted matte failed (%s); using the chroma key", self.reason)
-                self.chroma = ChromaMatte()
-        return self.chroma(image)
+        try:
+            cut = matte(image)
+        except (MatteError, SpendDenied) as exc:
+            _LOG.warning("%s matte failed (%s)", name, exc)
+            self.faults.append(f"{name}: {exc}")
+            return None
+        self._note(name)
+        return cut
+
+    def _note(self, name: str) -> None:
+        if name not in self.used:
+            self.used.append(name)
 
     def report(self) -> dict[str, Any]:
-        if self.chroma is None:
-            return self.hosted.report()
-        return self.chroma.report() | {"fallbackFrom": self.reason}
+        out: dict[str, Any] = {"provider": "+".join(self.used), "warnings": list(self.chroma.warnings)}
+        return out | ({"faults": list(self.faults)} if self.faults else {})
+
+    def close(self) -> None:
+        return None
+
+
+class GeminiMatte:
+    """RGBA matte from a plate where Gemini painted the background black."""
+
+    def __init__(self) -> None:
+        if not _gemini_key():
+            raise MatteError("GEMINI_API_KEY is not set")
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        return _gemini_cut(image)
+
+    def report(self) -> dict[str, Any]:
+        return {"provider": "gemini", "warnings": []}
 
     def close(self) -> None:
         return None
@@ -203,6 +262,10 @@ def _fal_key() -> str:
 
 def _replicate_token() -> str:
     return (os.getenv("REPLICATE_API_TOKEN") or "").strip()
+
+
+def _gemini_key() -> str:
+    return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 
 
 def _png_bytes(image: Image.Image) -> bytes:
@@ -271,6 +334,57 @@ def _replicate_cut(png: bytes) -> Image.Image:
     if not url:
         raise MatteError("Replicate BiRefNet returned no output url")
     return _image_from_url(str(url), timeout=timeout, headers=None)
+
+
+def _gemini_cut(image: Image.Image) -> Image.Image:
+    from products.aiwake.animator.factory.create_puppet import generate_character_image  # noqa: PLC0415
+
+    from .spend.guard import billable  # noqa: PLC0415
+
+    source = image.convert("RGB")
+    picture = hashlib.sha256(source.tobytes()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="animind-matte-") as tmp:
+        reference, plate = Path(tmp) / "source.png", Path(tmp) / "plate.png"
+        source.save(reference, format="PNG")
+        with billable(
+            provider="google", model=GEMINI_MODEL, operation="matte",
+            prompt=f"{GEMINI_SEGMENT_PROMPT}\nimage-sha256:{picture}", images=1,
+        ) as attempt:
+            attempt.mark_sent()
+            try:
+                generate_character_image(
+                    GEMINI_SEGMENT_PROMPT, plate, aspect_ratio=_nearest_ratio(source.size),
+                    reference_path=reference, external_spend_guard=True,
+                    on_usage=lambda usage: attempt.observe(
+                        images=1, input_tokens=getattr(usage, "prompt_token_count", None),
+                    ),
+                )
+            except Exception as exc:
+                raise MatteError(f"Gemini segmentation failed: {type(exc).__name__}") from exc
+        with Image.open(plate) as painted:
+            return _apply_black_mask(source, painted.convert("RGB"))
+
+
+def _nearest_ratio(size: tuple[int, int]) -> str:
+    """A plate in another shape would be stretched over the picture and miss its outline."""
+    def distance(ratio: str) -> float:
+        w, h = ratio.split(":")
+        return abs(int(w) / int(h) - size[0] / size[1])
+
+    return min(_GEMINI_RATIOS, key=distance)
+
+
+def _apply_black_mask(source: Image.Image, plate: Image.Image) -> Image.Image:
+    """Source pixels, transparent where the plate is black and connected to the frame edge."""
+    import cv2  # noqa: PLC0415
+
+    luma = np.asarray(plate.resize(source.size, Image.Resampling.BILINEAR).convert("L"))
+    _count, labels = cv2.connectedComponents((luma <= 12).astype(np.uint8), connectivity=4)
+    edge = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+    background = np.isin(labels, edge[edge > 0])  # black ink inside the subject stays opaque
+    out = source.convert("RGBA")
+    out.putalpha(Image.fromarray(np.where(background, 0, 255).astype(np.uint8)))
+    return out
 
 
 def _replicate_wait(payload: dict[str, Any], *, headers: dict[str, str], timeout: float) -> dict[str, Any]:
