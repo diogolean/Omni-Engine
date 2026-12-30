@@ -94,6 +94,28 @@ def test_the_master_is_at_least_1080_lines():
     assert (isolated.W, isolated.H) in {(1920, 1080), (1080, 1920)}
 
 
+def test_a_mixed_face_fails_the_ghost_gate():
+    front = np.full((80, 80, 3), 180, np.uint8)
+    side = np.full((80, 80, 3), 180, np.uint8)
+    front[16:36, 10:34] = (36, 28, 22)
+    side[28:52, 40:68] = (36, 28, 22)
+    mixed = ((front.astype(np.float32) + side.astype(np.float32)) * 0.5).astype(np.uint8)
+    box = [0, 0, 80, 80]
+    assert isolated.ghost_score(mixed, front, side, box)["ghost"]
+    assert not isolated.ghost_score(front, front, side, box)["ghost"]
+    held = {
+        "view": "front", "speaking": False, "head": [0, 0, 80, 80], "defects": [],
+        "lids": "closed", "turning": False, "blend": 0.0, "silhouetteIou": 0.99, "edgePx": 2.0, "ghost": False,
+    }
+    sequence = []
+    for view in isolated.SEQUENCE:
+        sequence.extend([{**held, "view": view} for _ in range(3)])
+    sequence[4] = {**sequence[4], "defects": ["ghost"], "ghost": True, "turning": True}
+    report = isolated.judge(sequence)
+    assert not report["pass"]
+    assert "ghost" in report["defects"]
+
+
 def test_a_hard_view_cut_fails_the_silhouette_gate():
     held = {
         "view": "front", "speaking": False, "head": [10, 10, 40, 40], "defects": [],
@@ -185,6 +207,50 @@ def test_a_view_change_walks_the_silhouette():
         previous = mask
     assert worst_edge <= isolated.EDGE_PX, worst_edge
     assert worst_iou >= isolated.IOU_MIN, worst_iou
+
+
+OLD_CLIP = Path("/tmp/work/einstein_7083f91.mp4")
+
+
+@pytest.mark.skipif(
+    not OLD_CLIP.is_file() or not (PACK / "views" / "left" / "view.json").is_file(),
+    reason="the 7083f91 clip or the validated pack is not on this machine",
+)
+def test_the_7083f91_crossfade_fails_the_ghost_gate():
+    """The approved-looking 7083f91 turn is a transparent double face. The gate has to catch it."""
+    import subprocess
+
+    actor = puppet_actor.load(PACK)
+    assert actor is not None
+    scale, origin = isolated.place(actor)
+    background = isolated.library().convert("RGBA")
+
+    def plate(view: str) -> tuple[np.ndarray, list[float]]:
+        pose = puppet_actor.Pose(view=view, lids="closed", viseme="X")
+        puppet, info = actor.draw(pose, scale, origin, (isolated.W, isolated.H))
+        canvas = background.copy()
+        canvas.alpha_composite(puppet)
+        return np.asarray(canvas.convert("RGB")), info["head"]
+
+    plates = {view: plate(view) for view in ("front", "left", "right")}
+
+    def frame_at(index: int) -> np.ndarray:
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(OLD_CLIP),
+            "-vf", f"select=eq(n\\,{index})", "-vsync", "0", "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ])
+        return np.frombuffer(raw, np.uint8).reshape(isolated.H, isolated.W, 3)
+
+    ghosts = []
+    for index, old, new in ((97, "front", "left"), (202, "left", "front"), (306, "front", "right"), (411, "right", "front")):
+        head_a, head_b = plates[old][1], plates[new][1]
+        box = [min(head_a[0], head_b[0]), min(head_a[1], head_b[1]), max(head_a[2], head_b[2]), max(head_a[3], head_b[3])]
+        score = isolated.ghost_score(frame_at(index), plates[old][0], plates[new][0], box)
+        ghosts.append(score["ghost"])
+    assert all(ghosts), ghosts
+    held = isolated.ghost_score(frame_at(40), plates["front"][0], plates["left"][0], plates["front"][1])
+    assert not held["ghost"]
 
 
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")

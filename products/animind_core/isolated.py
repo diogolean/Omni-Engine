@@ -172,9 +172,36 @@ class Isolated:
         mask = silhouette(rgb, self.background)
         row.update(swap_step(self._prev_mask, mask, int(info["head"][3])))
         row["turning"] = bool(pose.blend_to)
+        if pose.blend_to:
+            row.update(self._ghost(rgb, pose, info))
+            if row["ghost"]:
+                row["defects"].append("ghost")
         self._prev_mask = mask
         self.frames.append(row)
         return rgb
+
+    def _view_plate(self, view: str, pose: puppet_actor.Pose) -> tuple[np.ndarray, list[float]]:
+        """One view, composited on the library, with the same lids and mouth as this frame."""
+        held = puppet_actor.Pose(
+            view=view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            expression=pose.expression, brows=pose.brows,
+        )
+        puppet, info = self.actor.draw(held, self.scale, self.origin, (W, H))
+        canvas = self.background.copy()
+        canvas.alpha_composite(puppet)
+        return np.asarray(canvas.convert("RGB")), info["head"]
+
+    def _ghost(self, frame: np.ndarray, pose: puppet_actor.Pose, info: dict[str, Any]) -> dict[str, Any]:
+        other = pose.blend_to
+        plate_a, head_a = self._view_plate(pose.view, pose)
+        plate_b, head_b = self._view_plate(other, pose)
+        box = [
+            min(head_a[0], head_b[0], info["head"][0]),
+            min(head_a[1], head_b[1], info["head"][1]),
+            max(head_a[2], head_b[2], info["head"][2]),
+            max(head_a[3], head_b[3], info["head"][3]),
+        ]
+        return ghost_score(frame, plate_a, plate_b, box)
 
 
 def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t: float, speaking: bool) -> dict[str, Any]:
@@ -251,8 +278,33 @@ def swap_step(previous: np.ndarray | None, mask: np.ndarray, chin: int) -> dict[
     return {"silhouetteIou": round(iou, 4), "edgePx": round(edge, 2)}
 
 
+def _face_error(frame: np.ndarray, ref: np.ndarray, box: list[float]) -> float:
+    x0, y0, x1, y1 = (int(v) for v in box)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    delta = frame[y0:y1, x0:x1].astype(np.float32) - ref[y0:y1, x0:x1].astype(np.float32)
+    return float(np.mean(np.abs(delta)))
+
+
+def ghost_score(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: list[float]) -> dict[str, Any]:
+    """A face is a ghost when the mix of two views explains it better than either view alone."""
+    err_a = _face_error(frame, view_a, box)
+    err_b = _face_error(frame, view_b, box)
+    mix = (view_a.astype(np.float32) + view_b.astype(np.float32)) * 0.5
+    err_mix = _face_error(frame, mix, box)
+    single = min(err_a, err_b)
+    ghost = err_mix + 2.0 < single and single > 8.0
+    return {
+        "ghost": ghost,
+        "ghostMixErr": round(err_mix, 2),
+        "ghostSingleErr": round(single, 2),
+    }
+
+
 def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Fail the clip when a held view lets the head bounce, a frame lost a part, or a view jumps."""
+    """Fail the clip when a held view lets the head bounce, a frame lost a part, a view jumps, or a face is doubled."""
     defects = [defect for row in rows for defect in row["defects"]]
     bounce = 0.0
     previous = None
@@ -298,6 +350,7 @@ def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "blinkFrames": blinks,
         "swapIouMin": min((row["silhouetteIou"] for row in turn_rows), default=None),
         "swapEdgePx": max((row["edgePx"] for row in turn_rows), default=None),
+        "ghostFrames": sum(1 for row in rows if row.get("ghost")),
         "swaps": swaps,
         "defects": sorted(set(defects)),
         "badFrames": [row for row in rows if row["defects"]][:12],
