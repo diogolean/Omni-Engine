@@ -167,6 +167,10 @@ class Limits:
     mouth_front_offset: float = 0.09
     # Three-quarter mouths sit on the nose-to-chin line of that view. Share of F.
     mouth_midline: float = 0.03
+    # Mouth centre within this share of the face width of the nose-tip seat.
+    mouth_anchor: float = 0.03
+    # Mouth centre, share of the nose-tip to chin-tip span.
+    mouth_nose_chin: float = 0.375
     # Every drawn mouth pixel stays on the skin. A share above this is outside.
     mouth_outside: float = 0.0
     # Front and three-quarter mouths keep this margin to the skin edge, share of F.
@@ -197,7 +201,7 @@ class Limits:
 LIMITS = Limits()
 
 GATES = (
-    "completeness", "views_complete", "anchors", "mouth_inside", "mouth_style", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
+    "completeness", "views_complete", "anchors", "mouth_anchor", "mouth_inside", "mouth_style", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
     "brows", "eyes", "true_front", "scale", "skin", "cutout", "side_mouths", "body",
 )
 

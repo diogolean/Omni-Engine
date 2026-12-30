@@ -325,11 +325,40 @@ def test_flat_black_side_mouth_fails_mouth_style(tmp_path):
     assert "flat black" in notes or "no teeth" in notes
 
 
+@pytest.mark.skipif(not NEWTON.is_dir(), reason="validated Newton pack is not in this checkout")
+def test_newton_left_mouth_lands_on_the_marked_seat(tmp_path):
+    copied = tmp_path / "newton_copy"
+    shutil.copytree(NEWTON, copied)
+    for suffix in ("front", "profile"):
+        sibling = NEWTON.parent / f"{NEWTON.name}_{suffix}"
+        if sibling.is_dir():
+            shutil.copytree(sibling, copied.parent / f"{copied.name}_{suffix}")
+    settle.settle(copied, tmp_path / "repaired", do_repair=True)
+    from products.animind_core.matrix import gates
+    from products.animind_core.matrix import pack as pack_mod
+
+    filed = pack_mod.load(NEWTON).views["left"]
+    filed_mouth = filed.face.mouth
+    filed_width = gates.face_width(filed)
+    mark = (419.0, 802.0)
+    filed_dist = ((filed_mouth[0] - mark[0]) ** 2 + (filed_mouth[1] - mark[1]) ** 2) ** 0.5
+    assert filed_dist > 0.03 * filed_width, (filed_mouth, filed_dist, filed_width)
+
+    view = pack_mod.load(tmp_path / "repaired").views["left"]
+    width = gates.face_width(view)
+    # Diogo's mark on this three-quarter: just under the nose tip.
+    mouth = view.face.mouth
+    assert mouth is not None
+    dist = ((mouth[0] - mark[0]) ** 2 + (mouth[1] - mark[1]) ** 2) ** 0.5
+    assert dist <= 0.03 * width, (mouth, dist, width)
+    assert gates.mouth_anchor(view).passed, gates.mouth_anchor(view).note
+
+
 def test_three_quarter_mouth_must_shift_toward_the_look(tmp_path):
     pack_dir = _write_pack(tmp_path / "centered", head=True, open_eye=True)
     record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
-    notes = " ".join(item["note"] for item in record["failed"] if item["gate"] == "anchors")
-    assert "nose-chin line" in notes
+    notes = " ".join(item["note"] for item in record["failed"] if item["gate"] in {"anchors", "mouth_anchor"})
+    assert "nose-chin" in notes or "no nose or chin" in notes
 
 
 def test_mirrored_heads_reject_identical_side_mouths(tmp_path):

@@ -130,6 +130,143 @@ def _nose_chin(view: View) -> tuple[tuple[float, float], tuple[float, float]] | 
     return (nose[1], nose[2]), chin
 
 
+def face_width(view: View) -> float:
+    """Face width of this view: a wide skin span between the eyes and the chin."""
+    face = view.face
+    skin = skin_mask(view)
+    widths = []
+    for y in range(int(face.eye_line), min(skin.shape[0], int(face.chin) + 1)):
+        xs = np.nonzero(skin[y])[0]
+        if xs.size:
+            widths.append(float(xs[-1] - xs[0]))
+    return float(np.percentile(widths, 80)) if widths else float(face.height)
+
+
+def face_landmarks(view: View) -> dict[str, float] | None:
+    """Nose tip, chin tip, and the mouth seat of this view.
+
+    The seat sits on the nose-tip column, 37.5% of the way down to the chin tip.
+    A profile uses the philtrum, just behind the nose tip, so the mouth stays on the lip.
+    """
+    face = view.face
+    ends = _nose_chin(view)
+    if face is None or ends is None:
+        return None
+    head = view.head_canvas
+    skin = skin_mask(view)
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    unit = face.height
+    shade = ends[0]
+    y0, y1 = int(shade[1] - 0.16 * unit), int(shade[1] + 0.22 * unit)
+    x0, x1 = int(shade[0] - 0.22 * unit), int(shade[0] + 0.22 * unit)
+    y0, x0 = max(0, y0), max(0, x0)
+    y1, x1 = min(light.shape[0], y1), min(light.shape[1], x1)
+    cheek_row = min(light.shape[0] - 1, int(face.eye_line + 0.55 * unit))
+    cheek_px = light[cheek_row, x0:x1][skin[cheek_row, x0:x1]]
+    if cheek_px.size < 8:
+        return None
+    cheek = float(np.median(cheek_px))
+    dark = np.zeros(light.shape, bool)
+    dark[y0:y1, x0:x1] = skin[y0:y1, x0:x1] & (light[y0:y1, x0:x1] < cheek - 12)
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(dark.astype(np.uint8), 8)
+    best = None
+    for index in range(1, count):
+        if stats[index][4] < 12:
+            continue
+        dist = abs(float(centres[index][0]) - shade[0]) + abs(float(centres[index][1]) - shade[1])
+        if best is None or dist < best[0]:
+            best = (dist, index)
+    if best is None:
+        return None
+    ys, xs = np.nonzero(labels == best[1])
+    tip_y = float(ys.max())
+    tip_x = float(shade[0])
+    if view.name == "front":
+        low = ys >= tip_y - max(2.0, 0.03 * unit)
+        if np.any(low):
+            tip_x = float(xs[low].mean())
+    if view.name == "profile":
+        band = skin[max(0, int(tip_y - 0.08 * unit)):int(tip_y + 0.02 * unit)]
+        cols = np.nonzero(band.any(0))[0]
+        if cols.size == 0:
+            return None
+        tip_x = float(cols.min() if view.look < 0 else cols.max())
+    chin_y = None
+    chin_x = None
+    for y in range(min(skin.shape[0] - 1, int(face.chin) + 4), int(tip_y), -1):
+        xs_s = np.nonzero(skin[y])[0]
+        near = xs_s[np.abs(xs_s - shade[0]) < 0.28 * unit]
+        if near.size >= 6:
+            chin_y = float(y)
+            chin_x = float((near[0] + near[-1]) / 2)
+            break
+    if chin_y is None or chin_y - tip_y < 8:
+        return None
+    seat_y = tip_y + LIMITS.mouth_nose_chin * (chin_y - tip_y)
+    seat_x = tip_x
+    if view.name == "profile":
+        # The nose tip sticks out past the lip. The philtrum is the lip column just behind it.
+        edge = lip_edge(view, seat_y)
+        rest = view.mouth("X")
+        half = 0.0 if rest is None or rest.box is None else (rest.box[2] - rest.box[0]) / 2
+        if edge is None:
+            return None
+        inset = half + 2.0
+        seat_x = edge + inset if view.look < 0 else edge - inset
+    # A profile nose sticks out past the chin, so the mouth stays level.
+    tilt = 0.0 if view.name == "profile" else float(np.degrees(np.arctan2(chin_y - tip_y, chin_x - tip_x)) - 90.0)
+    return {
+        "noseX": tip_x, "noseY": tip_y, "chinX": chin_x, "chinY": chin_y,
+        "seatX": float(seat_x), "seatY": float(seat_y), "tilt": tilt, "width": face_width(view),
+    }
+
+
+def mouth_angle(sprite: Sprite | None) -> float | None:
+    """Long-axis angle of the drawn mouth, degrees, positive when the right side drops."""
+    if sprite is None or not sprite.drawn:
+        return None
+    pixels = sprite.array
+    ys, xs = np.nonzero(pixels[..., 3] >= INK)
+    if xs.size < 8:
+        return None
+    pts = np.stack([xs, ys], 1).astype(np.float32)
+    _mean, eig = cv2.PCACompute(pts, mean=None)
+    return float(np.degrees(np.arctan2(float(eig[0, 1]), float(eig[0, 0]))))
+
+
+def mouth_anchor(view: View) -> Check:
+    """Mouth centre on the nose-tip column, 35-40% down to the chin, square to the face axis."""
+    face = view.face
+    marks = face_landmarks(view)
+    if face is None or face.mouth is None or marks is None:
+        return Check("mouth_anchor", view.name, False, None, None, "no nose or chin")
+    limit = LIMITS.mouth_anchor * marks["width"]
+    dx = face.mouth[0] - marks["seatX"]
+    dy = face.mouth[1] - marks["seatY"]
+    dist = float(np.hypot(dx, dy))
+    notes = []
+    bad = []
+    if dist > limit:
+        notes.append(f"mouth {dist:.0f}px from the nose-chin seat")
+        bad.append("mouth:X")
+    angle = mouth_angle(view.mouth("X"))
+    if angle is not None and abs(angle - marks["tilt"]) > 8:
+        notes.append(f"mouth tilt {angle:.0f} deg, face {marks['tilt']:.0f} deg")
+        bad.append("mouth:X")
+    smile = view.mouth("smile")
+    if smile is not None and smile.box is not None:
+        wide = (smile.box[2] - smile.box[0]) >= 2.0 * max(1, smile.box[3] - smile.box[1])
+        smile_angle = mouth_angle(smile) if wide else None
+        if smile_angle is not None and abs(smile_angle - marks["tilt"]) > 8:
+            notes.append(f"smile tilt {smile_angle:.0f} deg, face {marks['tilt']:.0f} deg")
+            bad.append("mouth:smile")
+    return Check(
+        "mouth_anchor", view.name, not notes, [_round(dist), _round(limit)],
+        _round(limit), "; ".join(notes),
+        bad,
+    )
+
+
 def skin_tone(view: View) -> np.ndarray | None:
     """Median Lab of the lit cheeks and nose. None when the view has no warm skin (a robot)."""
     face = view.face
@@ -214,13 +351,13 @@ def anchors(view: View) -> Check:
         if abs(offset) > LIMITS.mouth_front_offset:
             notes.append(f"mouth {offset:+.2f} F off the midline")
     elif view.name != "profile":
-        line = midline_x(view, face.mouth[1])
-        if line is None:
-            notes.append("no nose-chin line")
+        marks = face_landmarks(view)
+        if marks is None:
+            notes.append("no nose or chin")
         else:
-            drift = (face.mouth[0] - line) / unit
-            if abs(drift) > LIMITS.mouth_midline:
-                notes.append(f"mouth {drift:+.2f} F off the nose-chin line")
+            drift = face.mouth[0] - marks["seatX"]
+            if abs(drift) > LIMITS.mouth_anchor * marks["width"]:
+                notes.append(f"mouth {drift:+.0f}px off the nose-chin seat")
     seats = {(s.x + s.image.width / 2, s.y + s.image.height / 2) for s in view.visemes.values()}
     if seats:
         spread = max(max(p[i] for p in seats) - min(p[i] for p in seats) for i in (0, 1))
@@ -806,7 +943,7 @@ def skin(pack: Pack) -> list[Check]:
     return checks
 
 
-PER_VIEW = (completeness, anchors, mouth_inside, single_mouth, mouth_open, mouth_range, erased_mouth, brows, eyes, cutout)
+PER_VIEW = (completeness, anchors, mouth_anchor, mouth_inside, single_mouth, mouth_open, mouth_range, erased_mouth, brows, eyes, cutout)
 
 
 def _same_pixels(left: Sprite | None, right: Sprite | None) -> bool:

@@ -85,43 +85,72 @@ def one_canvas(sprites: dict[str, Sprite]) -> dict[str, Sprite]:
 
 
 def _mouth_seat(view: View) -> tuple[float, float] | None:
-    """Where this view's mouth centre belongs. Three-quarter uses the nose-to-chin line."""
-    face = view.face
-    if face is None:
+    """Nose-tip column, 37.5% of the way down to the chin tip."""
+    marks = gates.face_landmarks(view)
+    if marks is None:
         return None
-    unit = face.height
-    y = face.eye_line + MOUTH_ALONG * unit
-    if view.name == "profile":
-        edge = gates.lip_edge(view, face.mouth[1] if face.mouth else y)
-        if edge is None:
-            return None
-        # Centre the mouth behind the lip contour, fully on the skin.
-        rest = view.mouth("X")
-        half = 0.0 if rest is None or rest.box is None else (rest.box[2] - rest.box[0]) / 2
-        inset = max(3.0, 0.04 * unit) + half
-        x = edge + inset if view.look < 0 else edge - inset
-        return (x, face.mouth[1] if face.mouth else y)
-    if view.look:
-        line = gates.midline_x(view, face.mouth[1] if face.mouth else y)
-        if line is None:
-            return None
-        return (line, y)
-    return (face.eye_mid, y)
+    return (marks["seatX"], marks["seatY"])
+
+
+def _wide_mouth(sprite: Sprite | None) -> bool:
+    """A closed line or a smile. An open cavity makes the long axis unreliable."""
+    if sprite is None or sprite.box is None:
+        return False
+    width = sprite.box[2] - sprite.box[0]
+    height = sprite.box[3] - sprite.box[1]
+    return width >= 2.0 * max(height, 1)
+
+
+def align_mouth(view: View) -> View | None:
+    """Turn every wide mouth so it stays perpendicular to the nose-chin line."""
+    marks = gates.face_landmarks(view)
+    if marks is None:
+        return None
+
+    def turned(sprite: Sprite) -> Sprite:
+        if not _wide_mouth(sprite):
+            return sprite
+        angle = gates.mouth_angle(sprite)
+        if angle is None:
+            return sprite
+        # mouth_angle is positive when the right side drops. PIL turns the other way.
+        turn = angle - marks["tilt"]
+        if abs(turn) <= 2:
+            return sprite
+        ink_x = (sprite.box[0] + sprite.box[2]) / 2
+        ink_y = (sprite.box[1] + sprite.box[3]) / 2
+        local_x = ink_x - sprite.x
+        local_y = ink_y - sprite.y
+        pad = max(sprite.image.width, sprite.image.height) + 4
+        canvas = Image.new("RGBA", (pad * 2, pad * 2), (0, 0, 0, 0))
+        canvas.paste(sprite.image, (round(pad - local_x), round(pad - local_y)), sprite.image)
+        image = canvas.rotate(turn, Image.Resampling.BICUBIC, expand=True)
+        return Sprite(image, round(ink_x - image.width / 2), round(ink_y - image.height / 2))
+
+    visemes = {name: turned(sprite) for name, sprite in view.visemes.items()}
+    # Ironic and thoughtful are drawn with a turn. Leave that expression.
+    expressions = {
+        name: sprite if name in {"ironic", "thoughtful"} else turned(sprite)
+        for name, sprite in view.expressions.items()
+    }
+    moved = any(visemes[name] is not view.visemes[name] for name in visemes) or any(
+        expressions[name] is not view.expressions[name] for name in expressions
+    )
+    if not moved:
+        return None
+    return changed(view, visemes=one_canvas(visemes), expressions=expressions)
 
 
 def seat_mouth(view: View) -> View | None:
-    """Move every mouth onto the seat of this view. Three-quarter follows the nose-to-chin line."""
+    """Move every mouth onto the nose-tip seat of this view."""
     face = view.face
     if face is None or face.mouth is None:
         return None
-    unit = face.height
     seat = _mouth_seat(view)
     if seat is None:
         return None
     want = seat
-    low, high = LIMITS.mouth_along
-    along = (face.mouth[1] - face.eye_line) / unit
-    dx, dy = round(want[0] - face.mouth[0]), 0 if low <= along <= high else round(want[1] - face.mouth[1])
+    dx, dy = round(want[0] - face.mouth[0]), round(want[1] - face.mouth[1])
     if not dx and not dy:
         return None
 
@@ -763,6 +792,7 @@ Repair = Callable[[View], "View | None"]
 REPAIRS: dict[str, tuple[tuple[str, Repair], ...]] = {
     "completeness": (("solid_ink", solid_ink), ("blank_sockets", blank_sockets), ("irises", irises), ("visemes", visemes), ("rests", rests), ("lids", lids), ("brows", brows)),
     "anchors": (("same_mouth_canvas", same_mouth_canvas), ("seat_mouth", seat_mouth)),
+    "mouth_anchor": (("align_mouth", align_mouth), ("seat_mouth", seat_mouth), ("same_mouth_canvas", same_mouth_canvas)),
     "mouth_inside": (("inside_face", inside_face), ("seat_mouth", seat_mouth), ("cap_mouth", cap_mouth)),
     "mouth_open": (("cap_mouth", cap_mouth),),
     "mouth_range": (("visemes", visemes), ("open_speech", open_speech)),
@@ -844,7 +874,7 @@ def repair(pack: Pack) -> tuple[Pack, dict[str, list[str]]]:
                 done.setdefault(check.view, []).append("match_tone")
     # Scaling can thin a drawn mouth or push it off the face. Draw and seat again at the final size.
     for name, view in list(views.items()):
-        for step_name, step in (("visemes", visemes), ("rests", rests), ("seat_mouth", seat_mouth), ("inside_face", inside_face), ("same_mouth_canvas", same_mouth_canvas)):
+        for step_name, step in (("visemes", visemes), ("rests", rests), ("align_mouth", align_mouth), ("seat_mouth", seat_mouth), ("inside_face", inside_face), ("same_mouth_canvas", same_mouth_canvas)):
             trial = step(view)
             if trial is None:
                 continue
