@@ -94,7 +94,8 @@ def test_newton_passes_after_offline_repair(tmp_path):
         if sibling.is_dir():
             shutil.copytree(sibling, copied.parent / f"{copied.name}_{suffix}")
     repaired = settle.settle(copied, tmp_path / "repaired", do_repair=True)
-    assert not repaired["ready"], repaired["failedGates"]
+    assert repaired["ready"], repaired["failed"]
+    assert (tmp_path / "repaired" / "matrix_sheet.png").is_file()
     named = tmp_path / "isaac_newton"
     shutil.copytree(NEWTON, named)
     for suffix in ("front", "profile"):
@@ -102,7 +103,7 @@ def test_newton_passes_after_offline_repair(tmp_path):
         if sibling.is_dir():
             shutil.copytree(sibling, named.parent / f"{named.name}_{suffix}")
     again = settle.settle(named, tmp_path / "named", do_repair=True)
-    assert again["repairs"] or not again["ready"]
+    assert again["ready"], again["failed"]
 
 
 @pytest.mark.skipif(not PLATE.is_dir(), reason="refused plate is not in this checkout")
@@ -206,6 +207,33 @@ def test_charge_rebuild_mirrors_right_mouths_and_stays_unready(tmp_path):
     assert "views_complete" in record["failedGates"]
     assert "side_mouths" in record["failedGates"]
     assert "body" in record["failedGates"]
+
+
+def test_profile_repair_redraws_thin_mouths_with_real_height(tmp_path):
+    from dataclasses import replace
+
+    from products.animind_core.matrix import pack, repair
+    from products.animind_core.matrix.pack import Sprite
+
+    pack_dir = _write_pack(tmp_path / "thin_profile", head=True, open_eye=True)
+    view = pack.load_view(pack_dir / "views" / "profile", "profile")
+    thin = Sprite(__import__("PIL").Image.new("RGBA", (40, 1), (80, 30, 30, 255)), 96, 172)
+    view = replace(view, visemes={**view.visemes, "X": thin, "A": thin}, expressions={**view.expressions, "neutral": thin, "smug_smile": thin})
+    drawn = repair.visemes(view)
+    assert drawn is not None
+    filled = repair.rests(drawn)
+    assert filled is not None
+    face = filled.face
+    assert face is not None
+    for name in ("X", "A"):
+        sprite = filled.mouth(name)
+        assert sprite is not None and sprite.box is not None
+        assert (sprite.box[3] - sprite.box[1]) / face.height >= contract.LIMITS.mouth_min_height
+    for name in ("neutral", "smug_smile", "thoughtful"):
+        sprite = filled.expressions.get(name)
+        assert sprite is not None and sprite.box is not None
+        assert (sprite.box[3] - sprite.box[1]) >= 2
+        assert (sprite.box[3] - sprite.box[1]) / face.height >= contract.LIMITS.mouth_min_height
 
 
 def test_rests_do_not_copy_a_thin_mouth(tmp_path):

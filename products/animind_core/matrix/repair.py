@@ -159,12 +159,50 @@ def _thin_mouth(view: View, sprite: Sprite | None) -> bool:
     return bool(face and height < 0.03 * face.height)
 
 
+def _solid(image: Image.Image) -> Image.Image:
+    """The drawn set can peak below the ink threshold. Raise it so the stroke counts."""
+    alpha = image.getchannel("A")
+    peak = alpha.getextrema()[1]
+    if peak < 12 or peak >= 250:
+        return image
+    solid = image.copy()
+    solid.putalpha(alpha.point(lambda a, gain=255 / peak: min(255, int(a * gain))))
+    return solid
+
+
+def _ink_box(image: Image.Image) -> tuple[int, int, int, int] | None:
+    return image.getchannel("A").point(lambda a: 255 if a >= 128 else 0).getbbox()
+
+
+def _lift(image: Image.Image, min_h: int) -> Image.Image:
+    """A closed drawn mouth still has to clear the height gate after a later scale."""
+    image = _solid(image)
+    box = _ink_box(image)
+    if box is None or box[3] - box[1] >= min_h:
+        return image
+    # Nearest keeps the stroke solid. A soft resize can stay under the ink threshold.
+    target = min_h
+    for _ in range(8):
+        part = image.crop(box)
+        grown = part.resize((max(1, part.width), target), Image.Resampling.NEAREST)
+        canvas = Image.new("RGBA", (max(image.width, grown.width + 2), max(image.height, target + 2)), (0, 0, 0, 0))
+        canvas.paste(grown, ((canvas.width - grown.width) // 2, (canvas.height - target) // 2), grown)
+        image = _solid(canvas)
+        box = _ink_box(image)
+        if box is not None and box[3] - box[1] >= min_h:
+            return image
+        target += 1
+    return image
+
+
 def rests(view: View) -> View | None:
-    """Expression mouths the pack does not have, from the visemes it does."""
+    """Expression mouths the pack does not have, or that are only a line, from the visemes it does."""
     made = {}
     for name, (code, kx, ky, turn, flip) in _RESTS.items():
         source = view.visemes.get(code)
-        if (view.expressions.get(name) is None or not view.expressions[name].drawn) and not _thin_mouth(view, source):
+        have = view.expressions.get(name)
+        missing = have is None or not have.drawn or _thin_mouth(view, have)
+        if missing and not _thin_mouth(view, source):
             made[name] = _scaled(source, kx, ky, turn, flip)
     return changed(view, expressions=made) if made else None
 
@@ -186,7 +224,11 @@ def visemes(view: View) -> View | None:
     colours = {"outline": (*_ink(view), 255), "cavity": (30, 14, 16, 255), "teeth": (246, 242, 236, 255), "tongue": (178, 80, 84, 255)}
     caps = {code: 0.9 * LIMITS.mouth_open[code] * unit for code in contract.VISEMES}
     drawn = mouthset.draw_set(0.28 * unit, colours, squeeze=0.86 if view.look else 1.0, open_cap=caps)
-    made = {code: Sprite(drawn[code], round(centre[0] - drawn[code].width / 2), round(centre[1] - drawn[code].height / 2)) for code in gone}
+    floor = max(LIMITS.mouth_min_px + 2, int(round(0.036 * unit)))
+    made = {}
+    for code in gone:
+        image = _lift(drawn[code], floor if code in "XA" else LIMITS.mouth_min_px)
+        made[code] = Sprite(image, round(centre[0] - image.width / 2), round(centre[1] - image.height / 2))
     return changed(view, visemes=one_canvas({**{k: v for k, v in view.visemes.items() if v.drawn}, **made}))
 
 
@@ -446,7 +488,8 @@ def inside_face(view: View) -> View | None:
         if not sprite.drawn or sprite.box is None:
             return sprite
         drawn = sprite.mask(view.size)
-        if float((drawn & ~solid).sum()) / max(1, int(drawn.sum())) <= (0.35 if view.name == "profile" else LIMITS.mouth_outside):
+        # Stay inside the profile gate (0.35), with a margin so a later scale does not cross it.
+        if float((drawn & ~solid).sum()) / max(1, int(drawn.sum())) <= (0.33 if view.name == "profile" else LIMITS.mouth_outside):
             return sprite
         best, best_out = sprite, 1.0
         for step in range(-40, 41):
@@ -758,6 +801,14 @@ def repair(pack: Pack) -> tuple[Pack, dict[str, list[str]]]:
             for check in off:
                 views[check.view] = match_tone(views[check.view], tones["front"]) or views[check.view]
                 done.setdefault(check.view, []).append("match_tone")
+    # Scaling can thin a drawn mouth or push it off the face. Draw and seat again at the final size.
+    for name, view in list(views.items()):
+        for step_name, step in (("visemes", visemes), ("rests", rests), ("inside_face", inside_face), ("same_mouth_canvas", same_mouth_canvas)):
+            trial = step(view)
+            if trial is None:
+                continue
+            views[name] = view = trial
+            done.setdefault(name, []).append(step_name)
     return Pack(pack.folder, pack.name, pack.eyes_track, views, "core"), done
 
 
