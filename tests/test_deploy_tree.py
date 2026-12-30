@@ -89,7 +89,8 @@ def test_workflow_changes_only_the_paths_the_vm_reads() -> None:
     assert "Dockerfile" not in validate
     assert "docker-compose" not in validate
     assert "deploy/" not in validate
-    assert validate.count("bash .github/scripts/install-ffmpeg.sh") == 2
+    # The two test jobs, and the spend ledger job that renders an Animind episode.
+    assert validate.count("bash .github/scripts/install-ffmpeg.sh") == 3
     installer = _ROOT / ".github" / "scripts" / "install-ffmpeg.sh"
     assert installer.is_file()
     assert not installer.is_symlink()
