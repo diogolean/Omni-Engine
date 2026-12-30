@@ -275,7 +275,6 @@ def test_three_quarter_mouth_must_shift_toward_the_look(tmp_path):
 
 
 def test_mirrored_heads_reject_identical_side_mouths(tmp_path):
-    import json
     import shutil
 
     from PIL import Image
