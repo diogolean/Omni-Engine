@@ -1,13 +1,27 @@
-"""Einstein on the product path: a cached plate when it is valid, else the bust."""
+"""Einstein on the product path: a complete cached plate, or an error. Never a drawn bust."""
 import json
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
+from fastapi import HTTPException
 from PIL import Image
 
-from products.animind_core import approval, avatar, characters, qa, render, rig, settings
+from products.animind_core import (
+    approval,
+    avatar,
+    brow_draw,
+    characters,
+    mouth_anchor,
+    mouthset,
+    objects,
+    qa,
+    render,
+    rig,
+    settings,
+)
 
 _PAID = (
     "GEMINI_API_KEY",
@@ -44,6 +58,21 @@ def _refuse_image(monkeypatch) -> None:
     )
 
 
+def make_plate(folder: Path) -> Path:
+    """A complete synthetic cut, standing in for the private photographed plate."""
+    approval.build_einstein(folder)
+    shutil.copy2(folder / "character.png", folder / "source_front.png")
+    mouthset.repair_filled_rests(folder)
+    mouth_anchor.clear_painted_smiles(folder)
+    brow_draw.repair_orientation(folder)
+    qa.finalize(folder, 0.0, {})
+    return folder
+
+
+def _install_plate(data: Path) -> Path:
+    return make_plate(data / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID)
+
+
 def _einstein(base: str = "http://test") -> dict:
     return characters.create_character(
         {
@@ -55,37 +84,77 @@ def _einstein(base: str = "http://test") -> dict:
     )
 
 
-def test_build_rig_paints_einstein_when_gemini_is_off(tmp_path, monkeypatch):
+def _assert_names_the_plate_and_paths(error: HTTPException, data: Path) -> None:
+    assert error.status_code == 503
+    assert error.detail.startswith("einstein_plate_missing:")
+    assert str(data / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID) in error.detail
+
+
+def test_without_the_plate_build_rig_fails_and_draws_nothing(tmp_path, monkeypatch):
     _offline(monkeypatch, tmp_path)
     _refuse_image(monkeypatch)
     skin = tmp_path / "skin"
-    built = rig.build_rig("Albert Einstein", skin, lambda path: path.name)
-    assert built["generator"] == "procedural"
-    assert built["model"] == "portrait-einstein"
-    assert built["qa"]["costUsd"] == 0.0
-    assert built["qa"]["score"] == 100
-    assert set(built["views"]) == {"front", "left", "right"}
-    from products.animind_core import mouthset
-    front = skin / "views" / "front"
-    rest = Image.open(next((front / "mouths").glob("*X*"))).convert("RGBA")
-    happy = Image.open(front / "expressions" / "expression_happy.png").convert("RGBA")
-    assert not mouthset.filled_dark_oval(rest)
-    assert not mouthset.filled_dark_oval(happy)
-    gates = qa.run(skin)
-    for key in ("mouthAnchor", "landmarks", "mouthOpen", "skin", "brow_arch"):
-        assert gates[key]["pass"], gates[key]
-    assert gates["brow_arch"]["value"] != "inverse"
-    assert rig.EINSTEIN_PLATE_ID in built["note"]
-    assert any(row["path"].endswith(rig.EINSTEIN_PLATE_ID) for row in built["plateSearch"])
-    assert not any(row["ready"] for row in built["plateSearch"])
+    with pytest.raises(rig.EinsteinPlateMissing) as caught:
+        rig.build_rig("Albert Einstein", skin, lambda path: path.name)
+    _assert_names_the_plate_and_paths(caught.value, tmp_path)
+    assert not skin.exists()
 
 
-def test_product_character_renders_the_bust(tmp_path, monkeypatch):
-    """POST /v1/characters offline uses the bust, and the render loader reads it."""
+def test_without_the_plate_no_character_is_saved(tmp_path, monkeypatch):
     _offline(monkeypatch, tmp_path)
     _refuse_image(monkeypatch)
+    with pytest.raises(rig.EinsteinPlateMissing) as caught:
+        _einstein()
+    _assert_names_the_plate_and_paths(caught.value, tmp_path)
+    assert list(characters.puppets_dir().glob("*/character.json")) == []
+
+
+def test_an_incomplete_plate_is_refused(tmp_path, monkeypatch):
+    _offline(monkeypatch, tmp_path)
+    plate = _install_plate(tmp_path)
+    (plate / "views" / "left" / "view.json").unlink()
+    with pytest.raises(rig.EinsteinPlateMissing):
+        _einstein()
+
+
+def test_a_drawn_rig_is_never_a_ready_character(tmp_path, monkeypatch):
+    _offline(monkeypatch, tmp_path)
+    monkeypatch.setattr(rig, "build_einstein_product", lambda *_a, **_k: {"generator": "procedural", "plateSearch": []})
+    with pytest.raises(rig.EinsteinPlateMissing):
+        _einstein()
+    assert list(characters.puppets_dir().glob("*/character.json")) == []
+
+
+def test_an_empty_instance_restores_the_plate_from_blob(tmp_path, monkeypatch):
+    """The shipped archive is enough: a new serverless disk has no plate folder."""
+    _offline(monkeypatch, tmp_path)
+    stored: dict[str, bytes] = {}
+
+    class Store:
+        def put(self, name, body, _content_type):
+            stored[name] = body
+
+        def get(self, name):
+            return stored.get(name)
+
+    monkeypatch.setattr(objects, "configured", lambda: True)
+    monkeypatch.setattr(objects, "store", Store)
+    plate = _install_plate(tmp_path)
+    (plate / "character.json").write_text(json.dumps({"id": rig.EINSTEIN_PLATE_ID}), encoding="utf-8")
+    objects.push_character(plate)
+    assert list(stored) == [f"animind-core/assets/puppets/{rig.EINSTEIN_PLATE_ID}.tar"]
+    shutil.rmtree(plate)
+    found, _report = rig.locate_einstein_plate()
+    assert found == plate
+
+
+def test_product_character_renders_the_plate(tmp_path, monkeypatch):
+    """POST /v1/characters copies the plate, and the render loader reads it."""
+    _offline(monkeypatch, tmp_path)
+    _install_plate(tmp_path)
+    _refuse_image(monkeypatch)
     built = _einstein()
-    assert built["generator"] == "procedural"
+    assert built["generator"] == "cached-plate"
     assert built["status"] == "ready"
     assert "arte mock" not in (built.get("generatorNote") or "")
     assert rig.EINSTEIN_PLATE_ID in (built.get("generatorNote") or "")
@@ -116,6 +185,7 @@ def test_product_character_renders_the_bust(tmp_path, monkeypatch):
 def test_rerig_of_the_product_bust_does_not_create_puppet(tmp_path, monkeypatch):
     _offline(monkeypatch, tmp_path)
     _refuse_image(monkeypatch)
+    _install_plate(tmp_path)
     built = _einstein()
     skin = characters.puppets_dir() / built["id"]
     again = avatar.rerig_from_plate(
@@ -134,6 +204,7 @@ def test_rerig_no_edit_survives_a_viseme_canvas_mismatch(tmp_path, monkeypatch):
     """``--no-edit`` finalizes the saved cut. It does not call create_puppet or the scale reject."""
     _offline(monkeypatch, tmp_path)
     _refuse_image(monkeypatch)
+    _install_plate(tmp_path)
     built = _einstein()
     skin = characters.puppets_dir() / built["id"]
     # The product copy of the photographed plate, not the procedural bust.
@@ -177,7 +248,7 @@ def test_an_older_three_quarter_plate_is_reused_without_create_puppet(tmp_path, 
     _offline(monkeypatch, tmp_path)
     _refuse_image(monkeypatch)
     plate = tmp_path / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID
-    rig.build_einstein_product(plate, lambda path: path.name)
+    make_plate(plate)
     plate_file = rig._plate_file(plate)
     assert plate_file is not None
     front_path = plate / "views" / "front" / "view.json"
@@ -224,7 +295,7 @@ def test_a_valid_cached_plate_is_copied_and_not_repainted(tmp_path, monkeypatch)
     _offline(monkeypatch, tmp_path)
     _refuse_image(monkeypatch)
     plate = tmp_path / "assets" / "puppets" / rig.EINSTEIN_PLATE_ID
-    rig.build_einstein_product(plate, lambda path: path.name)
+    make_plate(plate)
     marker = plate / "views" / "front" / "kept.txt"
     marker.write_text("photographed", encoding="utf-8")
     found, report = rig.locate_einstein_plate()
@@ -260,7 +331,7 @@ def test_build_rig_still_asks_gemini_when_a_key_is_configured(tmp_path, monkeypa
         rig.build_rig("Albert Einstein", tmp_path / "paid", lambda path: path.name)
 
 
-def test_a_dead_gemini_key_still_paints_einstein(tmp_path, monkeypatch):
+def test_a_dead_gemini_key_does_not_draw_einstein(tmp_path, monkeypatch):
     _offline(monkeypatch, tmp_path)
     monkeypatch.setenv("GEMINI_API_KEY", "fake")
     monkeypatch.setattr(settings, "gemini_available", lambda: True)
@@ -269,13 +340,10 @@ def test_a_dead_gemini_key_still_paints_einstein(tmp_path, monkeypatch):
         raise RuntimeError("402 RESOURCE_EXHAUSTED. Your prepayment credits are depleted.")
 
     monkeypatch.setattr(rig, "build_rig", boom)
-    built = _einstein()
-    assert built["generator"] == "procedural"
-    assert built["qa"]["costUsd"] == 0.0
-    assert "402" in (built.get("generatorNote") or "")
-    assert rig.EINSTEIN_PLATE_ID in (built.get("generatorNote") or "")
-    skin = characters.puppets_dir() / built["id"]
-    assert qa.run(skin)["skin"]["pass"] is True
+    with pytest.raises(rig.EinsteinPlateMissing) as caught:
+        _einstein()
+    _assert_names_the_plate_and_paths(caught.value, tmp_path)
+    assert list(characters.puppets_dir().glob("*/character.json")) == []
 
 
 def test_is_einstein_matches_the_persona_not_every_albert():

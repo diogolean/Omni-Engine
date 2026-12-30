@@ -38,6 +38,28 @@ own disk. `ANIMIND_SERVERLESS=1` (set in the image) changes three things:
   open while it renders. `GET /v1/jobs/{id}` offers a job again if no worker
   took it, and reports `failed` when the worker ran out of time.
 
+## Einstein needs his photographed plate
+
+CORE never draws a stand-in for Albert Einstein. When it has to use the plate
+`albert_einstein_ca8386e2` and cannot find a complete one, the request fails
+with 503 `einstein_plate_missing` and the folders it searched.
+
+The plate is private, so it is not in this repository or in the image. An
+instance restores it from Blob. Upload it once, from a machine that has the
+folder `<data>/assets/puppets/albert_einstein_ca8386e2` (with `character.json`,
+`rig.json`, a plate image, and the `front`, `left` and `right` views):
+
+```bash
+ANIMIND_SERVERLESS=1 ANIMIND_DATA_DIR=<data> BLOB_READ_WRITE_TOKEN=<core store token> python -c "
+from products.animind_core import objects, rig, settings
+plate = settings.data_dir() / 'assets' / 'puppets' / rig.EINSTEIN_PLATE_ID
+assert (plate / 'character.json').is_file() and rig._einstein_views_ready(plate), 'incomplete plate'
+objects.push_character(plate)"
+```
+
+Then `GET /v1/files/assets/puppets/albert_einstein_ca8386e2/character.json`
+answers 200. Files under `assets/puppets` are readable by anyone who knows the URL.
+
 ## Setup
 
 1. In the Vercel team, create a project from this repository. Keep the root
