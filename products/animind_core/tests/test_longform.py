@@ -427,6 +427,43 @@ def test_a_plan_that_broke_off_does_not_pay_for_its_outline_again(monkeypatch, t
     assert all("(attempt 2)" in prompt for prompt in writer.prompts), "the ledger refuses a repeated prompt"
 
 
+def test_a_voice_that_is_down_is_replaced_once_for_the_whole_episode(monkeypatch, tmp_path):
+    class NoAudioReceived(Exception):
+        pass
+
+    def speak(text, pick, *args):
+        if pick["voice"] == first:
+            raise NoAudioReceived
+        return _speak(text, pick, *args)
+
+    first = longform.casting.cast(CAST, "en-US")[0]["voice"]
+    monkeypatch.setattr(render, "_voice_line", speak)
+    monkeypatch.setenv("ANIMIND_DATA_DIR", str(tmp_path))
+    request = {"character": CAST[0], "topic": "relativity", "language": "en-US", "script": SCRIPT, "scenario": None,
+               "voices": None}
+    plan = longform.write_plan(request, 1, {}, lambda *_args: None, tmp_path)
+    assert plan["voice"]["voice"] != first and "is not answering" in plan["warnings"][0]
+
+
+def test_every_camera_intent_keeps_the_head_in_the_frame(monkeypatch):
+    kept = []
+    monkeypatch.setattr(scene.Scene, "_keep_head_in_frame", lambda self, shot, speaker: kept.append(shot.kind) or shot)
+    lines = [{"text": "Time bends.", "speaker": 0, "kind": "paraphrase", "startMs": 500 + 2000 * i,
+              "endMs": 2000 + 2000 * i, "view": "front"} for i in range(5)]
+    zooms = {}
+    for camera in longform.CAMERAS:
+        film = longform._ChapterScene(
+            camera=camera, card=False, template="solo", scenario="studio", rigs=[None], script=lines,
+            envelope=np.zeros(1100), env_fps=100, duration_s=11.0, disclaimer="", names=["Ada"], lang="en-US",
+        )
+        kept.clear()
+        zooms[camera] = [film.shot_for(0, i).zoom for i in range(4)]
+        assert len(kept) >= 4
+    assert min(zooms["close"]) > max(zooms["steady"])
+    assert zooms["build"] == sorted(zooms["build"]) and zooms["build"][0] < zooms["build"][-1]
+    assert zooms["wide"][0] == 1.0 and zooms["wide"][1] > 1.0
+
+
 # ---------------------------------------------------------------- the real chapter render
 
 @needs_ffmpeg
@@ -443,7 +480,7 @@ def test_real_chapters_keep_one_voice_and_cut_without_a_fade(host, monkeypatch):
     monkeypatch.setattr(render, "_voice_line", speak)
     monkeypatch.setattr(longform, "chapter_seconds", lambda: 4.0)
     character = host.post("/v1/characters", headers=OWN, json={
-        "name": "Albert Einstein", "source": {"kind": "prompt", "prompt": "Einstein bust"},
+        "name": "Ada Lovelace", "source": {"kind": "prompt", "prompt": "Ada bust"},
     }).json()
     episode = host.start(characters=[character], music="calm", script=(
         "Is a moving clock slow? I say it is slow for you. Now ride with it. The clock looks perfectly normal."
@@ -451,7 +488,9 @@ def test_real_chapters_keep_one_voice_and_cut_without_a_fade(host, monkeypatch):
     done = host.drain(episode)
     assert done["status"] == "done", done
     assert len(done["chapters"]) == 2 and len({(c["scenario"], c["camera"]) for c in done["chapters"]}) == 2
-    assert len(set(voices)) == 1 and voices[0][3:] == (float("inf"), 0), "no line is sped up"
+    # The first two takes only test the voice and its pace.
+    assert len({voice[:3] for voice in voices}) == 1
+    assert {voice[3:] for voice in voices[1:]} == {(float("inf"), 0)}, "no line is sped up"
 
     folder = render.settings.data_dir() / owner.job_rel(ME, episode)
     clips = [folder / c["videoUrl"].rsplit("/", 2)[1] / "preview.mp4" for c in done["chapters"]]

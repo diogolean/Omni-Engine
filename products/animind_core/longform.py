@@ -576,8 +576,13 @@ def write_plan(request: dict[str, Any], attempt: int, kept: dict[str, Any],
     ``kept`` is what an earlier attempt already paid for. ``keep`` stores each answer as it arrives.
     """
     lang, name = request["language"], personas.persona_name(str(request["character"].get("name") or ""))
-    voice = kept.get("voice") or casting.cast([request["character"]], lang, request["voices"])[0]
-    warnings: list[str] = []
+    voice, warnings = kept.get("voice"), list(kept.get("voiceNotes") or [])
+    if voice is None:
+        # A voice that is down is replaced here, before anything is spoken. After this the episode keeps it.
+        cast = casting.cast([request["character"]], lang, request["voices"])
+        _words_per_s, warnings = render._probe_voices(cast, lang, work, set())
+        voice = cast[0]
+        kept = {**kept, "voice": voice, "voiceNotes": warnings}
     if request["script"]:
         pace = _pace(request["script"], voice, work)
         spoken = split_script(request["script"], chapter_seconds(), pace)
@@ -586,7 +591,8 @@ def write_plan(request: dict[str, Any], attempt: int, kept: dict[str, Any],
         chapters = [{"title": "", "lines": [{"text": text} for text in lines]} for lines in spoken]
     else:
         seconds = request["duration"]
-        chapters, warnings = _write_script(request, name, voice, attempt, kept, keep, work)
+        chapters, short = _write_script(request, name, voice, attempt, kept, keep, work)
+        warnings = [*warnings, *short]
     count = len(chapters)
     for index, chapter in enumerate(chapters):
         place, camera = _direction(index, count)
@@ -616,7 +622,7 @@ def _write_script(request: dict[str, Any], name: str, voice: dict[str, Any], att
     lang = languages.profile(request["language"]).script
     count = max(2, math.ceil(request["duration"] / chapter_seconds()))
     again = f"\n(attempt {attempt})" if attempt > 1 else ""  # the ledger refuses to pay twice for one prompt
-    state = {"voice": voice, "outline": kept.get("outline"), "written": dict(kept.get("written") or {}),
+    state = {"voice": voice, "voiceNotes": kept.get("voiceNotes") or [], "outline": kept.get("outline"), "written": dict(kept.get("written") or {}),
              "reservedCents": kept.get("reservedCents", 0)}
     frame = current()
     if frame is not None:
@@ -795,13 +801,13 @@ class _ChapterScene(scene.Scene):
         if self.intent == "wide":
             return shot if self.vertical or i % 2 else scene.Shot(scene.W / 2, scene.H * 0.5, 1.0, "wide")
         near = self._mouth_above_captions(self._shot_for(speaker, i, True, False), speaker)
-        if self.intent == "close":
-            return near
-        u = i / max(1, len(self.script) - 1)  # build: from the usual framing into the close-up
-        return scene.Shot(
-            shot.cx + (near.cx - shot.cx) * u, shot.cy + (near.cy - shot.cy) * u,
-            shot.zoom + (near.zoom - shot.zoom) * u, near.kind if u > 0.5 else shot.kind,
-        )
+        if self.intent == "build":  # from the usual framing into the close-up, line by line
+            u = i / max(1, len(self.script) - 1)
+            near = scene.Shot(
+                shot.cx + (near.cx - shot.cx) * u, shot.cy + (near.cy - shot.cy) * u,
+                shot.zoom + (near.zoom - shot.zoom) * u, near.kind if u > 0.5 else shot.kind,
+            )
+        return self._keep_head_in_frame(near, speaker)
 
 
 def render_chapter(request: dict[str, Any], plan: dict[str, Any], index: int, owner_id: str, work: Path,
@@ -919,8 +925,11 @@ def render_chapter(request: dict[str, Any], plan: dict[str, Any], index: int, ow
 
 
 def _voice(text: str, pick: dict[str, Any], mp3: Path, clip: Path) -> tuple[np.ndarray, str]:
-    """One line at the voice's own pace. An episode makes some 200 of these calls, so a dropped one is repeated."""
-    for wait in (1.0, 3.0, None):
+    """One line at the voice's own pace. An episode makes some 200 of these calls, so a dropped one is repeated.
+
+    A voice that stays down fails the chapter. A stand-in would change the speaker's voice halfway.
+    """
+    for wait in (2.0, 8.0, None):
         try:
             return render._voice_line(text, pick, mp3, clip, math.inf)
         except SpendDenied:
