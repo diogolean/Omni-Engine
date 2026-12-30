@@ -1,4 +1,4 @@
-"""Contact sheet of the web matrix. A missing or failed cell is drawn in red."""
+"""Contact sheet of ``animind.matrix.v1``. A missing or failed cell is drawn in red."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -56,7 +56,7 @@ def _failed(checks: list[Check], view: str, column: dict[str, str]) -> bool:
 
 
 def build(pack: Pack, checks: list[Check], path: Path) -> Path:
-    """One row per matrix view, one column per web matrix column."""
+    """One row per matrix view, one column per contract column."""
     columns = contract.columns()
     rows = [name for name in contract.VIEWS if name in pack.views or name in contract.REQUIRED_VIEWS]
     width = LABEL + len(columns) * CELL

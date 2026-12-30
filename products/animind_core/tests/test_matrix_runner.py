@@ -1,4 +1,5 @@
-"""The matrix runner scores a folder and writes the web-shaped record. Packs stay outside git."""
+"""The matrix runner scores a folder and writes the record. Packs stay outside git."""
+import shutil
 from pathlib import Path
 
 import pytest
@@ -37,8 +38,16 @@ def test_validated_einstein_passes_as_filed(tmp_path):
 def test_newton_passes_after_offline_repair(tmp_path):
     filed = settle.settle(NEWTON, tmp_path / "filed", do_repair=False)
     assert not filed["ready"]
-    repaired = settle.settle(NEWTON, tmp_path / "repaired", do_repair=True)
+    copied = tmp_path / "newton_copy"
+    shutil.copytree(NEWTON, copied)
+    for suffix in ("front", "profile"):
+        sibling = NEWTON.parent / f"{NEWTON.name}_{suffix}"
+        if sibling.is_dir():
+            shutil.copytree(sibling, copied.parent / f"{copied.name}_{suffix}")
+    repaired = settle.settle(copied, tmp_path / "repaired", do_repair=True)
     assert repaired["ready"], repaired["failed"]
+    with pytest.raises(ValueError, match="approved art"):
+        settle.settle(NEWTON, tmp_path / "refused", do_repair=True)
 
 
 @pytest.mark.skipif(not PLATE.is_dir(), reason="refused plate is not in this checkout")
@@ -46,3 +55,86 @@ def test_refused_plate_is_not_a_front(tmp_path):
     record = settle.settle(PLATE, tmp_path, do_repair=False)
     assert not record["ready"]
     assert "true_front" in record["failedGates"]
+
+
+def _sprite(path: Path, box: tuple[int, int, int, int], colour: tuple[int, int, int, int]) -> dict:
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGBA", (box[2], box[3]), (0, 0, 0, 0))
+    ImageDraw.Draw(image).ellipse((0, 0, box[2] - 1, box[3] - 1), fill=colour)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path)
+    return {"url": path.name, "x": box[0], "y": box[1], "w": box[2], "h": box[3]}
+
+
+def _write_view(folder: Path, *, head: bool, open_eye: bool) -> None:
+    """A drawn bust. ``head`` and ``open_eye`` drop those parts for the incomplete pack."""
+    import json
+
+    folder.mkdir(parents=True, exist_ok=True)
+    layers = []
+    parts = {
+        "torso": ((40, 220, 160, 180), (70, 70, 80, 255)),
+        "neck": ((100, 200, 40, 40), (210, 170, 140, 255)),
+        "eyes_half": ((70, 108, 100, 16), (210, 170, 140, 255)),
+        "eyes_closed": ((70, 104, 100, 24), (210, 170, 140, 255)),
+        "brow_left": ((68, 88, 40, 10), (40, 30, 24, 255)),
+        "brow_right": ((132, 88, 40, 10), (40, 30, 24, 255)),
+    }
+    if head:
+        parts["head"] = ((50, 40, 140, 180), (214, 176, 146, 255))
+    if open_eye:
+        parts["eye_white"] = ((74, 108, 92, 22), (245, 245, 245, 255))
+        parts["eye_socket"] = ((74, 108, 92, 22), (255, 255, 255, 255))
+        parts["iris"] = ((86, 110, 18, 18), (90, 60, 40, 255))
+        parts["eyes"] = parts["eye_white"]
+    for name, (box, colour) in parts.items():
+        row = _sprite(folder / f"{name}.png", box, colour)
+        layers.append({"name": name, **row, "z": len(layers)})
+    visemes = {}
+    for code in contract.VISEMES:
+        height = 8 if code == "X" else 22
+        visemes[code] = {"name": f"mouth_{code}", **_sprite(folder / "mouths" / f"{code}.png", (96, 168, 48, height), (80, 30, 30, 255)), "z": 10}
+    expressions = {}
+    for name in contract.EXPRESSION_ORDER:
+        expressions[name] = {"name": f"expression_{name}", **_sprite(folder / "expressions" / f"{name}.png", (96, 168, 48, 10), (80, 30, 30, 255)), "z": 10}
+    (folder / "view.json").write_text(json.dumps({
+        "canvas": {"w": 240, "h": 400},
+        "layers": layers,
+        "visemes": visemes,
+        "expressions": expressions,
+        "mouthQA": {"irises": [[95, 119], [145, 119]], "mouthless": True},
+    }), encoding="utf-8")
+
+
+def _write_pack(root: Path, *, head: bool, open_eye: bool) -> Path:
+    for name in contract.REQUIRED_VIEWS:
+        _write_view(root / "views" / name, head=head, open_eye=open_eye)
+    return root
+
+
+def test_synthetic_pack_is_scored(tmp_path):
+    pack_dir = _write_pack(tmp_path / "synthetic", head=True, open_eye=True)
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    assert record["schema"] == contract.SCHEMA
+    assert record["checks"]
+    assert (tmp_path / "score" / "matrix_sheet.png").is_file()
+    assert "head" not in " ".join(item["note"] for item in record["failed"] if item["gate"] == "completeness")
+
+
+def test_incomplete_pack_reports_missing_head_and_open_eye(tmp_path):
+    pack_dir = _write_pack(tmp_path / "incomplete", head=False, open_eye=False)
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    assert not record["ready"]
+    notes = " ".join(item["note"] for item in record["failed"])
+    assert "head" in notes
+    assert "eye_white" in notes and "iris" in notes and "eye_socket" in notes
+    assert "completeness" in record["failedGates"]
+
+
+def test_missing_open_eye_fails_the_eyes_gate(tmp_path):
+    pack_dir = _write_pack(tmp_path / "no_open_eye", head=True, open_eye=False)
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    assert not record["ready"]
+    assert "eyes" in record["failedGates"]
+    assert any("no white, iris or socket" in item["note"] for item in record["failed"])

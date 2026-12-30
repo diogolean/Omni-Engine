@@ -15,7 +15,7 @@ from typing import Any
 SCHEMA = "animind.matrix.v1"
 VERSION = 1
 
-# On-disk factory names. The web matrix (animindly lib/character-matrix.ts) uses the row ids below.
+# On-disk factory names. Matrix row ids are the public names of those views.
 REQUIRED_VIEWS = ("front", "left", "right")
 OPTIONAL_VIEWS = ("profile",)
 VIEWS = REQUIRED_VIEWS + OPTIONAL_VIEWS
@@ -73,7 +73,7 @@ def _both(raise_: float, inner_drop: float) -> dict[str, Brow]:
     return {"left": Brow(raise_, inner_drop), "right": Brow(raise_, inner_drop)}
 
 
-# Emotion-sheet names. Same order as animindly ``EXPRESSION_ORDER``.
+# Emotion-sheet names, in the order every character uses.
 EXPRESSION_ORDER = (
     "neutral", "happy", "smug_smile", "ironic", "angry", "stressed_grimace", "sad", "surprised", "thoughtful",
 )
@@ -91,7 +91,7 @@ EXPRESSIONS: dict[str, Recipe] = {
     "thoughtful": Recipe(left=Brow(0.04, -4.0), right=Brow(0.005, 3.0), lid=0.18, gaze=(-0.25, -0.35), mouth="thoughtful", stroke="thoughtful"),
 }
 
-# Brow columns of the web matrix. ``raised_max`` is the contract limit; ``frown`` is the angry recipe.
+# Brow columns. ``raised_max`` is the contract limit; ``frown`` is the angry recipe.
 BROW_POSES: dict[str, Brow] = {
     "neutral": Brow(0.0, 0.0),
     "raised_max": Brow(0.08, -1.0),
@@ -125,7 +125,7 @@ def web_view(name: str) -> str:
 
 
 def columns() -> list[dict[str, str]]:
-    """The fixed columns of the web matrix: mouths, eyes, brows, emotion-sheet expressions."""
+    """The fixed columns: mouths, eyes, brows, emotion-sheet expressions."""
     return [
         *({"id": f"mouth:{name}", "group": "mouth", "label": name} for name in MATRIX_MOUTHS),
         *({"id": f"eyes:{name}", "group": "eyes", "label": name} for name in MATRIX_EYES),

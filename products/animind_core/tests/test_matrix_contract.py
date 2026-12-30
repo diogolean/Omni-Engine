@@ -1,4 +1,4 @@
-"""The puppet matrix contract matches the web character matrix field for field."""
+"""``animind.matrix.v1`` is the source of truth. Row and column ids stay stable for clients."""
 from products.animind_core.matrix import contract
 
 

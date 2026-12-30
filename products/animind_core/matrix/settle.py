@@ -7,6 +7,25 @@ from typing import Any
 
 from . import contract, gates, pack, repair, sheet
 
+# Approved art is scored as filed. A repair may write a new folder, never these packs.
+APPROVED_PACKS = frozenset({
+    "albert_einstein", "albert_einstein_front", "albert_einstein_profile",
+    "isaac_newton", "isaac_newton_front", "isaac_newton_profile",
+})
+
+
+def approved(folder: Path) -> bool:
+    folder = Path(folder)
+    return folder.name in APPROVED_PACKS or folder.parent.name in APPROVED_PACKS
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+    except ValueError:
+        return False
+    return True
+
 
 def _record(found: pack.Pack, checks: list[gates.Check], steps: dict[str, list[str]]) -> dict[str, Any]:
     failed = [check for check in checks if not check.passed]
@@ -46,6 +65,12 @@ def settle(
 ) -> dict[str, Any]:
     """Score ``folder``. With ``do_repair``, write the repaired pack under ``out`` and score that."""
     folder = Path(folder)
+    if do_repair and approved(folder):
+        raise ValueError(f"{folder.name}: approved art is scored as filed; a repair writes a new pack only")
+    if do_repair and write:
+        target = Path(out) if out is not None else folder
+        if _inside(target, folder):
+            raise ValueError("a repair writes a new folder, not the source pack")
     found = pack.load(folder, eyes_track=eyes_track)
     steps: dict[str, list[str]] = {}
     if do_repair:
@@ -73,8 +98,9 @@ def after_generation(skin: Path, *, validated: bool = False) -> dict[str, Any] |
     if not skin.is_dir():
         return None
     try:
-        if validated:
+        if validated or approved(skin):
             return settle(skin, do_repair=False, write=False)
+        # A new pack is repaired into skin/matrix. The generated views stay as the factory wrote them.
         return settle(skin, skin / "matrix", do_repair=True)
     except (FileNotFoundError, OSError, ValueError):
         return None

@@ -32,6 +32,8 @@ def main(argv: list[str] | None = None) -> int:
         record["paidNeeds"] = charge.paid_needs()
         (args.out / "matrix.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     else:
+        if args.repair and args.out is None:
+            parser.error("--repair needs --out, a new folder outside the source pack")
         record = settle.settle(Path(args.folder), args.out, do_repair=args.repair, eyes_track=track)
     json.dump({key: record[key] for key in ("name", "ready", "failedGates", "repairs") if key in record}, sys.stdout, indent=2)
     sys.stdout.write("\n")
