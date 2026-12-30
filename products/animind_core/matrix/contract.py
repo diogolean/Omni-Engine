@@ -16,8 +16,8 @@ SCHEMA = "animind.matrix.v1"
 VERSION = 1
 
 # On-disk factory names. Matrix row ids are the public names of those views.
-REQUIRED_VIEWS = ("front", "left", "right")
-OPTIONAL_VIEWS = ("profile",)
+REQUIRED_VIEWS = ("front", "left", "right", "profile")
+OPTIONAL_VIEWS = ()
 VIEWS = REQUIRED_VIEWS + OPTIONAL_VIEWS
 # Screen direction a view looks to. The mouth sits on that side of the face.
 LOOK = {"front": 0, "left": -1, "right": 1, "profile": -1}
@@ -188,7 +188,7 @@ class Limits:
 LIMITS = Limits()
 
 GATES = (
-    "completeness", "anchors", "mouth_inside", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
+    "completeness", "views_complete", "anchors", "mouth_inside", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
     "brows", "eyes", "true_front", "scale", "skin", "cutout",
 )
 

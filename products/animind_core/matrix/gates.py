@@ -609,8 +609,17 @@ def skin(pack: Pack) -> list[Check]:
 PER_VIEW = (completeness, anchors, mouth_inside, single_mouth, mouth_open, mouth_range, erased_mouth, brows, eyes, cutout)
 
 
+def views_complete(pack: Pack) -> Check:
+    """The 112-cell matrix needs front, both three-quarters and the profile."""
+    missing_views = [name for name in contract.REQUIRED_VIEWS if name not in pack.views]
+    return Check(
+        "views_complete", "pack", not missing_views, len(contract.REQUIRED_VIEWS) - len(missing_views),
+        len(contract.REQUIRED_VIEWS), "" if not missing_views else "missing " + ", ".join(missing_views),
+    )
+
+
 def run(pack: Pack) -> list[Check]:
-    checks: list[Check] = []
+    checks: list[Check] = [views_complete(pack)]
     for name in contract.REQUIRED_VIEWS:
         if name not in pack.views:
             checks.append(Check("completeness", name, False, None, None, "view missing"))

@@ -27,6 +27,11 @@ def test_script_emotions_resolve_to_the_emotion_sheet():
     assert contract.expression("sad").left.inner_drop < 0
 
 
+def test_profile_is_a_required_view():
+    assert "profile" in contract.REQUIRED_VIEWS
+    assert contract.document()["views"]["required"] == list(contract.REQUIRED_VIEWS)
+
+
 def test_document_exposes_the_web_columns():
     doc = contract.document()
     assert doc["schema"] == "animind.matrix.v1"

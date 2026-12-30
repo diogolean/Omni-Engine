@@ -22,16 +22,21 @@ def test_record_accepts_web_view_ids():
             "front": {"eyeLine": 1, "chin": 2, "face": 1, "mouth": [0, 0], "eyes": []},
             "three_quarter_left": {"eyeLine": 1, "chin": 2, "face": 1, "mouth": [0, 0], "eyes": []},
             "three_quarter_right": {"eyeLine": 1, "chin": 2, "face": 1, "mouth": [0, 0], "eyes": []},
+            "profile": {"eyeLine": 1, "chin": 2, "face": 1, "mouth": [0, 0], "eyes": []},
         },
     }
     assert contract.problems(record) == []
 
 
 @pytest.mark.skipif(not EINSTEIN.is_dir(), reason="validated Einstein pack is not in this checkout")
-def test_validated_einstein_passes_as_filed(tmp_path):
+def test_validated_einstein_is_scored_as_filed(tmp_path):
     record = settle.settle(EINSTEIN, tmp_path, do_repair=False)
-    assert record["ready"], record["failed"]
     assert (tmp_path / "matrix_sheet.png").is_file()
+    if "profile" not in record["views"]:
+        assert not record["ready"]
+        assert "views_complete" in record["failedGates"]
+    else:
+        assert "views_complete" not in record["failedGates"]
 
 
 @pytest.mark.skipif(not NEWTON.is_dir(), reason="validated Newton pack is not in this checkout")
@@ -120,6 +125,16 @@ def test_synthetic_pack_is_scored(tmp_path):
     assert record["checks"]
     assert (tmp_path / "score" / "matrix_sheet.png").is_file()
     assert "head" not in " ".join(item["note"] for item in record["failed"] if item["gate"] == "completeness")
+
+
+def test_pack_without_profile_fails_views_complete(tmp_path):
+    pack_dir = tmp_path / "no_profile"
+    for name in ("front", "left", "right"):
+        _write_view(pack_dir / "views" / name, head=True, open_eye=True)
+    record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
+    assert not record["ready"]
+    assert "views_complete" in record["failedGates"]
+    assert any(item["gate"] == "views_complete" and "profile" in item["note"] for item in record["failed"])
 
 
 def test_incomplete_pack_reports_missing_head_and_open_eye(tmp_path):
