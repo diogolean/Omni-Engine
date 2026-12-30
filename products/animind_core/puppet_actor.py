@@ -1,0 +1,659 @@
+"""One acting matrix for every filed puppet.
+
+The character page on the site composes a puppet from its files: one view, one lid
+state, one mouth, the iris moved inside its socket. ``ActorView.face`` composes the
+same picture from the same files, layer for layer. ``Performance`` decides from the
+script alone which view, gaze, lids, brows and head pose the puppet holds at ``t``.
+The voice only picks the mouth, so talking cannot move the head.
+
+A pack is read in either layout: the site's (``puppet.json`` + ``layers/<view>``) or
+this core's (``views/<view>/view.json``). ``front`` must be a real front. A pack whose
+front is a copy of its three-quarter view takes it from ``<id>_front`` beside it, and
+has no front when that is missing too.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from . import brow_draw, eye_control, eyes, look
+
+_LOG = logging.getLogger("animind_core.puppet_actor")
+
+VIEWS = ("front", "left", "right")
+_SITE_VIEW = {"front": "front", "left": "three-quarter", "right": "three-quarter-right"}
+BODY = ("body", "torso", "neck")
+_EYES = ("eyes", "eye_white", "iris", "eye_socket")
+_NEEDED = ("torso", "head", "eye_white", "iris", "eye_socket", "eyes_half", "eyes_closed")
+_PAD = 24  # canvas px around the head parts, so a posed brow is never cut by the crop
+_ALPHA = 32  # layer alpha that counts as drawn, as on the site
+GAZE_TRAVEL = (8, 4)
+
+TURN_S = 0.42  # one turn, half before the view changes and half after
+LEAD_S = 0.34  # the eyes leave first
+SHUT_S, LID_S = 0.055, 0.13  # a turn is made on a blink
+EASE_S = 0.35  # brows, from one line's mood to the next
+MAX_RAISE = 0.34  # of the brow's own height
+BROW_CLEAR = 2  # canvas px kept between a brow and the eye opening
+SILENT_S = 0.6  # a shorter pause keeps the rest mouth, so a smile does not flash between sentences
+
+# (raise, inner end down in degrees) for the viewer's left and right brow.
+BROWS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
+    "neutral": ((0.0, 0.0), (0.0, 0.0)),
+    "happy": ((0.18, -2.0), (0.18, -2.0)),
+    "angry": ((-0.12, 9.0), (-0.12, 9.0)),
+    "evil": ((-0.12, 11.0), (-0.12, 11.0)),
+    "sad": ((0.12, -9.0), (0.12, -9.0)),
+    "surprised": ((MAX_RAISE, -1.0), (MAX_RAISE, -1.0)),
+    "thoughtful": ((0.26, -3.0), (-0.04, 3.0)),
+    "mocking": ((-0.05, 4.0), (0.30, -3.0)),
+    "perplexed": ((0.22, -5.0), (-0.06, 5.0)),
+}
+_EXPRESSION = {"evil": "angry", "mocking": "ironic", "perplexed": "thoughtful"}
+
+
+@dataclass(frozen=True)
+class Pose:
+    """Everything a puppet shows in one frame. ``turn`` is a shift of the features, in canvas px."""
+
+    view: str = "front"
+    lids: str = "open"
+    gaze: tuple[float, float] = (0.0, 0.0)
+    viseme: str = "X"
+    expression: str | None = None
+    brows: tuple[tuple[float, float], tuple[float, float]] = BROWS["neutral"]
+    rot: float = 0.0
+    dx: float = 0.0
+    dy: float = 0.0
+    breath: float = 0.0
+    turn: float = 0.0
+
+
+# ------------------------------------------------------------------ files
+
+
+def _read(path: Path) -> dict[str, Any] | None:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _filed(folder: Path, doc: dict[str, Any] | None) -> bool:
+    """A finished view: a head pivot, separable eyes, lids and every part on disk."""
+    if not doc or not doc.get("headPivot") or not (doc.get("eyeRig") or {}).get("irises"):
+        return False
+    names = {layer.get("name") for layer in doc.get("layers") or []}
+    parts = [*(doc.get("layers") or []), *(doc.get("visemes") or {}).values()]
+    return set(_NEEDED) <= names and "X" in (doc.get("visemes") or {}) and all(
+        (folder / str(part.get("url"))).is_file() for part in parts
+    )
+
+
+def _head_bytes(folder: Path) -> bytes:
+    return (folder / "head.png").read_bytes()
+
+
+def view_folders(skin: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
+    """``{view: (folder, document)}`` of a finished pack, or ``{}`` when it is not one."""
+    skin = Path(skin)
+    found: dict[str, tuple[Path, dict[str, Any]]] = {}
+    site = (_read(skin / "puppet.json") or {}).get("views") if (skin / "layers").is_dir() else None
+    for view in VIEWS:
+        if isinstance(site, dict):
+            folder, doc = skin / "layers" / _SITE_VIEW[view], site.get(_SITE_VIEW[view])
+        else:
+            folder = skin / "views" / view
+            doc = _read(folder / "view.json")
+        if _filed(folder, doc):
+            found[view] = (folder, doc)
+    if "left" not in found and "right" not in found:
+        return {}
+    if not _front_is_real(found):
+        found.pop("front", None)
+        folder = _front_beside(skin)
+        doc = _read(folder / "view.json") if folder else None
+        if folder and _filed(folder, doc) and _front_is_real({**found, "front": (folder, doc)}):
+            found["front"] = (folder, doc)
+        else:
+            _LOG.warning("%s has no real front: views/front is a copy of a side view", skin.name)
+    return found
+
+
+def _front_is_real(found: dict[str, tuple[Path, dict[str, Any]]]) -> bool:
+    if "front" not in found:
+        return False
+    head = _head_bytes(found["front"][0])
+    return all(head != _head_bytes(found[side][0]) for side in ("left", "right") if side in found)
+
+
+def _front_beside(skin: Path) -> Path | None:
+    from . import objects  # noqa: PLC0415
+
+    twin = skin.parent / f"{skin.name}_front"
+    if not (twin / "views").is_dir():
+        objects.restore(twin / "character.json")
+    folder = twin / "views" / "front"
+    return folder if folder.is_dir() else None
+
+
+# ------------------------------------------------------------------ one view
+
+
+def _premultiplied(image: Image.Image) -> np.ndarray:
+    """RGBA bytes with the colour scaled by alpha, so a resample cannot bleed hidden pixels."""
+    return cv2.cvtColor(np.asarray(image.convert("RGBA")), cv2.COLOR_RGBA2mRGBA)
+
+
+def _straight(arr: np.ndarray) -> Image.Image:
+    return Image.fromarray(cv2.cvtColor(arr, cv2.COLOR_mRGBA2RGBA), "RGBA")
+
+
+def _over(base: np.ndarray, top: np.ndarray) -> np.ndarray:
+    """``top`` over ``base``, both premultiplied. Only the rows ``top`` touches are blended."""
+    out = base.copy()
+    rows = np.flatnonzero(top[..., 3].any(axis=1))
+    if rows.size:
+        part = slice(int(rows[0]), int(rows[-1]) + 1)
+        rest = cv2.cvtColor(255 - top[part][..., 3], cv2.COLOR_GRAY2RGBA)
+        rest[..., 3] = rest[..., 0]
+        out[part] = cv2.add(top[part], cv2.multiply(base[part], rest, scale=1 / 255.0))
+    return out
+
+
+class ActorView:
+    """The layers of one view at canvas scale."""
+
+    def __init__(self, name: str, folder: Path, doc: dict[str, Any]) -> None:
+        self.name, self.folder = name, folder
+        self.canvas = (int(doc["canvas"]["w"]), int(doc["canvas"]["h"]))
+        self.pivot = (float(doc["headPivot"][0]), float(doc["headPivot"][1]))
+        irises = doc["eyeRig"]["irises"]
+        self.eye_y = sum(float(iris[1]) for iris in irises) / len(irises)
+        self.eye_x = sum(float(iris[0]) for iris in irises) / len(irises)
+
+        def part(layer: dict[str, Any]) -> tuple[Image.Image, tuple[int, int]]:
+            with Image.open(folder / str(layer["url"])) as image:
+                loaded = image.convert("RGBA")
+            size = (int(layer["w"]), int(layer["h"]))
+            return (loaded if loaded.size == size else loaded.resize(size, Image.LANCZOS)), (int(layer["x"]), int(layer["y"]))
+
+        self.parts = {str(layer["name"]): part(layer) for layer in doc["layers"]}
+        self.depth = {str(layer["name"]): float(layer["z"]) for layer in doc["layers"]}
+        self.mouths = {str(code): part(layer) for code, layer in doc["visemes"].items()}
+        self.expressions = {str(mood): part(layer) for mood, layer in (doc.get("expressions") or {}).items()}
+        self.mouth_depth = float(doc["visemes"]["X"]["z"])
+        self.split_brows = {"brow_left", "brow_right"} <= set(self.parts)
+        if self.split_brows and "brows" in self.parts:
+            # The site draws the pair under each single brow. Folding it in keeps that picture
+            # and leaves one brow a side to move.
+            pair, (px, py) = self.parts["brows"]
+            for side in ("brow_left", "brow_right"):
+                single, (x, y) = self.parts[side]
+                under = Image.new("RGBA", single.size, (0, 0, 0, 0))
+                under.paste(pair, (px - x, py - y))
+                under.alpha_composite(single)
+                self.parts[side] = (under, (x, y))
+
+        borne = [p for n, p in self.parts.items() if n not in BODY] + [*self.mouths.values(), *self.expressions.values()]
+        self.box = (
+            max(0, min(xy[0] for _i, xy in borne) - _PAD), max(0, min(xy[1] for _i, xy in borne) - _PAD),
+            min(self.canvas[0], max(xy[0] + i.width for i, xy in borne) + _PAD),
+            min(self.canvas[1], max(xy[1] + i.height for i, xy in borne) + _PAD),
+        )
+        head, (hx, hy) = self.parts["head"]
+        ink = head.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox() or (0, 0, *head.size)
+        self.head_ink = (hx + ink[0], hy + ink[1], hx + ink[2], hy + ink[3])
+        body = Image.new("RGBA", self.canvas, (0, 0, 0, 0))
+        for part_name in sorted((n for n in self.parts if n in BODY), key=self.depth.__getitem__):
+            image, xy = self.parts[part_name]
+            body.alpha_composite(image, xy)
+        self.body = _premultiplied(body)
+        torso, (tx, _ty) = self.parts["torso"]
+        self.body_x = (tx, tx + torso.width)
+        self._load_eyes()
+        self._brow_cache: dict[tuple[str, int, int], tuple[Image.Image, tuple[int, int]]] = {}
+        # Set by ``Actor``: one scale and place for all views, so a turn does not resize the head.
+        self.fit = (1.0, 0.0, 0.0)
+
+    # -------------------------------------------------------------- eyes
+    def _load_eyes(self) -> None:
+        socket, (sx, sy) = self.parts["eye_socket"]
+        plate, (px, py) = self.parts["eye_white"]
+        iris, (ix, iy) = self.parts["iris"]
+        self.socket_xy = (sx, sy)
+        self.socket_mask = np.asarray(socket.getchannel("A")) >= _ALPHA
+        self.travel = eye_control.fit_travel(socket, iris, ix - sx, iy - sy, GAZE_TRAVEL) or (0, 0)
+        height, width = self.socket_mask.shape
+        opening = np.asarray(socket).astype(np.float32)
+        opening[..., 3] = np.where(self.socket_mask, opening[..., 3], 0)
+        plate_arr = np.asarray(plate).astype(np.float32)
+        ys, xs = np.nonzero(self.socket_mask)
+        qx, qy = xs - (px - sx), ys - (py - sy)
+        inside = (qx >= 0) & (qy >= 0) & (qx < plate.width) & (qy < plate.height)
+        opening[ys[inside], xs[inside], :3] = plate_arr[qy[inside], qx[inside], :3]
+
+        disc = _iris_disc(np.asarray(iris))
+        # The iris painted on the sclera at rest is cleared, or a moved one leaves a second pupil behind.
+        rest = np.zeros((height, width), np.uint8)
+        _paste(rest, cv2.dilate(disc[..., 3], _disc_kernel(2)), ix - sx, iy - sy)
+        cover = np.where(rest >= _ALPHA, rest / 255.0, 0.0)[..., None]
+        fill = np.array(eye_control._sclera_color(np.asarray(plate)), np.float32)
+        opening[..., :3] = np.where(self.socket_mask[..., None], fill * cover + opening[..., :3] * (1 - cover), opening[..., :3])
+        self.opening = opening
+        # A padded copy, so an iris that starts outside the socket box still slides in.
+        self._eye_cache: dict[tuple[int, int], Image.Image] = {}
+        self._iris_wide = _premultiplied(
+            _padded(Image.fromarray(disc), (ix - sx, iy - sy), (width, height), 16)
+        ).astype(np.float32)
+
+    def eye_image(self, gaze: tuple[float, float]) -> Image.Image:
+        """Both eyes with the iris at ``gaze``, clipped to the openings. Sub-pixel, like the site."""
+        dx = max(-1.0, min(1.0, gaze[0])) * self.travel[0]
+        dy = max(-1.0, min(1.0, gaze[1])) * self.travel[1]
+        key = (round(dx * 8), round(dy * 8))
+        hit = self._eye_cache.get(key)
+        if hit is not None:
+            return hit
+        height, width = self.socket_mask.shape
+        moved = cv2.warpAffine(
+            self._iris_wide, np.array([[1, 0, key[0] / 8], [0, 1, key[1] / 8]], np.float32),
+            (self._iris_wide.shape[1], self._iris_wide.shape[0]), flags=cv2.INTER_LINEAR,
+        )[16:16 + height, 16:16 + width]
+        alpha = np.where((moved[..., 3:] >= _ALPHA) & self.socket_mask[..., None], moved[..., 3:] / 255.0, 0.0)
+        out = self.opening.copy()
+        colour = moved[..., :3] / np.maximum(moved[..., 3:] / 255.0, 1e-3)
+        out[..., :3] = colour * alpha + out[..., :3] * (1 - alpha)
+        image = Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8), "RGBA")
+        if len(self._eye_cache) > 512:
+            self._eye_cache.clear()
+        self._eye_cache[key] = image
+        return image
+
+    # -------------------------------------------------------------- brows
+    def brow_image(self, side: str, lift: float, angle: float) -> tuple[Image.Image, tuple[int, int]]:
+        """One brow and its place, raised by ``lift`` of its height and tilted.
+
+        It is moved whole. When the pose would touch the eye opening the brow goes up, never under the lid.
+        """
+        key = (side, round(lift * 200), round(angle * 10))
+        hit = self._brow_cache.get(key)
+        if hit is not None:
+            return hit
+        image, (x, y) = self.parts[side]
+        if not key[1] and not key[2]:
+            return image, (x, y)
+        pad = 2 * _PAD
+        room = _premultiplied(_padded(image, (0, 0), image.size, pad))
+        ys, xs = np.nonzero(np.asarray(image.getchannel("A")) > 128)
+        tall = int(ys.max() - ys.min() + 1)
+        turn = -angle if side == "brow_left" else angle
+        matrix = cv2.getRotationMatrix2D((pad + float(xs.mean()), pad + float(ys.mean())), turn, 1.0)
+        matrix[1, 2] -= min(MAX_RAISE, lift) * tall
+        size = (room.shape[1], room.shape[0])
+        at = (x - pad, y - pad)
+        posed = cv2.warpAffine(room, matrix, size, flags=cv2.INTER_LINEAR)
+        rest_gap = min(float(BROW_CLEAR), self.brow_gap(np.asarray(image.getchannel("A")), (x, y)))
+        short = math.ceil(rest_gap - self.brow_gap(posed[..., 3], at))
+        if short > 0:
+            matrix[1, 2] -= short
+            posed = cv2.warpAffine(room, matrix, size, flags=cv2.INTER_LINEAR)
+        if len(self._brow_cache) > 256:
+            self._brow_cache.clear()
+        self._brow_cache[key] = (_straight(posed), at)
+        return self._brow_cache[key]
+
+    def brow_gap(self, alpha: np.ndarray, at: tuple[int, int]) -> float:
+        """Rows between the lowest ink of a brow drawn at ``at`` and the eye opening under it.
+
+        Negative when they overlap, infinite when no opening is below.
+        """
+        height, width = self.socket_mask.shape
+        ink = np.zeros((alpha.shape[0], width), np.uint8)
+        _paste(ink, np.where(alpha > 96, 1, 0).astype(np.uint8), at[0] - self.socket_xy[0], 0)
+        both = ink.any(axis=0) & self.socket_mask.any(axis=0)
+        if not both.any():
+            return float("inf")
+        lowest = at[1] + ink.shape[0] - 1 - np.argmax(ink[::-1], axis=0)
+        top = self.socket_xy[1] + np.argmax(self.socket_mask, axis=0)
+        return float((top - lowest - 1)[both].min())
+
+    # -------------------------------------------------------------- picture
+    def mouth(self, pose: Pose) -> tuple[Image.Image, tuple[int, int]]:
+        if pose.expression and pose.expression in self.expressions:
+            return self.expressions[pose.expression]
+        return self.mouths.get(pose.viseme) or self.mouths["X"]
+
+    def face(self, pose: Pose) -> np.ndarray:
+        """The head and everything it carries, as filed, on the ``box`` crop. Premultiplied."""
+        x0, y0, x1, y1 = self.box
+        size = (x1 - x0, y1 - y0)
+        crop = Image.new("RGBA", size, (0, 0, 0, 0))
+
+        def put(target: Image.Image, image: Image.Image, xy: tuple[int, int]) -> None:
+            brow_draw.paste(target, image, (xy[0] - x0, xy[1] - y0))
+
+        order: list[tuple[float, str]] = []
+        for name, depth in self.depth.items():
+            if name in BODY or name in _EYES:
+                continue
+            if name in ("eyes_half", "eyes_closed") and pose.lids != name.removeprefix("eyes_"):
+                continue
+            if name == "brows" and self.split_brows:
+                continue
+            order.append((depth, name))
+        order.append((self.mouth_depth, "mouth"))
+        if pose.lids == "open":
+            order.append((self.depth["eye_socket"], "eye_socket"))
+        posed = any(any(brow) for brow in pose.brows)
+        for _depth, name in sorted(order):
+            if name == "mouth":
+                put(crop, *self.mouth(pose))
+            elif name == "eye_socket":
+                put(crop, self.eye_image(pose.gaze), self.socket_xy)
+            elif posed and name in ("brow_left", "brow_right"):
+                put(crop, *self.brow_image(name, *pose.brows[0 if name == "brow_left" else 1]))
+            else:
+                put(crop, *self.parts[name])
+        return _premultiplied(crop)
+
+
+def _paste(dest: np.ndarray, source: np.ndarray, x: int, y: int) -> None:
+    """Copy ``source`` onto ``dest`` at ``(x, y)``, dropping what falls outside."""
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(dest.shape[1], x + source.shape[1]), min(dest.shape[0], y + source.shape[0])
+    if x1 > x0 and y1 > y0:
+        dest[y0:y1, x0:x1] = source[y0 - y:y1 - y, x0 - x:x1 - x]
+
+
+def _padded(image: Image.Image, xy: tuple[int, int], size: tuple[int, int], pad: int) -> Image.Image:
+    out = Image.new("RGBA", (size[0] + 2 * pad, size[1] + 2 * pad), (0, 0, 0, 0))
+    out.paste(image, (xy[0] + pad, xy[1] + pad))
+    return out
+
+
+def _disc_kernel(radius: int) -> np.ndarray:
+    grid = np.arange(-radius, radius + 1)
+    return ((grid[:, None] ** 2 + grid[None, :] ** 2) <= radius * radius).astype(np.uint8)
+
+
+def _iris_disc(iris: np.ndarray) -> np.ndarray:
+    """Drop the dark rectangle baked around an iris. The brown ring keeps the flood off the pupil."""
+    out = iris.copy()
+    r, g, b, a = (iris[..., c].astype(np.int16) for c in range(4))
+    brown = (a > 200) & (r > 70) & (r < 210) & (g > 30) & (g < 150) & (b < 110) & (r > g + 15) & (r > b + 20)
+    dark = (a >= _ALPHA) & ~brown & (r + g + b < 70)
+    count, labels = cv2.connectedComponents(dark.astype(np.uint8), connectivity=4)
+    if count > 1:
+        rim = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))) - {0}
+        out[np.isin(labels, list(rim)), 3] = 0
+    return out
+
+
+# ------------------------------------------------------------------ the puppet
+
+
+class Actor:
+    """Every view of one puppet, brought to one eye line and one face size."""
+
+    def __init__(self, views: dict[str, ActorView]) -> None:
+        self.views = views
+        reach = {name: max(1.0, view.pivot[1] - view.eye_y) for name, view in views.items()}
+        mean = sum(reach.values()) / len(reach)
+        self.eye_y = sum(view.eye_y for view in views.values()) / len(views)
+        self.pivot_x = sum(view.pivot[0] for view in views.values()) / len(views)
+        self.face_h = mean
+        for name, view in views.items():
+            scale = mean / reach[name]
+            view.fit = (scale, self.pivot_x - view.pivot[0] * scale, self.eye_y - view.eye_y * scale)
+        first = next(iter(views.values()))
+        self.canvas = first.canvas
+
+    def look_x(self, view: str) -> float:
+        """How far the eyes sit from the neck: the yaw of a drawn head, in canvas px."""
+        drawn = self.views[view]
+        return (drawn.eye_x - drawn.pivot[0]) * drawn.fit[0]
+
+    def head_box(self, view: str) -> tuple[float, float, float, float]:
+        scale, ox, oy = self.views[view].fit
+        x0, y0, x1, y1 = self.views[view].head_ink
+        return (x0 * scale + ox, y0 * scale + oy, x1 * scale + ox, y1 * scale + oy)
+
+    def _matrices(self, view: ActorView, pose: Pose) -> tuple[np.ndarray, np.ndarray]:
+        """(body, head) canvas -> actor space. The neck rides the breathing chest, so nothing slides."""
+        scale, ox, oy = view.fit
+        fit = np.array([[scale, 0, ox], [0, scale, oy], [0, 0, 1]], np.float64)
+        floor = float(view.canvas[1])
+        lungs = np.array([[1, 0, 0], [0, 1 + pose.breath, -floor * pose.breath], [0, 0, 1]], np.float64)
+        px, py = view.pivot
+        turn = np.vstack([cv2.getRotationMatrix2D((px, py), -pose.rot, 1.0), [0, 0, 1]])
+        nod = np.array([[1, 0, pose.dx], [0, 1, pose.dy + (py - floor) * pose.breath], [0, 0, 1]], np.float64)
+        return fit @ lungs, fit @ nod @ turn
+
+    def draw(
+        self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
+    ) -> tuple[Image.Image, dict[str, Any]]:
+        """The puppet on a transparent ``size`` image: actor space times ``scale``, moved to ``origin``.
+
+        One resample from the art to the stage, at sub-pixel positions. Also returns where the
+        head and the mouth landed.
+        """
+        view = self.views[pose.view]
+        body_m, head_m = self._matrices(view, pose)
+        place = np.array([[scale, 0, origin[0]], [0, scale, origin[1]], [0, 0, 1]], np.float64)
+        x0, y0 = view.box[:2]
+        crop = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], np.float64)
+        face = view.face(pose)
+        if pose.turn:
+            grid = self._turn_grid(view, pose.turn, scale, origin, size)
+            body = _remap(view.body, body_m, grid)
+            head = _remap(face, head_m @ crop, grid)
+        else:
+            body = cv2.warpAffine(view.body, (place @ body_m)[:2], size, flags=cv2.INTER_LINEAR)
+            head = cv2.warpAffine(face, (place @ head_m @ crop)[:2], size, flags=cv2.INTER_LINEAR)
+        mouth, (mx, my) = view.mouth(pose)
+        ink = mouth.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox() or (0, 0, *mouth.size)
+        info = {
+            "head": _box(place @ head_m, view.head_ink),
+            "mouth": _box(place @ head_m, (mx + ink[0], my + ink[1], mx + ink[2], my + ink[3])),
+            "pivot": [round(float(v), 3) for v in (place @ head_m @ np.array([*view.pivot, 1.0]))[:2]],
+            "collar": [round(float(v), 3) for v in (place @ body_m @ np.array([*view.pivot, 1.0]))[:2]],
+        }
+        return _straight(_over(body, head)), info
+
+    def _turn_grid(
+        self, view: ActorView, turn: float, scale: float, origin: tuple[float, float], size: tuple[int, int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Actor-space sample points with the features slid toward the turn and the outline held."""
+        xs = (np.arange(size[0], dtype=np.float32) - origin[0]) / scale
+        ys = (np.arange(size[1], dtype=np.float32) - origin[1]) / scale
+        fit = view.fit
+        hx0, _y, hx1, _y1 = self.head_box(view.name)
+        bx0, bx1 = (v * fit[0] + fit[1] for v in view.body_x)
+
+        def bulge(a: float, b: float) -> np.ndarray:
+            u = np.clip((xs - (a + b) / 2) / max(1.0, (b - a) / 2), -1, 1)
+            return (1 - u * u) ** 2
+
+        neck = view.pivot[1] * fit[0] + fit[2]
+        down = np.clip((ys - (neck - 0.25 * self.face_h)) / (0.5 * self.face_h), 0, 1)
+        down = (down * down * (3 - 2 * down))[:, None]
+        shift = turn * (bulge(hx0, hx1)[None, :] * (1 - down) + 0.6 * bulge(bx0, bx1)[None, :] * down)
+        return (xs[None, :] - shift).astype(np.float32), np.broadcast_to(ys[:, None], shift.shape).astype(np.float32)
+
+
+def _remap(image: np.ndarray, matrix: np.ndarray, grid: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    inverse = np.linalg.inv(matrix)
+    gx, gy = grid
+    map_x = (inverse[0, 0] * gx + inverse[0, 1] * gy + inverse[0, 2]).astype(np.float32)
+    map_y = (inverse[1, 0] * gx + inverse[1, 1] * gy + inverse[1, 2]).astype(np.float32)
+    return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+
+
+def _box(matrix: np.ndarray, box: tuple[float, float, float, float]) -> list[float]:
+    points = [matrix @ np.array([x, y, 1.0]) for x in (box[0], box[2]) for y in (box[1], box[3])]
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    return [round(float(v), 2) for v in (min(xs), min(ys), max(xs), max(ys))]
+
+
+def load(skin: Path) -> Actor | None:
+    """The actor for a finished pack, or None for any other rig."""
+    folders = view_folders(Path(skin))
+    if not folders:
+        return None
+    return Actor({view: ActorView(view, folder, doc) for view, (folder, doc) in folders.items()})
+
+
+# ------------------------------------------------------------------ acting
+
+
+def available_view(wanted: str, available: Any) -> str:
+    present = [view for view in VIEWS if view in available]
+    return wanted if wanted in present else present[0]
+
+
+def view_plan(
+    script: list[dict[str, Any]], idx: int, available: Any, rest: Callable[[dict[str, Any]], str],
+) -> list[tuple[float, str]]:
+    """``[(second, view)]``. A turn is made once, in the pause before the line that asks for it.
+
+    Between lines the puppet stays as it was. ``rest`` is the view of a listener.
+    """
+    plan: list[tuple[float, str]] = []
+    for i, line in enumerate(script):
+        own = line.get("speaker") == idx
+        wanted = available_view(str((line.get("view") if own else None) or rest(line)), available)
+        if not plan:
+            plan.append((0.0, wanted))
+        elif wanted != plan[-1][1]:
+            start = line["startMs"] / 1000
+            gap = max(0.0, start - script[i - 1]["endMs"] / 1000)
+            plan.append((max(start - min(gap / 2, TURN_S / 2), plan[-1][0] + 2 * TURN_S), wanted))
+    return plan or [(0.0, available_view("front", available))]
+
+
+def _swell(t: float, start: float, length: float) -> float:
+    """0 -> 1 -> 0 with no corner at either end."""
+    u = (t - start) / length
+    return math.sin(math.pi * u) ** 2 if 0.0 < u < 1.0 else 0.0
+
+
+class Performance:
+    """What one character does over a script. Deterministic, and deaf: no audio reaches it."""
+
+    def __init__(
+        self, actor: Actor, script: list[dict[str, Any]], idx: int = 0, *, toward: int = 0,
+        rest: Callable[[dict[str, Any]], str] = lambda _line: "front",
+    ) -> None:
+        self.actor, self.script, self.idx, self.toward = actor, script, idx, toward
+        self.lines = [line for line in script if line.get("speaker") == idx]
+        self.plan = view_plan(script, idx, actor.views, rest)
+        self.turns = [
+            (at, self.plan[i][1], view) for i, (at, view) in enumerate(self.plan[1:])
+        ]
+        self.moves = self._moves()
+
+    def _near_turn(self, start: float, end: float) -> bool:
+        return any(start < at + TURN_S and end > at - TURN_S for at, _a, _b in self.turns)
+
+    def _moves(self) -> list[tuple[float, float, float, float, float]]:
+        """(start, length, degrees, nod px, brow raise): one lean per line and a nod where it lands."""
+        moves = []
+        for n, line in enumerate(self.lines):
+            a, b = line["startMs"] / 1000, line["endMs"] / 1000
+            seed = 1009 * (self.idx + 1)
+            side = 1 if eyes.rand(seed, n) < 0.5 else -1
+            wanted = [(a + 0.30, 1.5, side * (0.7 + 0.4 * eyes.rand(seed + 1, n)), 0.8, 0.12), (b - 0.62, 0.6, -0.2 * side, 3.0, 0.08)]
+            if b - a > 2.8:
+                wanted.append((a + 0.56 * (b - a), 0.6, 0.25 * side, 2.6, 0.10))
+            moves += [m for m in wanted if m[0] > a and m[0] + m[1] < b + 0.15 and not self._near_turn(m[0], m[0] + m[1])]
+        return moves
+
+    def view_at(self, t: float) -> str:
+        return next(view for at, view in reversed(self.plan) if at <= max(t, 0.0))
+
+    def _turning(self, t: float) -> tuple[float, str, str] | None:
+        return next(((at, a, b) for at, a, b in self.turns if abs(t - at) < TURN_S), None)
+
+    def _lids(self, t: float) -> str:
+        turn = self._turning(t)
+        if turn is not None:
+            off = abs(t - turn[0])
+            return "closed" if off <= SHUT_S else "half" if off <= LID_S else "open"
+        return eyes.blink(t, 7 + self.idx * 13)
+
+    def _gaze(self, t: float, view: str) -> tuple[float, float]:
+        facing = {"left": -1, "right": 1}.get(view, 0)
+        # Alone, a side view talks to someone standing where the head points.
+        toward = self.toward if view == "front" else facing
+        look_at = eyes.gaze(t, 101 + self.idx * 57, toward=toward, view=view, facing=facing,
+                            camera_bias=0.35 if self.toward == 0 and view == "front" else 0.12)
+        turn = self._turning(t)
+        if turn is None or t >= turn[0]:
+            return look_at
+        ahead = 1 if self.actor.look_x(turn[2]) > self.actor.look_x(turn[1]) else -1
+        k = look.ease((t - (turn[0] - LEAD_S)) / 0.12)
+        return (look_at[0] + (0.95 * ahead - look_at[0]) * k, look_at[1] * (1 - k))
+
+    def mood(self, t: float) -> tuple[str, str, float]:
+        """(mood before, mood now, weight of now)."""
+        before, now, since = "neutral", "neutral", 1e9
+        for line in self.lines:
+            start = line["startMs"] / 1000 - 0.15
+            if start > t:
+                break
+            before, now, since = now, brow_draw.resolve(str(line.get("emotion") or "")), t - start
+        if self.lines and t > (end := self.lines[-1]["endMs"] / 1000 + 1.2):
+            before, now, since = now, "neutral", t - end
+        return before, now, look.ease(since / EASE_S)
+
+    def _brows(self, t: float) -> tuple[tuple[float, float], tuple[float, float]]:
+        before, now, k = self.mood(t)
+        extra = sum(m[4] * _swell(t, m[0], m[1]) for m in self.moves)
+        out = []
+        for side in (0, 1):
+            (r0, a0), (r1, a1) = BROWS[before][side], BROWS[now][side]
+            out.append((min(MAX_RAISE, r0 + (r1 - r0) * k + extra), a0 + (a1 - a0) * k))
+        return out[0], out[1]
+
+    def _expression(self, t: float, view: str) -> str | None:
+        """The mood's own mouth, only in a long silence. Speech always keeps the viseme."""
+        ms = t * 1000
+        if any(line["startMs"] <= ms <= line["endMs"] for line in self.lines):
+            return None
+        before = max((line["endMs"] for line in self.lines if line["endMs"] < ms), default=None)
+        after = min((line["startMs"] for line in self.lines if line["startMs"] > ms), default=float("inf"))
+        if before is None or after - before < SILENT_S * 1000 or not before + 80 <= ms <= after - 80:
+            return None
+        _was, now, k = self.mood(t)
+        name = _EXPRESSION.get(now, now)
+        return name if k >= 0.5 and now != "neutral" and name in self.actor.views[view].expressions else None
+
+    def pose(self, t: float, viseme: str = "X") -> Pose:
+        view = self.view_at(t)
+        turn = self._turning(t)
+        slide = 0.0
+        if turn is not None and abs(t - turn[0]) < TURN_S / 2:
+            at, old, new = turn
+            done = look.ease((t - at) / TURN_S + 0.5)
+            way = self.actor.look_x(new) - self.actor.look_x(old)
+            slide = way * done if view == old else -way * (1 - done)
+        rot = 0.10 * math.sin(0.7 * t + self.idx)
+        dy = 0.0
+        for start, length, degrees, nod, _raise in self.moves:
+            k = _swell(t, start, length)
+            rot, dy = rot + degrees * k, dy + nod * k
+        return Pose(
+            view=view, lids=self._lids(t), gaze=self._gaze(t, view), viseme=viseme,
+            expression=self._expression(t, view), brows=self._brows(t), rot=rot, dy=dy,
+            breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx), turn=slide,
+        )

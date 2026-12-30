@@ -1,0 +1,308 @@
+"""One finished puppet, alone, drawn the way the character page draws it.
+
+``python -m products.animind_core.isolated`` renders the approval sequence:
+front, three-quarter left, front, three-quarter right, front. The voice picks
+the mouth. The head does not follow the voice. The set is a cartoon library
+drawn here, with no image model.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import wave
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from . import puppet_actor
+
+W, H, FPS = 1280, 720, 24
+# Approval order. Each hold is one spoken stretch; the turn sits in the pause before the next.
+SEQUENCE = ("front", "left", "front", "right", "front")
+EMOTIONS = ("neutral", "thoughtful", "surprised", "happy", "neutral")
+QUOTE = "Everything should be made as simple as possible, but not simpler."
+
+
+def library(size: tuple[int, int] = (W, H)) -> Image.Image:
+    """A warm cartoon study: shelves, books, a chalkboard, a wooden floor."""
+    width, height = size
+    image = Image.new("RGB", size, (92, 62, 40))
+    draw = ImageDraw.Draw(image)
+    for y in range(height):
+        shade = int(78 + 28 * (y / height))
+        draw.line((0, y, width, y), fill=(shade + 18, shade, shade - 16))
+    floor = int(height * 0.78)
+    draw.rectangle((0, floor, width, height), fill=(122, 82, 46))
+    for x in range(0, width, 46):
+        draw.line((x, floor, x + 18, height), fill=(104, 68, 38), width=2)
+    _shelf(draw, 18, 36, 250, floor - 8)
+    _shelf(draw, width - 268, 36, width - 18, floor - 8)
+    board = (292, 48, width - 292, int(height * 0.46))
+    draw.rounded_rectangle(board, 8, fill=(86, 54, 32))
+    draw.rounded_rectangle((board[0] + 12, board[1] + 12, board[2] - 12, board[3] - 12), 4, fill=(32, 58, 46))
+    chalk = (214, 220, 206)
+    draw.arc((board[0] + 70, board[1] + 36, board[0] + 150, board[1] + 110), 200, 40, fill=chalk, width=2)
+    draw.line((board[0] + 180, board[1] + 70, board[0] + 280, board[1] + 70), fill=chalk, width=2)
+    draw.line((board[0] + 180, board[1] + 92, board[0] + 250, board[1] + 92), fill=chalk, width=2)
+    draw.rectangle((board[0] + 16, board[3] - 22, board[2] - 16, board[3] - 14), fill=(120, 78, 44))
+    # A ledge the bust stands behind, so the cut of the torso is not hanging in the air.
+    draw.rectangle((0, int(height * 0.86), width, height), fill=(96, 62, 36))
+    draw.rectangle((0, int(height * 0.86), width, int(height * 0.875)), fill=(148, 102, 58))
+    return image
+
+
+def _shelf(draw: ImageDraw.ImageDraw, x0: int, y0: int, x1: int, y1: int) -> None:
+    draw.rectangle((x0, y0, x1, y1), fill=(74, 46, 28))
+    draw.rectangle((x0 + 8, y0 + 8, x1 - 8, y1 - 8), fill=(58, 36, 24))
+    colours = ((146, 62, 48), (62, 86, 112), (168, 132, 64), (84, 104, 72), (120, 72, 96), (176, 156, 112))
+    shelf_h = 78
+    y = y0 + 16
+    tone = 0
+    while y + shelf_h < y1 - 10:
+        draw.rectangle((x0 + 8, y + shelf_h - 8, x1 - 8, y + shelf_h), fill=(96, 62, 36))
+        x = x0 + 14
+        while x < x1 - 22:
+            tall = 46 + (tone * 7) % 18
+            wide = 12 + (tone * 5) % 10
+            draw.rectangle((x, y + shelf_h - 10 - tall, x + wide, y + shelf_h - 10), fill=colours[tone % len(colours)])
+            x += wide + 3
+            tone += 1
+        y += shelf_h
+
+
+def place(actor: puppet_actor.Actor, size: tuple[int, int] = (W, H)) -> tuple[float, tuple[float, float]]:
+    """Scale and origin that put the eye line in the upper third and the bust on the ledge."""
+    scale = 0.56
+    eye = actor.eye_y * scale
+    origin = ((size[0] - actor.canvas[0] * scale) / 2, size[1] * 0.40 - eye)
+    return scale, origin
+
+
+def script_for(duration_s: float) -> list[dict[str, Any]]:
+    """Five holds in ``SEQUENCE``, with a pause long enough to turn."""
+    gap = 0.48
+    hold = (duration_s - gap * (len(SEQUENCE) - 1)) / len(SEQUENCE)
+    lines = []
+    cursor = 0.0
+    for index, (view, emotion) in enumerate(zip(SEQUENCE, EMOTIONS, strict=True)):
+        start = cursor
+        end = duration_s if index == len(SEQUENCE) - 1 else start + hold
+        lines.append({
+            "speaker": 0, "text": QUOTE, "startMs": int(start * 1000), "endMs": int(end * 1000),
+            "emotion": emotion, "view": view, "visemes": [],
+        })
+        cursor = end + gap
+    return lines
+
+
+def viseme_at(cues: list[dict[str, Any]], t: float) -> str:
+    current = "X"
+    for cue in cues:
+        if cue["t"] > t:
+            break
+        current = str(cue["v"])
+    return current
+
+
+def read_cues(audio: Path, text: str) -> list[dict[str, Any]]:
+    from animation.parametric import rhubarb
+
+    found = rhubarb.analyze_visemes(audio, dialog_text=text, allow_download=False)
+    if not found:
+        return [{"t": 0.0, "v": "X"}]
+    return [{"t": float(t), "v": str(code)} for t, code in found]
+
+
+def wav_duration(path: Path) -> float:
+    with wave.open(str(path), "rb") as handle:
+        return handle.getnframes() / float(handle.getframerate())
+
+
+class Isolated:
+    """Frames of one puppet on the library set."""
+
+    def __init__(self, pack: Path, audio: Path, cues: list[dict[str, Any]] | None = None) -> None:
+        actor = puppet_actor.load(pack)
+        if actor is None or "front" not in actor.views or "left" not in actor.views or "right" not in actor.views:
+            raise SystemExit(f"{pack}: need a real front and both three-quarter views")
+        self.actor = actor
+        self.audio = audio
+        self.duration_s = wav_duration(audio)
+        self.script = script_for(self.duration_s)
+        self.cues = cues if cues is not None else read_cues(audio, QUOTE)
+        self.performance = puppet_actor.Performance(actor, self.script, 0)
+        self.scale, self.origin = place(actor)
+        self.background = library().convert("RGBA")
+        self.frames: list[dict[str, Any]] = []
+
+    def frame(self, t: float) -> Image.Image:
+        speaking = any(line["startMs"] <= t * 1000 <= line["endMs"] for line in self.script)
+        viseme = viseme_at(self.cues, t) if speaking else "X"
+        pose = self.performance.pose(t, viseme)
+        puppet, info = self.actor.draw(pose, self.scale, self.origin, (W, H))
+        canvas = self.background.copy()
+        canvas.alpha_composite(puppet)
+        row = inspect(canvas, pose, info, t, speaking)
+        self.frames.append(row)
+        return canvas.convert("RGB")
+
+
+def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t: float, speaking: bool) -> dict[str, Any]:
+    """What this frame must keep: brows, both eyes, one anchored mouth, a planted head."""
+    pixels = np.asarray(frame.convert("RGB"))
+    head = [int(v) for v in info["head"]]
+    mouth = [int(v) for v in info["mouth"]]
+    x0, y0, x1, y1 = (max(0, head[0]), max(0, head[1]), min(W, head[2]), min(H, head[3]))
+    face = pixels[y0:y1, x0:x1]
+    brow_band = face[: max(1, int(face.shape[0] * 0.42))]
+    brow_dark = (brow_band.max(axis=2) < 120) & (brow_band.min(axis=2) < 90)
+    eye_band = face[int(face.shape[0] * 0.28): int(face.shape[0] * 0.62)]
+    sclera = (eye_band[..., 0] > 180) & (eye_band[..., 1] > 170) & (eye_band[..., 2] > 160)
+    mouth_inside = mouth[0] >= head[0] - 4 and mouth[2] <= head[2] + 4 and mouth[1] >= head[1] and mouth[3] <= head[3] + 8
+    opening = max(0, mouth[3] - mouth[1])
+    defects = []
+    if int(brow_dark.sum()) < 40:
+        defects.append("brows_missing")
+    if pose.lids == "open" and int(sclera.sum()) < 12:
+        defects.append("eyes_incomplete")
+    if not mouth_inside:
+        defects.append("mouth_off_face")
+    if opening > 46:
+        defects.append("mouth_too_open")
+    if mouth[2] <= mouth[0] or mouth[3] <= mouth[1]:
+        defects.append("mouth_missing")
+    return {
+        "t": round(t, 3),
+        "view": pose.view,
+        "lids": pose.lids,
+        "viseme": pose.viseme,
+        "speaking": speaking,
+        "head": head,
+        "mouth": mouth,
+        "browPixels": int(brow_dark.sum()),
+        "scleraPixels": int(sclera.sum()),
+        "mouthOpening": opening,
+        "defects": defects,
+    }
+
+
+def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fail the clip when a held view lets the head bounce, or a frame lost a part."""
+    defects = [defect for row in rows for defect in row["defects"]]
+    bounce = 0.0
+    previous = None
+    for row in rows:
+        head = row["head"]
+        cy = (head[1] + head[3]) / 2
+        if previous and previous["view"] == row["view"] and row["speaking"] and previous["speaking"]:
+            bounce = max(bounce, abs(cy - previous["cy"]))
+        previous = {"view": row["view"], "speaking": row["speaking"], "cy": cy}
+    views = []
+    for row in rows:
+        if not views or views[-1] != row["view"]:
+            views.append(row["view"])
+    if views[:5] != list(SEQUENCE):
+        defects.append("view_sequence")
+    if bounce > 2.5:
+        defects.append("head_bounce")
+    blinks = sum(1 for row in rows if row["lids"] != "open")
+    if blinks < 2:
+        defects.append("no_blink")
+    return {
+        "pass": not defects,
+        "frames": len(rows),
+        "views": views,
+        "headBouncePx": round(bounce, 3),
+        "blinkFrames": blinks,
+        "defects": sorted(set(defects)),
+        "badFrames": [row for row in rows if row["defects"]][:12],
+    }
+
+
+def contact_sheet(show: Isolated) -> Image.Image:
+    """Each view, with a closed mouth, an open mouth, a blink and a raised brow."""
+    columns = (
+        ("X", "open", "neutral"),
+        ("D", "open", "neutral"),
+        ("B", "open", "surprised"),
+        ("X", "closed", "neutral"),
+        ("F", "half", "happy"),
+    )
+    cell_w, cell_h = 320, 180
+    sheet = Image.new("RGB", (cell_w * len(columns), cell_h * len(SEQUENCE[:3])), (36, 28, 22))
+    draw = ImageDraw.Draw(sheet)
+    for row, view in enumerate(("front", "left", "right")):
+        for col, (viseme, lids, emotion) in enumerate(columns):
+            brows = puppet_actor.BROWS[emotion]
+            pose = puppet_actor.Pose(view=view, lids=lids, viseme=viseme, brows=brows)
+            puppet, _info = show.actor.draw(pose, show.scale, show.origin, (W, H))
+            canvas = show.background.copy()
+            canvas.alpha_composite(puppet)
+            tile = canvas.convert("RGB").resize((cell_w, cell_h), Image.Resampling.LANCZOS)
+            sheet.paste(tile, (col * cell_w, row * cell_h))
+            draw.text((col * cell_w + 8, row * cell_h + 6), f"{view} {viseme} {lids} {emotion}", fill=(255, 236, 210))
+    return sheet
+
+
+def encode(show: Isolated, output: Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+        "-i", str(show.audio),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "veryfast",
+        "-c:a", "aac", "-shortest", str(output),
+    ]
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    count = max(1, math.ceil(show.duration_s * FPS))
+    try:
+        for index in range(count):
+            proc.stdin.write(show.frame(index / FPS).tobytes())
+    finally:
+        proc.stdin.close()
+        code = proc.wait()
+    if code:
+        raise SystemExit(f"ffmpeg exited {code}")
+
+
+def render(pack: Path, audio: Path, out_dir: Path) -> dict[str, Any]:
+    show = Isolated(pack, audio)
+    video = out_dir / "einstein_isolated.mp4"
+    encode(show, video)
+    sheet = contact_sheet(show)
+    sheet_path = out_dir / "einstein_isolated_contact.png"
+    sheet.save(sheet_path)
+    report = judge(show.frames)
+    report["video"] = str(video)
+    report["contact"] = str(sheet_path)
+    report["pack"] = str(pack)
+    qa_path = out_dir / "einstein_isolated_qa.json"
+    qa_path.write_text(json.dumps({"summary": report, "frames": show.frames}, indent=2), encoding="utf-8")
+    report["qa"] = str(qa_path)
+    return report
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Render one puppet through the approval sequence.")
+    parser.add_argument("--pack", type=Path, required=True)
+    parser.add_argument("--audio", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if not os.environ.get("RHUBARB_PATH"):
+        local = Path("/tmp/work/rb/Rhubarb-Lip-Sync-1.13.0-Linux/rhubarb")
+        if local.is_file():
+            os.environ["RHUBARB_PATH"] = str(local)
+    report = render(args.pack, args.audio, args.out)
+    print(json.dumps({key: report[key] for key in ("pass", "views", "headBouncePx", "blinkFrames", "defects", "video", "contact", "qa")}))
+    if not report["pass"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
