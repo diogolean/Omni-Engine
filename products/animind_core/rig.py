@@ -511,7 +511,9 @@ def regenerate_front(skin: Path, url: Callable[[Path], str]) -> dict[str, Any]:
     boxes = _front_shot(closed, skin, size, shots, notes)
     if not boxes:
         return {"frontShot": notes.get("front", "failed")}
-    matte = BiRefNetMatte()
+    from .hosted_matte import open_matte  # noqa: PLC0415
+
+    matte = open_matte()
     try:
         views = assemble(skin, {"closed": shots["front"]}, boxes, url, matte=matte, front=True)
     finally:
@@ -535,7 +537,9 @@ def rebuild_rig(skin: Path, url: Callable[[Path], str]) -> dict[str, Any]:
         raise FileNotFoundError(f"{skin.name}: no source_closed.png to re-rig from")
     side = {"closed": closed} | {k: skin / f"source_{k}.png" for k in ("mouthless", "sheet") if (skin / f"source_{k}.png").exists()}
     status = {"left": "re-rigged offline", "right": "re-rigged offline (mirror of left)", "front": "missing (no front shot saved)"}
-    matte = BiRefNetMatte()
+    from .hosted_matte import open_matte  # noqa: PLC0415
+
+    matte = open_matte()
     try:
         views = assemble(skin, side, boxes_of("rig.json", closed), url, matte=matte, sheet=side.get("sheet"))
         fr = skin / "source_front.png"
@@ -2166,7 +2170,9 @@ def build_rig(subject: str, skin: Path, url: Callable[[Path], str], *, raw_promp
     gen = generate_shots(subject, skin, raw_prompt=raw_prompt, style=style, attempts=attempts)
     boxes = gen["boxes"]
     sheet = gen["shots"].get("sheet")
-    matte = BiRefNetMatte()
+    from .hosted_matte import open_matte  # noqa: PLC0415
+
+    matte = open_matte()
     status = {"left": "ready", "right": "ready (mirror of left)", "front": "missing (no frontal shot)"}
     try:
         views = assemble(skin, gen["shots"], boxes, url, matte=matte, sheet=sheet)

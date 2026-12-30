@@ -115,6 +115,19 @@ def compose(
     return Image.fromarray(canvas, "RGBA")
 
 
+def matte_plate(image: Image.Image) -> Image.Image:
+    """Cut a plate with the configured matte provider. Hosted BiRefNet needs no local 16 GiB worker."""
+    from .hosted_matte import open_matte  # noqa: PLC0415
+
+    matte = open_matte()
+    try:
+        return matte(image).convert("RGBA")
+    finally:
+        close = getattr(matte, "close", None)
+        if callable(close):
+            close()
+
+
 def assemble(
     head_img: Image.Image | np.ndarray,
     body_img: Image.Image | np.ndarray,
