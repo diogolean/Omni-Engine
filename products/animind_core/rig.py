@@ -1905,7 +1905,12 @@ def _settle_mouths(skin: Path, views: dict[str, Any], report: dict[str, Any], at
     return views, qa.finalize(skin, spent_usd(), attempts)
 
 
-EINSTEIN_PLATE_ID = "albert_einstein_ca8386e2"
+EINSTEIN_PLATE_ID = "albert_einstein"
+NEWTON_PLATE_ID = "isaac_newton"
+# Approved art. It is served as filed and never repaired, re-cut or redrawn.
+VALIDATED_PUPPETS = (EINSTEIN_PLATE_ID, NEWTON_PLATE_ID)
+# Refused art (the sweater plate). It is never a source for a new character.
+REJECTED_EINSTEIN_ID = "albert_einstein_ca8386e2"
 _PLATE_FILES = (
     "source_mouthless.png",
     "source_closed.png",
@@ -1928,19 +1933,30 @@ def is_einstein(*texts: str) -> bool:
     return False
 
 
+def validated_id(*texts: str) -> str | None:
+    """Approved puppet for a product name or prompt. The first text that names one decides."""
+    for raw in texts:
+        if is_einstein(raw):
+            return EINSTEIN_PLATE_ID
+        text = " ".join(re.sub(r"[^a-z]+", " ", (raw or "").lower()).split())
+        if text == "newton" or "isaac newton" in text:
+            return NEWTON_PLATE_ID
+    return None
+
+
 class EinsteinPlateMissing(HTTPException):
-    """The photographed plate is not on this host. No bust is drawn in its place."""
+    """The validated plate is not on this host. No bust is drawn in its place."""
 
     def __init__(self, searched: list[dict[str, Any]]) -> None:
         looked = [str(row["path"]) for row in searched if str(row["path"]).endswith(EINSTEIN_PLATE_ID)]
         super().__init__(503, (
-            f"einstein_plate_missing: no photographed plate {EINSTEIN_PLATE_ID} with valid views "
+            f"einstein_plate_missing: no validated plate {EINSTEIN_PLATE_ID} with valid views "
             f"(looked in {', '.join(looked) or '(no candidates)'})"
         ))
 
 
 def einstein_plate_candidates() -> list[Path]:
-    """Folders that may hold the photographed ``albert_einstein_ca8386e2`` rig.
+    """Folders that may hold the validated ``albert_einstein`` rig.
 
     ``ANIMIND_DATA_DIR`` (and the default ``~/.animind-core``) is checked first.
     The list is the search the product path actually runs. Missing folders stay
@@ -2016,22 +2032,29 @@ def _einstein_views_ready(folder: Path) -> bool:
     return True
 
 
-def _names_the_plate(folder: Path) -> bool:
-    """Only ``albert_einstein_ca8386e2`` is the photographed plate."""
-    if folder.name == EINSTEIN_PLATE_ID:
-        return True
-    character = folder / "character.json"
-    if not character.is_file():
-        return False
+def _plate_record(folder: Path) -> dict[str, Any]:
     try:
-        doc = json.loads(character.read_text(encoding="utf-8"))
+        doc = json.loads((folder / "character.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def rejected_plate(folder: Path) -> bool:
+    """The refused sweater plate, a folder that says it is one, or a copy made from it."""
+    doc = _plate_record(folder)
+    return REJECTED_EINSTEIN_ID in (folder.name, doc.get("id"), doc.get("model"), doc.get("plateId"))
+
+
+def _names_the_plate(folder: Path) -> bool:
+    """Only ``albert_einstein`` is the validated plate."""
+    if rejected_plate(folder):
         return False
-    return doc.get("id") == EINSTEIN_PLATE_ID
+    return EINSTEIN_PLATE_ID in (folder.name, _plate_record(folder).get("id"))
 
 
 def locate_einstein_plate() -> tuple[Path | None, list[dict[str, Any]]]:
-    """The photographed rig when its views are already valid, else None.
+    """The validated rig when its views are complete, else None.
 
     A serverless instance starts with an empty disk, so the Blob copy is restored first.
     """
@@ -2087,19 +2110,21 @@ def build_einstein_product(
 ) -> dict[str, Any]:
     """Einstein on the product path. No Gemini, Together, or OpenRouter call.
 
-    A cached ``albert_einstein_ca8386e2`` folder with a complete layered cut
+    A cached ``albert_einstein`` folder with a complete layered cut
     (front, left, and right) is copied in, even when the plate file is newer
     than the views. A distinct frontal (this plate, a donor copy, or a frontal
     master) is installed as the front. The left view is warped only when no
     distinct frontal exists, and that warp is not reported as a photograph.
-    Without a complete plate this raises :class:`EinsteinPlateMissing`.
+    Without a complete plate, or when handed the refused one, this raises
+    :class:`EinsteinPlateMissing`. A ready validated pack does not come through
+    here: ``characters.validated_puppet`` serves it as filed.
     """
     from . import qa  # noqa: PLC0415
 
     if cached is None and searched is None:
         cached, searched = locate_einstein_plate()
     searched = list(searched or [])
-    if cached is None or not _einstein_views_ready(cached):
+    if cached is None or rejected_plate(cached) or not _einstein_views_ready(cached):
         raise EinsteinPlateMissing(searched)
     _install_cached_skin(cached, skin)
     from . import mouth_anchor as mouth_anchor_mod  # noqa: PLC0415
@@ -2112,6 +2137,7 @@ def build_einstein_product(
         raw = str((row or {}).get("path") or "")
         if raw:
             donors.append(Path(raw))
+    donors = [folder for folder in donors if not rejected_plate(folder)]
     donors.append(cached)
     turned = front_plate.install_true_front(skin, donors=donors)
     generator = "cached-plate"
@@ -2190,7 +2216,7 @@ def build_rig(subject: str, skin: Path, url: Callable[[Path], str], *, raw_promp
     skin/edge gate on sheet mouths rebuilds with the deterministic mouths, and ``qa.json`` + ``qa_sheet.png``
     are stored with the character.
 
-    Einstein with a complete cached ``albert_einstein_ca8386e2`` cut is copied here, without an
+    Einstein with a complete cached ``albert_einstein`` cut is copied here, without an
     image call. With no plate and no Gemini key it raises :class:`EinsteinPlateMissing`.
     """
     from . import qa, settings  # noqa: PLC0415
