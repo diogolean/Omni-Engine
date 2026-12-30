@@ -91,3 +91,29 @@ def test_the_voice_does_not_move_the_head():
     quiet, _ = _paint(built, "B", amp=0.0)
     loud, _ = _paint(built, "B", amp=1.0)
     assert np.array_equal(quiet, loud)
+
+
+def _filed_mouth(ink_top: int, tall: int) -> Image.Image:
+    """One viseme in the shared mouth box. The ink sits where the pack filed it, not on the rest lip."""
+    image = Image.new("RGBA", (80, 70), (0, 0, 0, 0))
+    ImageDraw.Draw(image).ellipse((8, ink_top, 71, ink_top + tall - 1), fill=(40, 16, 18, 255))
+    return image
+
+
+def test_an_open_human_mouth_stays_where_it_was_filed():
+    # A human set shares one box. An open mouth reaches higher in that box than the closed lip.
+    # Sliding it down until the upper lips meet is the hop the approved packs never had.
+    filed = {"X": 30, "B": 18, "D": 16}
+    tall = {"X": 12, "B": 36, "D": 42}
+    rv = human_rig()
+    for code, top in filed.items():
+        rv.visemes[code] = _layer(_filed_mouth(top, tall[code]), (500, 780), code, 10)[1:]
+    rows = {}
+    for viseme, top in filed.items():
+        painted, origin = _paint(_scene(rv), viseme)
+        ink = (painted[..., :3].max(axis=2) < 45) & (painted[..., 0] > painted[..., 1] + 12) & (painted[..., 3] > 128)
+        rows[viseme] = (np.flatnonzero(ink.any(axis=1))[0] - origin[1]) / SCALE
+    # Breath and the stage resize move every mouth together. The filed gap is what must survive.
+    assert abs((rows["X"] - rows["D"]) - (filed["X"] - filed["D"])) < 4
+    assert abs((rows["X"] - rows["B"]) - (filed["X"] - filed["B"])) < 4
+    assert rows["D"] < rows["X"] - 8

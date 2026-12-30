@@ -987,7 +987,9 @@ class Scene:
         parts = dock.seat_parts(parts)
         mouths = [p for p in parts if p[0] == "mouth"]
         mouth_drop = 0
-        if mouths and cur_v not in "XA":
+        # A human set is filed on one canvas and one anchor. Lining an open mouth's ink up with the
+        # rest lip throws that anchor away, and the mouth hops every time it opens.
+        if mouths and cur_v not in "XA" and not rv.human_mouth:
             mouth_drop = rest_lip_drop(rv, mouths[-1], face_w)
         if mouths:  # frame trace for the video QA: how many mouth layers were drawn, and where
             m0 = mouths[-1]
