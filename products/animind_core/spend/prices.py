@@ -105,6 +105,15 @@ PUBLISHED: dict[tuple[str, str], Rate] = {
         output_per_million=2_500_000,
         source=_GOOGLE_SOURCE, source_date=_GOOGLE_DATE, version=_GOOGLE_VERSION,
     ),
+    # Script writer. Since 2026-12-01 Google also routes gemini-2.5-flash here,
+    # at the same rate.
+    ("google", "gemini-3.5-flash-lite"): TokenRate(
+        "google", "gemini-3.5-flash-lite",
+        input_miss_per_million=300_000,
+        input_hit_per_million=30_000,
+        output_per_million=2_500_000,
+        source=_GOOGLE_SOURCE, source_date="2026-12-30", version="google-standard-2026-12-30",
+    ),
     # The image row also charges text/image input at $0.30/1M. Images up to
     # 1024x1024 consume 1290 output tokens, stated as $0.039 per image.
     ("google", "gemini-2.5-flash-image"): ImageRate(

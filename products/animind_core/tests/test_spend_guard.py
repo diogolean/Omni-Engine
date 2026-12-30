@@ -276,6 +276,7 @@ def test_gemini_text_and_disabled_image_adapter_make_zero_provider_calls(schema,
     monkeypatch.setattr("production.cost.google_guardrail.make_guarded_gemini_client", lambda key: object())
     from products.animind_core import script
 
+    monkeypatch.setattr(script, "WRITER_MODEL", "gemini-with-no-published-price")
     with frame_scope(_frame()):
         with pytest.raises(SpendDenied) as text:
             script._gemini_call("do not send this prompt")
@@ -511,3 +512,24 @@ def test_idempotency_is_user_plus_body_and_stores_no_prompt(schema, monkeypatch)
     assert conflict.status_code == 409
     assert len(calls) == 1
     assert PROMPT not in ledger.dump_text()
+
+
+def test_a_dead_process_frees_its_slot_but_not_its_money(schema, monkeypatch):
+    """A serverless host can end an invocation between the provider call and its settlement."""
+    _limits(monkeypatch, schema, ANIMIND_SPEND_CONCURRENCY="1")
+
+    def call() -> None:
+        with frame_scope(_frame()):
+            with billable(provider="deepseek", model="deepseek-flash", operation="text", prompt="p") as attempt:
+                attempt.mark_sent()
+
+    with monkeypatch.context() as killed:
+        killed.setattr(ledger, "settle", lambda *_args: None)
+        call()
+    with pytest.raises(SpendDenied) as busy:
+        call()
+    assert busy.value.block == "busy"
+    monkeypatch.setattr(ledger, "ABANDONED_S", -1)
+    call()
+    assert ledger.holds()["global"]["reserved"] == 0
+    assert ledger.holds()["global"]["settled"] == 2
