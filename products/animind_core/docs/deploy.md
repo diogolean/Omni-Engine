@@ -179,6 +179,66 @@ Pro, raise the project's Function Max Duration (up to 800 s) and
 - `POST /v1/personas/deep` builds in a background thread, which a serverless
   host freezes. Renders then use the quick index.
 
+## Long episodes (1 to 15 minutes)
+
+`POST /v1/episodes` makes a monologue longer than one invocation can render.
+`longform.py` splits it into parts, and each part is one request to this
+service, like a normal job:
+
+1. **Plan.** One script for the whole episode, the voice, and each chapter's
+   scenario and camera. The voice's real pace is measured first, so chapters
+   fill 85 % of `ANIMIND_MAX_DURATION_S`, and at most 38 s.
+2. **Chapters.** Up to three at a time, one per instance.
+3. **Join.** `soundtrack.py` copies the video packets and masters the audio once
+   for the whole episode, to -14 LUFS.
+
+The parts are rows in `animind_core_episodes` and `animind_core_episode_parts`,
+created on first use in the ledger's database. A normal host uses
+`ANIMIND_DATA_DIR/episodes.sqlite3` and renders one chapter at a time.
+
+| Route | What it does |
+| --- | --- |
+| `POST /v1/episodes` | Body below. The same key, `X-Animind-User`, spend checks and `Idempotency-Key` as `/v1/render`. |
+| `GET /v1/episodes/{id}` | `status`, `progress` for the whole episode, `chapters[]`, `usage`, and `result.videoUrl` when done. |
+| `POST /v1/episodes/{id}/cancel` | Stops the parts that are left. A running one stops within seconds. |
+| `POST /v1/episodes/{id}/retry` | Tries the failed parts again. Finished chapters are kept. |
+| `POST /v1/episodes/music` | The raw body is an audio file, at most 4 MB. Returns `{id}`, usable only by the same user. |
+
+```json
+{"characters": [{"id": "...", "name": "Albert Einstein"}], "topic": "Relativity",
+ "language": "en-US", "duration": 900, "music": "calm"}
+```
+
+- `duration` is 60 to 900 seconds. Send `script` instead to speak your own text;
+  it is split between sentences and only loses its quotation marks.
+- Without `script`, a script writer must be configured and paid calls enabled.
+  Otherwise the answer is `503 script_writer`. The template writer has too few
+  lines for a long episode.
+- `music` is `"calm"` (synthesized here, no third-party rights), an uploaded id,
+  or absent for none.
+- `scenario`, `format`, `style`, `tone`, `objective` and `voices` work as in
+  `/v1/render`. A `scenario` applies to every chapter.
+
+**Setting to change:** `ANIMIND_SPEND_MAX_VIDEO_SEC` applies to the whole
+episode. With the suggested `180`, a longer one is refused with
+`400 spend:over_cap`. Use `900` to allow fifteen minutes.
+
+A part is tried twice on its own, then waits for `/retry`. A worker that stops
+reporting for three minutes is replaced. The next part is offered when one
+finishes and when a client polls, so keep polling as for a normal job.
+
+What fifteen minutes costs on Vercel Hobby, from the numbers above and a
+measured join:
+
+| Resource | About |
+| --- | --- |
+| Active CPU | 1 hour of the 4 a month |
+| Join, 26 chapters (15:18), 1 CPU | 90 to 98 s of the 300 s, 160 MB per process, 370 MB of disk |
+| Blob uploads | 49 of the 2,000 a month: two per chapter and the episode |
+| Paid script calls | 5, at most 2 cents each |
+
+Chapter files stay in Blob after the join, because `/retry` needs them.
+
 ## Cost per character
 
 Ten images when nothing is redrawn, about US$0.40. At most 18 images, about
