@@ -1731,3 +1731,15 @@ def test_api_render_keeps_the_failed_script_when_redrafts_do_not_pass(tmp_path, 
     assert failed["lines"][3]["text"].startswith("Pipe smoke")
     redrafts = [row for row in rows if row["operation"] == "script-repair" and row["metadata"]["kind"] == "redraft"]
     assert [row["metadata"]["attempt"] for row in redrafts] == [1, 2]
+
+
+@pytest.mark.parametrize("lang", ["pt-BR", "en-US"])
+@pytest.mark.parametrize("index", range(3))
+def test_the_last_resort_line_of_a_monologue_never_answers_the_speaker(lang, index):
+    names = ["Albert Einstein"]
+    before = [{"speaker": 0, "text": "Movimento desacelera.", "beat": "argumento"}]
+    # No mold fits zero words, so only the safe line is left.
+    beat = script.Beat("fechamento", 0, "paraphrase", max_words=-1)
+    text = script._template_text(beat, lang, "tempo", names, before, 1, set(), index=index)
+    assert text and not script.mentions_speaker(text, names[0], first=True)
+    assert "evid" not in text.lower()
