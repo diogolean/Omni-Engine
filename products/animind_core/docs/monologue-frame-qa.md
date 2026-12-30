@@ -10,6 +10,8 @@ The compositor keeps the whole head in frame, including hair and forehead. `Scen
 
 `Scene` loads parallax plates through `stage_scene.preview_plates`, which maps the request to a built-in scenario and asks `illustrated_scene.preview_plates` for the illustrated set. Preview never opens the painter. A painted PNG is used only when one is already on disk and every paid gate is open; this path does not call Gemini.
 
+A photographed plate is keyed off its black stage before it is scaled. `dock.key_backdrop` caches that key by image id, so each resized layer is copied before the next key can reuse a freed id and paste the unscaled head back. A camera-warped front can leave the border transparent and the black card opaque; the compositor paints that transparent border black so the same key still reaches the card.
+
 ## Debug overlay
 
 Head and mouth boxes draw only when `ANIMIND_SCENE_DEBUG=1`. Production frames have no red or green outline.

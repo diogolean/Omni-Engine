@@ -84,6 +84,25 @@ def frameqa_clean(rgb, trace_frame, size):
     return frameqa.picture_faults(rgb, trace_frame, size) == []
 
 
+def test_transparent_border_still_keys_a_black_stage_card():
+    """A warp can clear the border and leave the black card opaque inside it."""
+    card = Image.new("RGBA", (80, 100), (0, 0, 0, 255))
+    card.paste((214, 170, 140, 255), (22, 28, 58, 78))
+    px = card.load()
+    for x in range(80):
+        px[x, 0] = (0, 0, 0, 0)
+        px[x, 99] = (0, 0, 0, 0)
+    for y in range(100):
+        px[0, y] = (0, 0, 0, 0)
+        px[79, y] = (0, 0, 0, 0)
+    keyed = scene._open_stage_edge(card)
+    from products.animind_core import dock
+
+    keyed = dock.key_backdrop(keyed)
+    assert keyed.getpixel((2, 2))[3] == 0
+    assert keyed.getpixel((40, 50))[3] == 255
+
+
 def test_keep_head_in_frame_pulls_back_a_shot_that_would_cut_the_hair():
     head = Image.new("RGBA", (200, 260), (0, 0, 0, 0))
     head.paste((220, 180, 150, 255), (20, 10, 180, 240))

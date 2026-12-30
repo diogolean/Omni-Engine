@@ -34,6 +34,40 @@ XFADE_S = 0.0
 
 
 _LAYER_IMAGES: dict[str, Image.Image] = {}
+# dock.key_backdrop keys its cache by id(image). CPython reuses an id as soon
+# as the source is freed, and the next key then returns the previous plate.
+_KEY_SOURCES: list[Image.Image] = []
+
+
+def _pin_key_source(img: Image.Image) -> Image.Image:
+    """Keep a key_backdrop source alive so its id cannot be reused."""
+    _KEY_SOURCES.append(img)
+    if len(_KEY_SOURCES) > 128:
+        live = dock._KEYED
+        _KEY_SOURCES[:] = [held for held in _KEY_SOURCES if id(held) in live]
+        _KEY_SOURCES.append(img)
+    return img
+
+
+def _open_stage_edge(img: Image.Image) -> Image.Image:
+    """Let a black stage key when a warp left the border transparent.
+
+    ``dock.key_backdrop`` flood-fills pure black that touches the canvas edge.
+    A camera warp can leave that border at alpha 0 and the card just inside it
+    opaque, so the fill never starts and the bust stays on a rectangle. Painting
+    a transparent border as opaque black lets the existing key reach the card.
+    An already-opaque black stage is left alone.
+    """
+    arr = np.array(img.convert("RGBA"))
+    edge = np.zeros(arr.shape[:2], dtype=bool)
+    edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+    clear = edge & (arr[..., 3] <= 8)
+    if not clear.any() or bool(np.all(arr[..., 3][edge] > 8)):
+        return img
+    opened = arr.copy()
+    opened[clear, :3] = 0
+    opened[clear, 3] = 255
+    return Image.fromarray(opened)
 
 
 def layer_image(img: Image.Image | str) -> Image.Image:
@@ -287,10 +321,15 @@ def load_rig_view(view: dict[str, Any], scale: float, light: Light | None = None
         with Image.open(layer["url"]) as im:
             img = im.convert("RGBA")
         if layer["name"] in dock.STAGE_LAYERS:
-            img = dock.key_backdrop(img)
+            prepared = _pin_key_source(_open_stage_edge(img))
+            img = dock.key_backdrop(prepared)
         w, h = max(1, round(layer["w"] * scale)), max(1, round(layer["h"] * scale))
         img, xy = img.resize((w, h), Image.LANCZOS), (round(layer["x"] * scale), round(layer["y"] * scale))
-        return (look.lit_layer(img, xy, size, light, rim) if light else img), xy
+        # A fresh copy, pinned, so seat_parts cannot key this layer under a
+        # recycled id and paste an unscaled head back onto the stage.
+        img = img.copy()
+        lit = look.lit_layer(img, xy, size, light, rim) if light else img
+        return _pin_key_source(lit), xy
 
     rv = RigView(size=size, side=light.side if light else 1)
     mq = view.get("mouthQA") or {}
