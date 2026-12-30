@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "**": false,
+      "main": true
+    }
+  },
+  "services": {
+    "core": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "deploy/docker/Dockerfile.animind-core-vercel"
+    }
+  },
+  "rewrites": [
+    { "source": "/(.*)", "destination": { "service": "core" } }
+  ]
+}

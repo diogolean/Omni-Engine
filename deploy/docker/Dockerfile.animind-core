@@ -2,6 +2,7 @@
 # Build from the repository root:
 #   docker build -f deploy/docker/Dockerfile.animind-core -t animind-core .
 # GPU is optional. BiRefNet on CPU needs >=16 GiB available RAM.
+# The Vercel image is Dockerfile.animind-core-vercel.
 
 FROM python:3.12-slim-bookworm
 
@@ -20,13 +21,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        ffmpeg \
         libgl1 \
         libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/omni-engine
 
-COPY requirements-ci.txt products/animind_core/requirements.txt ./
+COPY requirements-ci.txt products/animind_core/requirements.txt products/animind_core/requirements-serverless.txt ./
 RUN pip install --no-cache-dir -r requirements-ci.txt \
     && pip install --no-cache-dir -r requirements.txt
 

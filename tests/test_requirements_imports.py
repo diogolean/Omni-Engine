@@ -25,6 +25,7 @@ _DIST: dict[str, frozenset[str]] = {
     "skia": frozenset({"skia-python"}),
     "imageio_ffmpeg": frozenset({"imageio-ffmpeg"}),
     "botocore": frozenset({"boto3"}),
+    "vercel": frozenset({"vercel-blob"}),
     "edge_tts": frozenset({"edge-tts"}),
     "google.genai": frozenset({"google-genai"}),
     "google.auth": frozenset({"google-auth"}),
