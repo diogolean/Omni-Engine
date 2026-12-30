@@ -16,6 +16,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -277,18 +278,74 @@ def _face_error(frame: np.ndarray, ref: np.ndarray, box: list[float]) -> float:
     return float(np.mean(np.abs(delta)))
 
 
+def _face_crop(frame: np.ndarray, box: list[float]) -> np.ndarray | None:
+    x0, y0, x1, y1 = (int(v) for v in box)
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return None
+    return frame[y0:y1, x0:x1]
+
+
+def _face_edges(frame: np.ndarray, box: list[float]) -> np.ndarray | None:
+    """Internal face edges: brow, eye, mustache, and the other drawn strokes."""
+    crop = _face_crop(frame, box)
+    if crop is None:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 40, 110)
+    margin = 4
+    edges[:margin] = 0
+    edges[-margin:] = 0
+    edges[:, :margin] = 0
+    edges[:, -margin:] = 0
+    return edges
+
+
+def _edge_cover(source: np.ndarray, dest: np.ndarray, radius: int = 3) -> float:
+    """Share of ``source`` edge pixels that land on an edge in ``dest``."""
+    ink = source > 0
+    if not ink.any():
+        return 0.0
+    near = cv2.dilate(dest, np.ones((radius * 2 + 1, radius * 2 + 1), np.uint8))
+    return float((ink & (near > 0)).sum() / ink.sum())
+
+
+def _doubled_edges(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: list[float]) -> dict[str, Any]:
+    """True when the face carries the unique strokes of both views at once."""
+    edges_a = _face_edges(view_a, box)
+    edges_b = _face_edges(view_b, box)
+    edges_f = _face_edges(frame, box)
+    if edges_a is None or edges_b is None or edges_f is None:
+        return {"ghostDoubled": False, "ghostCoverA": 0.0, "ghostCoverB": 0.0}
+    near_a = cv2.dilate(edges_a, np.ones((7, 7), np.uint8))
+    near_b = cv2.dilate(edges_b, np.ones((7, 7), np.uint8))
+    unique_a = np.where((edges_a > 0) & (near_b == 0), 255, 0).astype(np.uint8)
+    unique_b = np.where((edges_b > 0) & (near_a == 0), 255, 0).astype(np.uint8)
+    cover_a = _edge_cover(unique_a, edges_f)
+    cover_b = _edge_cover(unique_b, edges_f)
+    doubled = int((unique_a > 0).sum()) >= 40 and int((unique_b > 0).sum()) >= 40 and cover_a >= 0.5 and cover_b >= 0.5
+    return {
+        "ghostDoubled": doubled,
+        "ghostCoverA": round(cover_a, 3),
+        "ghostCoverB": round(cover_b, 3),
+    }
+
+
 def ghost_score(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: list[float]) -> dict[str, Any]:
-    """A face is a ghost when the mix of two views explains it better than either view alone."""
+    """A face is a ghost when the mix explains it, or when both views' strokes are drawn."""
     err_a = _face_error(frame, view_a, box)
     err_b = _face_error(frame, view_b, box)
     mix = (view_a.astype(np.float32) + view_b.astype(np.float32)) * 0.5
     err_mix = _face_error(frame, mix, box)
     single = min(err_a, err_b)
-    ghost = err_mix + 2.0 < single and single > 8.0
+    mixed = err_mix + 2.0 < single and single > 8.0
+    doubled = _doubled_edges(frame, view_a, view_b, box)
     return {
-        "ghost": ghost,
+        "ghost": mixed or doubled["ghostDoubled"],
         "ghostMixErr": round(err_mix, 2),
         "ghostSingleErr": round(single, 2),
+        **doubled,
     }
 
 

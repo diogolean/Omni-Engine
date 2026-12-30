@@ -103,6 +103,25 @@ def test_a_mixed_face_fails_the_ghost_gate():
     box = [0, 0, 80, 80]
     assert isolated.ghost_score(mixed, front, side, box)["ghost"]
     assert not isolated.ghost_score(front, front, side, box)["ghost"]
+
+
+def test_doubled_face_strokes_fail_the_ghost_gate():
+    """Both brows, eyes, or mustaches drawn opaque is a ghost even when it is not a half mix."""
+    front = np.full((80, 80, 3), 180, np.uint8)
+    side = np.full((80, 80, 3), 180, np.uint8)
+    front[14:20, 8:36] = (36, 28, 22)
+    front[28:40, 12:30] = (36, 28, 22)
+    front[52:60, 16:40] = (36, 28, 22)
+    side[22:28, 42:72] = (36, 28, 22)
+    side[34:46, 46:68] = (36, 28, 22)
+    side[58:66, 40:68] = (36, 28, 22)
+    doubled = front.copy()
+    doubled[side[:, :, 0] < 80] = side[side[:, :, 0] < 80]
+    box = [0, 0, 80, 80]
+    score = isolated.ghost_score(doubled, front, side, box)
+    assert score["ghost"]
+    assert score["ghostDoubled"]
+    assert not isolated.ghost_score(front, front, side, box)["ghostDoubled"]
     held = {
         "view": "front", "speaking": False, "head": [0, 0, 80, 80], "defects": [],
         "lids": "closed", "turning": False, "blend": 0.0, "silhouetteIou": 0.99, "edgePx": 2.0, "ghost": False,
