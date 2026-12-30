@@ -42,3 +42,6 @@ portfolio_showcase
 _agent_log
 *.log
 .DS_Store
+
+# Local scratch (.cursor/rules/workspace-hygiene.mdc).
+**/.tmp

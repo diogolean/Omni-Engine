@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
 
+import cv2
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
@@ -404,7 +405,7 @@ class Scene:
         self.topic = topic
         self._plan_titles()
         self.shots = self._plan_shots()
-        self._cache: dict[Any, Image.Image] = {}
+        self._cache: dict[Any, Any] = {}
         self.trace: list[dict[str, Any]] = []
         self._mouth_log: list[dict[str, Any]] = []
         self._face_log: list[dict[str, Any]] = []
@@ -1109,6 +1110,13 @@ class Scene:
             level += (target - level) * look.ease((t - start) / FLOOR_EASE_S)
         return level
 
+    def _pixels(self, plate: Image.Image) -> np.ndarray:
+        """Pixels of a plate that does not change during the scene."""
+        key = ("pixels", id(plate))
+        if key not in self._cache:
+            self._cache[key] = np.asarray(plate)
+        return self._cache[key]
+
     def _shoot(self, stage: Image.Image, shot: Shot, drift: tuple[float, float, float], blur: float) -> Image.Image:
         size = (self.OW, self.OH)
 
@@ -1118,14 +1126,14 @@ class Scene:
         lo, hi, w = look.dof_level(shot.zoom, len(self.far_dof))
 
         def plate(stack: list[Image.Image], depth: str) -> Image.Image:
-            img = stack[lo].transform(size, Image.AFFINE, aff(depth), Image.BILINEAR)
+            img = _warp(self._pixels(stack[lo]), size, aff(depth))
             if hi != lo and w > 0.02:  # between two lens settings: blend them (continuous focus pull)
-                img = Image.blend(img, stack[hi].transform(size, Image.AFFINE, aff(depth), Image.BILINEAR), w)
+                img = Image.blend(img, _warp(self._pixels(stack[hi]), size, aff(depth)), w)
             return img
 
         out = plate(self.far_dof, "far").convert("RGBA")
         out.alpha_composite(plate(self.mid_dof, "mid"))
-        out.alpha_composite(stage.transform(size, Image.AFFINE, aff("stage", SS), Image.BILINEAR))
+        out.alpha_composite(_warp(np.asarray(stage), size, aff("stage", SS)))
         if blur > 0.05:  # whip pan: horizontal motion blur
             smear = out.resize((self.OW // 40, self.OH), Image.BOX).resize(size, Image.BICUBIC)
             out = Image.blend(out, smear, min(0.92, blur))
@@ -1346,6 +1354,21 @@ class Scene:
     def frames(self) -> Iterator[np.ndarray]:
         for i in range(max(1, math.ceil(self.duration_s * self.fps))):
             yield np.asarray(self.frame(i / self.fps).convert("RGB"))
+
+
+def _warp(pixels: np.ndarray, size: tuple[int, int], coeffs: tuple[float, ...]) -> Image.Image:
+    """``Image.transform(AFFINE, BILINEAR)`` through OpenCV, several times faster per frame.
+
+    Pillow samples at pixel centres (x + 0.5) and OpenCV at integer coordinates, hence the offsets.
+    """
+    a, b, c, d, e, f = coeffs
+    matrix = np.array([
+        [a, b, c + (a + b - 1) / 2],
+        [d, e, f + (d + e - 1) / 2],
+    ])
+    return Image.fromarray(cv2.warpAffine(
+        pixels, matrix, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT,
+    ))
 
 
 def vertical_cy(zoom: float, face_at: float = V_FACE_AT) -> float:

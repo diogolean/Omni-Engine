@@ -58,6 +58,7 @@ _ALLOWED_ROOT = {
     "tests",
     "tools",
     "utils",
+    "vercel.json",
 }
 
 

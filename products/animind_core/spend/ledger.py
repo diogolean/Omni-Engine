@@ -1,12 +1,21 @@
-"""Postgres ledger. Reservations are atomic. Nothing here is process-local."""
+"""Spend ledger. Reservations are atomic. Nothing here is process-local.
+
+Postgres (``ANIMIND_SPEND_DATABASE_URL``) is the ledger. A single host with a
+persistent disk may use :mod:`sqlite_ledger` instead; see :func:`backend`.
+"""
 from __future__ import annotations
 
 import os
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from . import sqlite_ledger
+
+# A killed process never settles its call. Its slot is freed after this, and
+# the money stays counted because the provider may have charged it.
+ABANDONED_S = 900
 _SCHEMA = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 _READY: set[str] = set()
 _LOCK = threading.Lock()
@@ -28,11 +37,21 @@ def schema_name() -> str:
     return raw
 
 
+def backend() -> str | None:
+    """``postgres``, ``sqlite``, or ``None`` when no ledger can enforce the caps."""
+    if database_url():
+        return "postgres"
+    from products.animind_core import serverless  # noqa: PLC0415
+
+    wanted = (os.getenv("ANIMIND_SPEND_LEDGER") or "").strip().lower() == "sqlite"
+    return "sqlite" if wanted and not serverless.ephemeral_disk() else None
+
+
 def configured() -> bool:
-    return bool(database_url())
+    return backend() is not None
 
 
-def _connect():
+def connect():
     try:
         import psycopg
     except ImportError as exc:
@@ -56,7 +75,7 @@ def ensure() -> None:
         if schema in _READY:
             return
         try:
-            with _connect() as conn:
+            with connect() as conn:
                 _bootstrap(conn)
                 conn.commit()
         except LedgerUnavailable:
@@ -69,9 +88,11 @@ def ensure() -> None:
 def ping() -> bool:
     if not configured():
         return False
+    if backend() == "sqlite":
+        return sqlite_ledger.ping()
     try:
         ensure()
-        with _connect() as conn:
+        with connect() as conn:
             conn.execute("SELECT 1")
             conn.rollback()
         return True
@@ -305,15 +326,40 @@ def _hash(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
+def release_abandoned() -> None:
+    """Settle calls whose process died, so they stop holding a concurrency slot."""
+    before = _now() - timedelta(seconds=ABANDONED_S)
+    if backend() == "sqlite":
+        found = sqlite_ledger.stale(before)
+    else:
+        ensure()
+        try:
+            with connect() as conn:
+                found = [row[0] for row in conn.execute(
+                    "SELECT id FROM animind_core_spend_entries WHERE status = 'reserved' AND created_at < %s",
+                    (before,),
+                ).fetchall()]
+                conn.rollback()
+        except LedgerUnavailable:
+            raise
+        except Exception as exc:
+            raise LedgerUnavailable() from exc
+    for entry_id in found:
+        settle(entry_id, "uncertain", {"reason": "abandoned"})
+
+
 def reserve(entry: dict[str, Any], cents: int, limits: Any) -> str:
     """Return ``ok``, ``replay``, or a block code. The entry is inserted only on ``ok``."""
-    ensure()
+    release_abandoned()
     now = _now()
     user_scope = f"user:{entry['user_id']}:day:{now.date().isoformat()}"
     origin_ref = str(entry.get("origin_ref") or _hash(str(entry.get("origin") or "unknown")))
+    if backend() == "sqlite":
+        return sqlite_ledger.reserve(entry, cents, limits, user_scope=user_scope, origin_ref=origin_ref)
+    ensure()
     origin_scope = f"origin:{origin_ref}"
     try:
-        with _connect() as conn:
+        with connect() as conn:
             row = conn.execute(
                 """
                 SELECT animind_core_spend_reserve(
@@ -352,9 +398,12 @@ def insert_status(entry: dict[str, Any]) -> None:
     """A blocked or unbilled row. It does not move a hold."""
     if not configured():
         return
+    if backend() == "sqlite":
+        sqlite_ledger.insert_status(entry)
+        return
     ensure()
     try:
-        with _connect() as conn:
+        with connect() as conn:
             _insert(conn, entry)
             conn.commit()
     except LedgerUnavailable:
@@ -395,10 +444,13 @@ def _insert(conn, entry: dict[str, Any]) -> None:
 
 
 def settle(entry_id: str, status: str, patch: dict[str, Any]) -> None:
-    ensure()
     keep = status in {"succeeded", "uncertain"}
+    if backend() == "sqlite":
+        sqlite_ledger.settle(entry_id, status, patch, keep=keep)
+        return
+    ensure()
     try:
-        with _connect() as conn:
+        with connect() as conn:
             row = conn.execute(
                 "SELECT reserved_cents, user_id, hold_scope, status, origin_ref "
                 "FROM animind_core_spend_entries WHERE id = %s FOR UPDATE",
@@ -469,8 +521,10 @@ def rows_for_job(job_ref: str) -> list[dict[str, Any]]:
     if not job_ref or not configured():
         return []
     try:
+        if backend() == "sqlite":
+            return sqlite_ledger.rows_for_job(job_ref)
         ensure()
-        with _connect() as conn:
+        with connect() as conn:
             cur = conn.execute(
                 """
                 SELECT id, request_id, attempt, job_ref, user_id, operation, provider, model, status, block,
@@ -493,9 +547,12 @@ def rows_for_job(job_ref: str) -> list[dict[str, Any]]:
 
 def admin_summary() -> dict[str, Any]:
     """Sanitized operational spend book. The HTTP layer enforces super-admin."""
+    if backend() == "sqlite":
+        groups, held = sqlite_ledger.admin_summary()
+        return _spend_book(groups, held)
     ensure()
     try:
-        with _connect() as conn:
+        with connect() as conn:
             cur = conn.execute(
                 """
                 SELECT created_at::date AS day, user_id, operation, provider, model, status,
@@ -521,22 +578,26 @@ def admin_summary() -> dict[str, Any]:
             hold_columns = [desc.name for desc in hold_cur.description]
             holds = [dict(zip(hold_columns, row)) for row in hold_cur.fetchall()]
             conn.rollback()
-            return {
-                "schema": "animind.spendBook.v1",
-                "currency": "USD",
-                "authority": "animind_core",
-                "groups": groups,
-                "holds": holds,
-            }
+            return _spend_book(groups, holds)
     except LedgerUnavailable:
         raise
     except Exception as exc:
         raise LedgerUnavailable() from exc
 
 
+def _spend_book(groups: list[dict[str, Any]], held: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "schema": "animind.spendBook.v1",
+        "currency": "USD",
+        "authority": "animind_core",
+        "groups": groups,
+        "holds": held,
+    }
+
+
 def count_entries() -> int:
     ensure()
-    with _connect() as conn:
+    with connect() as conn:
         row = conn.execute("SELECT count(*) FROM animind_core_spend_entries").fetchone()
         conn.rollback()
         return int(row[0])
@@ -545,7 +606,7 @@ def count_entries() -> int:
 def dump_text() -> str:
     """Every stored column, for tests that forbid prompts and secrets."""
     ensure()
-    with _connect() as conn:
+    with connect() as conn:
         cur = conn.execute("SELECT * FROM animind_core_spend_entries")
         text = "\n".join(str(row) for row in cur.fetchall())
         replay = conn.execute("SELECT user_id, idempotency_key, body_hash, resource_id, status FROM animind_core_spend_replay")
@@ -555,8 +616,10 @@ def dump_text() -> str:
 
 
 def holds() -> dict[str, dict[str, int]]:
+    if backend() == "sqlite":
+        return sqlite_ledger.holds()
     ensure()
-    with _connect() as conn:
+    with connect() as conn:
         rows = conn.execute(
             "SELECT scope, reserved_cents, settled_cents, limit_cents FROM animind_core_spend_holds"
         ).fetchall()
@@ -565,17 +628,20 @@ def holds() -> dict[str, dict[str, int]]:
 
 
 def find_replay(user_id: str, key: str) -> dict[str, Any] | None:
-    ensure()
-    with _connect() as conn:
-        row = conn.execute(
-            """
-            SELECT body_hash, resource_id, status, created_at
-            FROM animind_core_spend_replay
-            WHERE user_id = %s AND idempotency_key = %s
-            """,
-            (user_id, key),
-        ).fetchone()
-        conn.rollback()
+    if backend() == "sqlite":
+        row = sqlite_ledger.find_replay(user_id, key)
+    else:
+        ensure()
+        with connect() as conn:
+            row = conn.execute(
+                """
+                SELECT body_hash, resource_id, status, created_at
+                FROM animind_core_spend_replay
+                WHERE user_id = %s AND idempotency_key = %s
+                """,
+                (user_id, key),
+            ).fetchone()
+            conn.rollback()
     if not row:
         return None
     created = row[3]
@@ -588,8 +654,11 @@ def find_replay(user_id: str, key: str) -> dict[str, Any] | None:
 
 
 def save_replay(user_id: str, key: str, body_hash: str, resource_id: str | None, status: int) -> None:
+    if backend() == "sqlite":
+        sqlite_ledger.save_replay(user_id, key, body_hash, resource_id, status)
+        return
     ensure()
-    with _connect() as conn:
+    with connect() as conn:
         conn.execute(
             """
             INSERT INTO animind_core_spend_replay (user_id, idempotency_key, body_hash, resource_id, status, created_at)

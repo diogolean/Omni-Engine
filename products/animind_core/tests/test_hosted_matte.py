@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from products.animind_core import assemble_body, hosted_matte, rig
 from products.animind_core.spend.guard import SpendDenied
@@ -55,42 +55,10 @@ def test_default_provider_is_auto_and_skips_local_birefnet(monkeypatch):
     assert hosted_matte.resolve_provider() == "chroma"
     matte = hosted_matte.open_matte()
     try:
-        assert isinstance(matte, hosted_matte.ChromaMatte)
+        assert isinstance(matte, hosted_matte.AutoMatte)
         assert not isinstance(matte, rig.BiRefNetMatte)
     finally:
         matte.close()
-
-
-def test_auto_prefers_fal_when_fal_key_exists(monkeypatch):
-    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "auto")
-    _clear_matte_keys(monkeypatch)
-    monkeypatch.setenv("FAL_KEY", "fal-test-key")
-    monkeypatch.setenv("REPLICATE_API_TOKEN", "r8-test-token")
-    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
-    assert hosted_matte.resolve_provider() == "fal"
-    matte = hosted_matte.open_matte()
-    assert isinstance(matte, hosted_matte.HostedMatte)
-    assert matte.provider == "fal"
-
-
-def test_auto_uses_replicate_when_fal_key_is_absent(monkeypatch):
-    monkeypatch.delenv("ANIMIND_MATTE_PROVIDER", raising=False)
-    _clear_matte_keys(monkeypatch)
-    monkeypatch.setenv("REPLICATE_API_TOKEN", "r8-test-token")
-    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
-    assert hosted_matte.resolve_provider() == "replicate"
-    matte = hosted_matte.open_matte()
-    assert isinstance(matte, hosted_matte.HostedMatte)
-    assert matte.provider == "replicate"
-
-
-def test_auto_uses_gemini_when_only_gemini_key_exists(monkeypatch):
-    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "auto")
-    _clear_matte_keys(monkeypatch)
-    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
-    assert hosted_matte.resolve_provider() == "gemini"
-    matte = hosted_matte.open_matte()
-    assert isinstance(matte, hosted_matte.GeminiMatte)
 
 
 def test_auto_skips_hosted_cutout_without_keys(monkeypatch):
@@ -345,34 +313,158 @@ def test_gemini_missing_key_names_the_env_var(monkeypatch):
         hosted_matte.open_matte()
 
 
-def test_generation_on_refuses_gemini_matte_before_the_socket(monkeypatch, plate):
-    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "auto")
+PRICED = """{"version": "t1", "entries": [{"provider": "fal", "model": "fal-ai/birefnet", "unit": "image",
+ "microUsd": 5000, "source": "test", "sourceDate": "2026-12-30"}]}"""
+
+
+@pytest.fixture()
+def bust() -> Image.Image:
+    image = Image.new("RGB", (200, 250), (255, 0, 255))
+    ImageDraw.Draw(image).ellipse((50, 40, 150, 210), fill=(240, 200, 160))
+    return image
+
+
+@pytest.fixture()
+def auto(monkeypatch):
     _clear_matte_keys(monkeypatch)
-    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
-    monkeypatch.setenv("ANIMIND_GENERATION", "1")
-    monkeypatch.delenv("ANIMIND_SPEND_DATABASE_URL", raising=False)
-
-    def forbidden(*_a, **_k):
-        raise AssertionError("paid Gemini socket opened")
-
-    monkeypatch.setattr(
-        "products.aiwake.animator.factory.create_puppet.generate_character_image",
-        forbidden,
-    )
-    with pytest.raises(SpendDenied):
-        hosted_matte.open_matte()(plate)
-
-
-def test_spend_denial_does_not_fall_back_to_chroma(monkeypatch, plate):
+    for name in ("ANIMIND_PRICE_TABLE_JSON", "ANIMIND_GENERATION"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "auto")
-    _clear_matte_keys(monkeypatch)
+
+
+def test_auto_without_a_hosted_key_cuts_the_backdrop_for_free(auto, bust):
+    assert hosted_matte.describe() == {
+        "requested": "auto", "active": "chroma", "paid": False,
+        "reason": "FAL_KEY is not set; REPLICATE_API_TOKEN is not set",
+    }
+    matte = hosted_matte.open_matte()
+    cut = matte(bust)
+    assert cut.getpixel((2, 2))[3] == 0
+    assert cut.getpixel((100, 120)) == (240, 200, 160, 255)
+    assert matte.report() == {"provider": "chroma", "warnings": []}
+
+
+def test_auto_says_when_the_backdrop_was_not_flat(auto):
+    noise = Image.effect_noise((200, 250), 120).convert("RGB")
+    matte = hosted_matte.open_matte()
+    matte(noise)
+    assert matte.report()["warnings"]
+
+
+def test_auto_needs_a_published_price_as_well_as_the_key(auto, monkeypatch):
     monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    assert hosted_matte.describe()["active"] == "chroma"
+    assert "no published price for fal-ai/birefnet" in hosted_matte.describe()["reason"]
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
+    assert hosted_matte.describe() == {"requested": "auto", "active": "fal", "paid": True, "reason": None}
+
+
+def test_auto_takes_fal_then_replicate(auto, monkeypatch):
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED.replace("]}", """,
+        {"provider": "replicate", "model": "men1scus/birefnet", "unit": "image", "microUsd": 5000,
+         "source": "test", "sourceDate": "2026-12-30"}]}"""))
+    monkeypatch.setenv("REPLICATE_API_TOKEN", "r8-test-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    assert hosted_matte.resolve_provider() == "replicate"
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    assert hosted_matte.resolve_provider() == "fal"
+
+
+def _gemini(monkeypatch, answer) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def generate(_prompt, destination, **kwargs):
+        calls.append(kwargs)
+        answer(destination)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setattr("products.aiwake.animator.factory.create_puppet.generate_character_image", generate)
+    return calls
+
+
+def test_a_flat_backdrop_never_pays_gemini(auto, monkeypatch, bust):
+    calls = _gemini(monkeypatch, lambda _path: pytest.fail("the free key was enough"))
+    matte = hosted_matte.open_matte()
+    matte(bust)
+    assert calls == []
+    assert matte.report()["provider"] == "chroma"
+
+
+def test_gemini_rescues_a_backdrop_the_key_cannot_read(auto, monkeypatch):
+    noise = Image.effect_noise((200, 250), 120).convert("RGB")
+
+    def segment(path):
+        mask = Image.new("RGB", (400, 500), (0, 0, 0))
+        draw = ImageDraw.Draw(mask)
+        draw.ellipse((100, 80, 300, 420), fill=(240, 200, 160))
+        draw.ellipse((180, 200, 220, 240), fill=(0, 0, 0))  # a pupil
+        mask.save(path, format="PNG")
+
+    calls = _gemini(monkeypatch, segment)
+    matte = hosted_matte.open_matte()
+    cut = matte(noise)
+    assert calls[0]["aspect_ratio"] == "4:5", "a square plate would be stretched over a 4:5 picture"
+    assert cut.getpixel((2, 2))[3] == 0
+    assert cut.getpixel((100, 110))[3] == 255, "dark ink inside the subject is not a hole"
+    assert cut.getpixel((100, 160))[:3] == noise.getpixel((100, 160))
+    assert matte.report() == {"provider": "gemini", "warnings": []}
+
+
+def test_a_refused_spend_opens_no_socket_and_keeps_the_free_cut(auto, monkeypatch, bust):
+    calls = _gemini(monkeypatch, lambda _path: pytest.fail("paid Gemini socket opened"))
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
     monkeypatch.setenv("ANIMIND_GENERATION", "1")
     monkeypatch.delenv("ANIMIND_SPEND_DATABASE_URL", raising=False)
+    monkeypatch.setattr(httpx, "post", lambda *_a, **_k: pytest.fail("paid socket opened"))
+    matte = hosted_matte.open_matte()
+    assert matte(bust).getpixel((100, 120))[3] == 255
+    matte(Image.effect_noise((200, 250), 120).convert("RGB"))
+    assert calls == []
+    assert [fault.split(":")[0] for fault in matte.report()["faults"]] == ["fal", "gemini"]
+    assert matte.report()["warnings"], "an uneven backdrop is still reported"
 
-    def forbidden(*_a, **_k):
-        raise AssertionError("paid socket opened")
 
-    monkeypatch.setattr(httpx, "post", forbidden)
-    with pytest.raises(SpendDenied):
-        hosted_matte.open_matte()(plate)
+def test_auto_keeps_the_character_when_the_provider_fails(auto, monkeypatch, bust):
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
+    calls = []
+    monkeypatch.setattr(httpx, "post", lambda *_a, **_k: calls.append(1) or _Response(status_code=500, payload={}))
+    matte = hosted_matte.open_matte()
+    assert matte(bust).getpixel((2, 2))[3] == 0
+    matte(bust)
+    assert len(calls) == 1, "a provider that failed is not asked again for this character"
+    assert matte.report()["provider"] == "chroma"
+    assert "HTTP 500" in matte.report()["faults"][0]
+
+
+def test_health_names_a_missing_secret_without_failing(monkeypatch):
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "fal")
+    monkeypatch.delenv("FAL_KEY", raising=False)
+    assert hosted_matte.describe() == {
+        "requested": "fal", "active": None, "paid": True, "reason": "FAL_KEY is not set",
+    }
+    monkeypatch.setenv("ANIMIND_MATTE_PROVIDER", "nope")
+    assert hosted_matte.describe()["requested"] == "invalid"
+
+
+def test_each_view_is_one_paid_cut_and_a_repeat_is_free(monkeypatch, tmp_path, bust, plate):
+    from products.animind_core.spend import ledger
+    from products.animind_core.spend.guard import frame_scope, open_frame
+    from products.animind_core.tests.test_spend_guard import _limits
+
+    _limits(monkeypatch, "public", ANIMIND_SPEND_LEDGER="sqlite")
+    monkeypatch.delenv("ANIMIND_SPEND_DATABASE_URL")
+    monkeypatch.setenv("ANIMIND_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    monkeypatch.setenv("ANIMIND_PRICE_TABLE_JSON", PRICED)
+    calls = []
+    monkeypatch.setattr(
+        httpx, "post", lambda *_a, **_k: calls.append(1) or _Response(payload={"image": {"url": _data_uri(_png())}}),
+    )
+    with frame_scope(open_frame(user_ref="u", role="user", request="req_views", origin="test")):
+        matte = hosted_matte.HostedMatte("fal")
+        for view in (bust, plate, bust):
+            matte(view)
+    assert len(calls) == 2
+    assert ledger.holds()["global"]["settled"] == 2

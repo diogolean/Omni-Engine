@@ -8,8 +8,8 @@ from typing import Any, Callable
 from fastapi import HTTPException, Request
 
 from . import contract, ledger
-from .guard import SpendDenied, frame_scope, open_frame, request_id, user_hash
-from .limits import read_limits, request_over_cap
+from .guard import SpendDenied, frame_scope, lift_disabled, open_frame, request_id, user_hash
+from .limits import request_over_cap
 
 _USER = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _KEY = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
@@ -96,7 +96,7 @@ def protect(request: Request, body: dict[str, Any], operation: str, handler: Cal
     )
     frame.idempotency_key = key
     if _trusted_admin(request) and frame.block == "disabled":
-        _lift_disabled_for_admin(frame)
+        lift_disabled(frame)
     digest = body_hash(body if isinstance(body, dict) else {"_": str(type(body))})
     with frame_scope(frame):
         if operation in {"render", "character", "avatar"} and frame.block == "ledger":
@@ -115,6 +115,8 @@ def protect(request: Request, body: dict[str, Any], operation: str, handler: Cal
             result = handler()
         except SpendDenied as exc:
             raise http_error(exc.block) from exc
+        except ledger.LedgerUnavailable:
+            raise http_error("ledger") from None
         if not isinstance(result, dict):
             result = {"result": result}
         result = dict(result)
@@ -128,20 +130,6 @@ def _trusted_admin(request: Request) -> bool:
     from products.animind_core.admin_auth import trusted  # noqa: PLC0415
 
     return trusted(request.headers.get("x-animind-admin"))
-
-
-def _lift_disabled_for_admin(frame) -> None:
-    """An admin may pass the global off switch. The ledger and the cap stay."""
-    limits = read_limits()
-    if limits is None:
-        frame.block = "unavailable"
-        return
-    if not ledger.configured() or not ledger.ping():
-        frame.block = "ledger"
-        frame.limits = limits
-        return
-    frame.block = None
-    frame.limits = limits
 
 
 def _origin() -> str:
@@ -165,7 +153,7 @@ def _replay(frame, user_ref: str, key: str, digest: str, operation: str, body: d
         return build(body)
     if operation == "render":
         from products.animind_core import render
-        job = render.get(str(found.get("resource_id") or ""))
+        job = render.get(str(found.get("resource_id") or ""), user_ref)
         if job is not None:
             return job
         return {"id": found.get("resource_id"), "status": "unknown", "progress": 0.0, "replay": True}

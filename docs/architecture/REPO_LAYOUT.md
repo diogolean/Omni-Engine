@@ -14,7 +14,7 @@ Tracked at the repository root:
 | Entry points | `main.py`, `config.py`, `channel_loader.py`, `layer_wiring.py`. `run_main_noupload.py` is an allowed entry point when it is added. Do not rename it. |
 | Project config | `pyproject.toml`, `requirements.txt`, `requirements-ci.txt`, `requirements-docker.txt`, `.env.example`, `.pre-commit-config.yaml`, `.gitleaksignore` |
 | Containers and CI | `.dockerignore`, `.github/` |
-| Deploy | `deploy/` |
+| Deploy | `deploy/`, `vercel.json` (Animind CORE only; it points at `deploy/docker/Dockerfile.animind-core-vercel`) |
 | Packages | `accounts/`, `agents/`, `animation/`, `channels_config/`, `config/`, `core/`, `distribution/`, `engine/`, `models_avatar/`, `modules/`, `portfolio_showcase/`, `production/`, `products/`, `quality/`, `shared/`, `utils/` |
 | Support trees | `assets/`, `docs/`, `Fonts/`, `scripts/` (compat shims until the scheduler cycles), `tests/`, `tools/` |
 | Shims until the scheduler cycles | `infra/` (`infra.runpod` and `infra.serverless` re-export `deploy.runpod`) |

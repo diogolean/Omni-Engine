@@ -65,8 +65,10 @@ def preflight() -> dict[str, Any]:
         if limits is not None and isinstance(detect, TokenRate)
         else None
     )
-    request_micro = (
-        image_micro * rig.MAX_IMAGE_CALLS + detect_micro * rig.MAX_DETECT_CALLS
+    images = rig.max_image_calls()
+    # The ledger holds whole cents per call, so the request needs the sum of the rounded holds.
+    request_cents = (
+        micro_to_cents(image_micro) * images + micro_to_cents(detect_micro) * rig.MAX_DETECT_CALLS
         if image_micro is not None and detect_micro is not None
         else None
     )
@@ -79,26 +81,24 @@ def preflight() -> dict[str, Any]:
         "limitsConfigured": limits is not None,
         "imagePricePublished": isinstance(image, ImageRate),
         "detectPricePublished": isinstance(detect, TokenRate),
-        "imageAttempts": limits is not None and limits.max_images >= rig.MAX_IMAGE_CALLS,
+        "imageAttempts": limits is not None and limits.max_images >= images,
         "retries": limits is not None and limits.max_retries + 1 >= rig.MAX_RETRIES,
         "requestBudget": (
             limits is not None
-            and request_micro is not None
-            and limits.request_cents >= micro_to_cents(request_micro)
-            and limits.user_cents >= micro_to_cents(request_micro)
-            and limits.budget_cents >= micro_to_cents(request_micro)
+            and request_cents is not None
+            and min(limits.request_cents, limits.user_cents, limits.budget_cents) >= request_cents
         ),
     }
     requirements = {
         "generationEnabled": "ANIMIND_GENERATION=1",
         "credentialProvisioned": "GEMINI_API_KEY or GOOGLE_API_KEY",
         "diogoApproved": "ANIMIND_AVATAR_SPEND_APPROVED=1 after Diogo approval",
-        "ledgerConfigured": "ANIMIND_SPEND_DATABASE_URL",
-        "ledgerReachable": "reachable ANIMIND_SPEND_DATABASE_URL",
+        "ledgerConfigured": "ANIMIND_SPEND_DATABASE_URL (or ANIMIND_SPEND_LEDGER=sqlite on one persistent host)",
+        "ledgerReachable": "reachable spend ledger",
         "limitsConfigured": "all ANIMIND_SPEND_* limits including REQUEST_CENTS",
         "imagePricePublished": f"official CORE price for {FACTORY_MODEL}",
         "detectPricePublished": f"official CORE price for {DETECT_MODEL}",
-        "imageAttempts": f"ANIMIND_SPEND_MAX_IMAGES>={rig.MAX_IMAGE_CALLS}",
+        "imageAttempts": f"ANIMIND_SPEND_MAX_IMAGES>={images}",
         "retries": f"ANIMIND_SPEND_MAX_RETRIES>={rig.MAX_RETRIES - 1}",
         "requestBudget": "request, UTC user/day, and global cents >= computed request ceiling",
     }
@@ -114,8 +114,7 @@ def preflight() -> dict[str, Any]:
             "detectFeatures": _rate_doc(detect),
         },
         "limits": None if limits is None else {
-            "requestCeilingMicro": request_micro,
-            "requestCeilingCents": None if request_micro is None else micro_to_cents(request_micro),
+            "requestCeilingCents": request_cents,
             "globalCents": limits.budget_cents,
             "userDayCents": limits.user_cents,
             "requestCents": limits.request_cents,

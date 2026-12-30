@@ -39,6 +39,8 @@ class Frame:
     origin: str = "live"
     origin_ref: str = ""
     idempotency_key: str | None = None
+    # time.monotonic() after which no further image is requested. None is no deadline.
+    image_deadline: float | None = None
 
     def job_ref(self) -> str | None:
         return ref_hash(self.job_id)
@@ -86,6 +88,39 @@ def open_frame(*, user_ref: str, role: str, request: str, origin: str = "live", 
         request_id=request, user_ref=user_ref, role=role, block=block, limits=found, origin=origin,
         origin_ref=origin_ref or user_hash(origin or "unknown"),
     )
+
+
+def pack_frame(frame: Frame) -> dict[str, Any]:
+    """What a job needs to reopen this request's frame in another process."""
+    return {
+        "request_id": frame.request_id, "user_ref": frame.user_ref, "role": frame.role,
+        "job_id": frame.job_id, "origin": frame.origin, "origin_ref": frame.origin_ref,
+        "idempotency_key": frame.idempotency_key, "admitted": frame.block is None,
+    }
+
+
+def reopen_frame(packed: dict[str, Any]) -> Frame:
+    """The same identity with this process's limits. A closed ledger still blocks."""
+    frame = open_frame(
+        user_ref=packed["user_ref"], role=packed["role"], request=packed["request_id"],
+        origin=packed["origin"], origin_ref=packed["origin_ref"],
+    )
+    frame.job_id = packed.get("job_id")
+    frame.idempotency_key = packed.get("idempotency_key")
+    if frame.block == "disabled" and packed.get("admitted"):
+        lift_disabled(frame)
+    return frame
+
+
+def lift_disabled(frame: Frame) -> None:
+    """Pass the global off switch for a trusted admin. The ledger and the cap stay."""
+    frame.limits = limit_mod.read_limits()
+    if frame.limits is None:
+        frame.block = "unavailable"
+    elif not ledger.configured() or not ledger.ping():
+        frame.block = "ledger"
+    else:
+        frame.block = None
 
 
 @contextmanager

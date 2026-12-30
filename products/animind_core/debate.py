@@ -11,6 +11,7 @@ persona sheet).
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from typing import Any
@@ -20,12 +21,13 @@ from products.aiwake.models.base import LLMProvider, LLMResponse
 from products.aiwake.room import DebateAborted, DebateRoom, Participant
 from products.aiwake.settings import AiwakeSettings, MemoryConfig, ModelSpec
 
-from . import languages, personas, script, settings
+from . import languages, objects, personas, script, settings
 from .spend.contract import publish as publish_usage
 
 _LOCK = threading.Lock()
 _DEBATES: dict[str, dict[str, Any]] = {}
 _STUB = "fixture."
+_ID = re.compile(r"^[a-f0-9]{12}$")
 _LOOSE = RoomConstraints(
     max_output_chars=80,
     max_sentences=1,
@@ -88,9 +90,12 @@ def get(debate_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
     """The debate for this owner. Anyone else looks the same as a missing id."""
     with _LOCK:
         record = _DEBATES.get(debate_id)
-        if record is None or record.get("_owner") != owner_id:
-            return None
-        return _public(record)
+    if record is None and owner_id and _ID.match(debate_id):
+        path = settings.data_dir() / _rel(owner_id, debate_id)
+        return json.loads(path.read_text(encoding="utf-8")) if objects.restore(path) else None
+    if record is None or record.get("_owner") != owner_id:
+        return None
+    return _public(record)
 
 
 def _request(body: dict[str, Any]) -> tuple[list[str], str, str]:
@@ -192,6 +197,7 @@ def _write(record: dict[str, Any]) -> None:
     path = settings.data_dir() / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(_public(record), ensure_ascii=False), encoding="utf-8")
+    objects.push_file(path)
 
 
 def _rel(owner_id: str | None, debate_id: str) -> str:

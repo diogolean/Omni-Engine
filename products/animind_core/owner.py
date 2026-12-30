@@ -10,7 +10,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from . import settings
+from . import objects, settings
 
 _USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 FILE_SUFFIXES = {".png", ".json", ".wav", ".mp4", ".mp3"}
@@ -36,15 +36,15 @@ def job_rel(owner: str | None, job_id: str) -> str:
 def readable_file(path: str, owner: str | None) -> Path | None:
     """A file the caller may read, or None. Owned trees require the same hash."""
     root = settings.data_dir().resolve()
-    for sub in ("assets", ""):
-        target = (root / sub / path).resolve()
-        if _allowed(target, root, owner):
-            return target
-    return None
+    allowed = [
+        target for sub in ("assets", "")
+        if _allowed(target := (root / sub / path).resolve(), root, owner)
+    ]
+    return next((t for t in allowed if t.is_file()), None) or next((t for t in allowed if objects.restore(t)), None)
 
 
 def _allowed(target: Path, root: Path, owner: str | None) -> bool:
-    if not target.is_relative_to(root) or not target.is_file() or target.suffix not in FILE_SUFFIXES:
+    if not target.is_relative_to(root) or target.suffix not in FILE_SUFFIXES:
         return False
     rel = target.relative_to(root)
     if not rel.parts or rel.parts[0] != "users":

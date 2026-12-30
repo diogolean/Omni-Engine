@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import avatar, casting, portrait, qa, rig, settings, sheet, stick, styles, telemetry
+from . import avatar, casting, objects, portrait, qa, rig, settings, sheet, stick, styles, telemetry
 from .image_models import BudgetExceeded
 
 _LOG = logging.getLogger("animind_core")
@@ -66,12 +66,21 @@ def puppets_dir() -> Path:
     return settings.data_dir() / "assets" / "puppets"
 
 
-def load(character_id: str) -> dict[str, Any] | None:
-    """Saved ``character.json`` for an id made by this core, else None."""
+def find_skin(character_id: str, owner: str | None = None) -> Path | None:
+    """Folder of a saved character: the owner's ``POST /v1/avatars`` puppets, then the shared ones."""
     if not re.fullmatch(r"[a-z0-9_]{1,48}", character_id or ""):
         return None
-    path = puppets_dir() / character_id / "character.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    roots = [settings.data_dir() / "users" / owner / "puppets"] if owner else []
+    for root in (*roots, puppets_dir()):
+        if objects.restore(root / character_id / "character.json"):
+            return root / character_id
+    return None
+
+
+def load(character_id: str) -> dict[str, Any] | None:
+    """Saved ``character.json`` for an id made by this core, else None."""
+    skin = find_skin(character_id)
+    return json.loads((skin / "character.json").read_text(encoding="utf-8")) if skin else None
 
 
 def _with_eye_control(character: dict[str, Any], skin: Path) -> dict[str, Any]:
@@ -399,6 +408,7 @@ def create_character(
         "generatorNote": note,
         "viewStatus": built["viewStatus"],
         "mouthShots": built["mouthShots"],
+        **({"matte": built["matte"]} if built.get("matte") else {}),
         "artStyle": art_style,
         "frontShot": built.get("frontShot", "mock"),
         **({
@@ -449,6 +459,8 @@ def create_character(
         artifact=skin / "character.png",
         metadata={"views": sorted(character["views"]), "type": character_type},
     )
+    if puppets_root is None:
+        objects.push_character(skin)
     return character
 
 
@@ -481,6 +493,7 @@ def regenerate_front(character_id: str, base_url: str) -> dict[str, Any] | None:
         saved["reviewSheetUrl"] = url(sheet.build(skin, saved["name"], saved.get("artStyle", "cartoon")))
         saved["viewsContactSheetUrl"] = url(sheet.build_views(skin, saved["name"]))
     (skin / "character.json").write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    objects.push_character(skin)
     return saved
 
 
@@ -505,4 +518,5 @@ def rerig(character_id: str, base_url: str) -> dict[str, Any] | None:
     saved["reviewSheetUrl"] = url(sheet.build(skin, saved.get("name", character_id), saved.get("artStyle", "cartoon")))
     saved["viewsContactSheetUrl"] = url(sheet.build_views(skin, saved.get("name", character_id)))
     (skin / "character.json").write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    objects.push_character(skin)
     return saved

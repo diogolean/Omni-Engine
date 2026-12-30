@@ -4,8 +4,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
+
+from . import objects
 
 SCHEMA = "animind.puppet.v3"
 _ID = re.compile(r"^[a-z0-9_]{1,48}$")
@@ -17,7 +20,7 @@ def generate_avatar(
     base_url: str,
 ) -> dict[str, Any]:
     """Generate one complete layered puppet without reimplementing its factory."""
-    from . import characters, rig, scene, script, settings  # noqa: PLC0415
+    from . import characters, rig, scene, script, serverless, settings  # noqa: PLC0415
     from .admin_avatar import image_key_present, published_rates  # noqa: PLC0415
     from .spend.guard import SpendDenied, current  # noqa: PLC0415
 
@@ -37,10 +40,13 @@ def generate_avatar(
             raise SpendDenied("approval")
         frame = current()
         limits = frame.limits if frame is not None else None
-        if limits is None or limits.max_images < rig.MAX_IMAGE_CALLS:
+        if limits is None or limits.max_images < rig.max_image_calls():
             raise SpendDenied("over_cap")
         if limits.max_retries + 1 < rig.MAX_RETRIES:
             raise SpendDenied("over_cap")
+        allowed_s = serverless.avatar_deadline_s()
+        if allowed_s is not None:
+            frame.image_deadline = time.monotonic() + allowed_s
     request = {
         **body,
         "name": name,
@@ -74,6 +80,8 @@ def generate_avatar(
             failed.append(f"view_{required}_missing")
     if "mirror" in str((result.get("viewStatus") or {}).get("right") or "").lower():
         failed.append("view_right_reused_mirror")
+    if (result.get("matte") or {}).get("warnings"):
+        failed.append("matte_backdrop_not_flat")
     if result.get("frontEqualsLeft") is True:
         failed.append("view_front_reused_from_left")
     opaque_heads = _opaque_view_heads(root / str(result.get("id") or ""), views)
@@ -193,6 +201,7 @@ def keep(owner: str, result: dict[str, Any]) -> dict[str, Any]:
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(result, indent=2), encoding="utf-8")
     temporary.replace(path)
+    objects.push_character(path.parent)
     return result
 
 
@@ -200,6 +209,7 @@ def get(owner: str | None, character_id: str) -> dict[str, Any] | None:
     if owner is None or not _ID.fullmatch(character_id or ""):
         return None
     path = _root(owner) / character_id / "character.json"
+    objects.restore(path)
     try:
         found = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

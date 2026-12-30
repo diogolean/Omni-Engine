@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
+import shutil
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
+
+from animation.parametric.rhubarb import find_rhubarb
 
 from . import (
     API_VERSION,
@@ -20,6 +25,7 @@ from . import (
     illustrated_scene,
     knowledge,
     languages,
+    objects,
     owner,
     personas,
     portrait,
@@ -27,6 +33,7 @@ from . import (
     puppet_library,
     render,
     scene,
+    serverless,
     settings,
     stage_scene,
     stick,
@@ -34,7 +41,8 @@ from . import (
 )
 from .spend import ledger
 from .spend.contract import publish as publish_usage
-from .spend.http import protect, require_explicit_identity
+from .spend.http import http_error, protect, require_explicit_identity
+from .spend.limits import read_limits
 from .spend.plan import build as build_plan
 
 app = FastAPI(title="Animind core", version="1.0.0")
@@ -53,6 +61,23 @@ if _CORS:
     )
 
 
+class _VercelHeaders:
+    """Lets the Blob SDK read the short-lived token Vercel sends with each request."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and serverless.enabled():
+            from vercel.headers import headers_from_asgi_scope, set_headers  # noqa: PLC0415
+
+            set_headers(headers_from_asgi_scope(scope))
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_VercelHeaders)
+
+
 def require_key(request: Request) -> None:
     key = settings.api_key()
     if not key:
@@ -69,14 +94,30 @@ def _base(request: Request) -> str:
 @app.get("/v1/health")
 def health() -> dict:
     gen = "gemini" if settings.gemini_available() else "mock"
+    matte = hosted_matte.describe()
+    real = gen == "gemini" and not settings.dry_run()
+    # Presence of settings only. A probe on every health check would keep a scale-to-zero database awake.
     out = {"ok": True, "version": API_VERSION, "generator": gen,
+           "mode": "real" if real else "mock",
+           "avatarsReady": bool(
+               real and matte["active"] and ledger.configured() and read_limits()
+               and os.getenv("ANIMIND_AVATAR_SPEND_APPROVED") == "1"
+           ),
+           "matte": matte,
+           "ledger": ledger.backend(),
+           "render": {
+               "ffmpeg": shutil.which("ffmpeg") is not None,
+               "visemes": "rhubarb" if find_rhubarb() else "envelope",
+               "maxDurationS": serverless.max_duration_s(),
+           },
+           "storage": "blob" if objects.configured() else "disk",
            # what this process can render: a stale server (older checkout) is visible before a render falls back
            "scenarios": list(scene.SCENARIOS), "templates": list(scene.PLACES),
            "futureModes": [illustrated_scene.capability()],
            "dryRun": settings.dry_run(),
            "matteMode": (os.getenv("ANIMIND_MATTE_MODE") or "isolated"),
            "matteDevice": (os.getenv("ANIMIND_MATTE_DEVICE") or "cpu"),
-           "matteProvider": hosted_matte.resolve_provider()}
+           "matteProvider": matte["active"] or matte["requested"]}
     if settings.gemini_dead_reason():  # a 402 / depleted credit seen in this process: art falls back to mock
         out["generatorNote"] = f"Gemini indisponível: {settings.gemini_dead_reason()[:200]}"
     return out
@@ -360,10 +401,27 @@ def get_job(job_id: str, request: Request) -> dict:
         raise HTTPException(400, "user") from exc
     if not user:
         raise HTTPException(404, "job not found")
-    job = render.get(job_id, user)
+    try:
+        job = render.get(job_id, user)
+    except ledger.LedgerUnavailable:
+        raise http_error("ledger") from None
     if job is None:
         raise HTTPException(404, "job not found")
     return job
+
+
+@app.post("/v1/internal/jobs/{job_id}/run", dependencies=[Depends(require_key)])
+def run_job(job_id: str) -> dict:
+    """The service calls this on itself. The render lives as long as this request."""
+    if not serverless.enabled():
+        raise HTTPException(404, "not found")
+    try:
+        outcome = render.run_queued(job_id)
+    except ledger.LedgerUnavailable:
+        raise http_error("ledger") from None
+    if outcome == "busy":
+        raise HTTPException(503, "busy")
+    return {"id": job_id, "outcome": outcome}
 
 
 @app.get("/v1/styles")
@@ -484,8 +542,38 @@ def get_deep_job(job_id: str) -> dict:
     return job
 
 
+# Vercel refuses a buffered response over 4.5 MB. Streams and small ranges pass.
+_BUFFERED_MAX = 4_000_000
+_OPEN_RANGE = re.compile(r"^bytes=(\d+)-(\d*)$")
+
+
+def _deliver(target: Path, asked: str | None) -> Response:
+    size = target.stat().st_size
+    if not serverless.enabled() or size <= _BUFFERED_MAX:
+        return FileResponse(target)
+    media_type = FileResponse(target).media_type
+    span = _OPEN_RANGE.match(asked or "")
+    if span is None:
+        def chunks():
+            with target.open("rb") as handle:
+                while block := handle.read(256 * 1024):
+                    yield block
+
+        return StreamingResponse(chunks(), media_type=media_type, headers={"accept-ranges": "bytes"})
+    start = int(span[1])
+    if start >= size:
+        return Response(status_code=416, headers={"content-range": f"bytes */{size}"})
+    end = min(int(span[2] or size - 1), size - 1, start + _BUFFERED_MAX - 1)
+    with target.open("rb") as handle:
+        handle.seek(start)
+        body = handle.read(max(0, end - start + 1))
+    return Response(body, status_code=206, media_type=media_type, headers={
+        "accept-ranges": "bytes", "content-range": f"bytes {start}-{end}/{size}",
+    })
+
+
 @app.get("/v1/files/{path:path}")
-def get_file(path: str, request: Request) -> FileResponse:
+def get_file(path: str, request: Request) -> Response:
     """Generated media. Files under a user hash are readable only by that user."""
     try:
         user = owner.accept_user(request.headers.get("x-animind-user"))
@@ -494,4 +582,4 @@ def get_file(path: str, request: Request) -> FileResponse:
     target = owner.readable_file(path, user)
     if target is None:
         raise HTTPException(404, "not found")
-    return FileResponse(target)
+    return _deliver(target, request.headers.get("range"))
