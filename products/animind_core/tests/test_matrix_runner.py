@@ -127,6 +127,25 @@ def test_synthetic_pack_is_scored(tmp_path):
     assert "head" not in " ".join(item["note"] for item in record["failed"] if item["gate"] == "completeness")
 
 
+def test_charge_rebuild_mirrors_right_mouths_and_stays_unready(tmp_path):
+    from products.animind_core.matrix import charge
+
+    heads = Path("/tmp/w/einstein_charge_v1_approved_2026-11-03/einstein_v1")
+    mouths = Path("/tmp/w/p82")
+    if not (heads / "head_front.png").is_file() or not (mouths / "front_mouth_smile_X.png").is_file():
+        pytest.skip("charge heads or p82 mouths are not in this checkout")
+    built = charge.build(heads, mouths)
+    left, right = built.views["left"].mouth("X"), built.views["right"].mouth("X")
+    assert left is not None and right is not None
+    assert left.image.tobytes() != right.image.tobytes()
+    charge.rebuild(heads, mouths, tmp_path / "built")
+    record = settle.settle(tmp_path / "built", tmp_path / "charge", do_repair=False)
+    assert not record["ready"]
+    assert "views_complete" in record["failedGates"]
+    assert "side_mouths" in record["failedGates"]
+    assert "body" in record["failedGates"]
+
+
 def test_rests_do_not_copy_a_thin_mouth(tmp_path):
     from dataclasses import replace
 

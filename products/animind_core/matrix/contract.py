@@ -193,7 +193,7 @@ LIMITS = Limits()
 
 GATES = (
     "completeness", "views_complete", "anchors", "mouth_inside", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
-    "brows", "eyes", "true_front", "scale", "skin", "cutout",
+    "brows", "eyes", "true_front", "scale", "skin", "cutout", "side_mouths", "body",
 )
 
 

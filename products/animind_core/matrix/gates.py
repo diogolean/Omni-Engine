@@ -653,6 +653,42 @@ def mirrored_mouths(pack: Pack) -> Check | None:
     )
 
 
+def side_mouths(pack: Pack) -> Check:
+    """Three-quarter mouths copied from the front are not a drawn turn."""
+    bad = []
+    front = pack.views.get("front")
+    for name in ("left", "right"):
+        view = pack.views.get(name)
+        if view is None:
+            continue
+        flagged = bool((view.document.get("mouthQA") or {}).get("frontDerived"))
+        copied = bool(front and all(
+            _same_pixels(front.mouth(code), view.mouth(code))
+            for code in contract.VISEMES
+            if front.mouth(code) is not None and view.mouth(code) is not None
+        ) and any(view.mouth(code) is not None for code in contract.VISEMES))
+        if flagged or copied:
+            bad.append(name)
+    return Check(
+        "side_mouths", "pack", not bad, len(bad), 0,
+        "" if not bad else "three-quarter mouths are the front set: " + ", ".join(bad),
+    )
+
+
+def body(view: View) -> Check:
+    """A stand-in torso or a 2px neck is not a body."""
+    provisional = bool((view.document.get("body") or {}).get("provisional"))
+    neck = view.layer("neck")
+    stub = neck is not None and neck.image.width <= 2 and neck.image.height <= 2
+    passed = not provisional and not stub
+    note = ""
+    if provisional:
+        note = "provisional torso"
+    elif stub:
+        note = "neck is a stub"
+    return Check("body", view.name, passed, provisional or stub, False, note)
+
+
 def views_complete(pack: Pack) -> Check:
     """The 112-cell matrix needs front, both three-quarters and the profile."""
     missing_views = [name for name in contract.REQUIRED_VIEWS if name not in pack.views]
@@ -672,7 +708,9 @@ def run(pack: Pack) -> list[Check]:
             checks.append(completeness(view))
             continue
         checks += [gate(view) for gate in PER_VIEW]
+        checks.append(body(view))
     checks.append(true_front(pack))
+    checks.append(side_mouths(pack))
     pair = mirrored_mouths(pack)
     if pair is not None:
         checks.append(pair)

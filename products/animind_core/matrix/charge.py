@@ -1,8 +1,8 @@
 """Rebuild the approved Einstein charge from the head plates and the p82 front sprites.
 
 Front mouths and closed eyes come from p82, registered on the approved front head.
-Three-quarter mouths are the front set squeezed toward the look: a draft, not a drawn turn.
-The suit is a flat stand-in. A real body and real three-quarter mouths still need generation.
+Three-quarter mouths are the front set, mirrored on the right. That draft is not a drawn turn,
+and the pack stays unready until those mouths are drawn. The suit is a flat stand-in.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import contract, paint, repair
 from .pack import Pack, Sprite, View
@@ -114,6 +114,12 @@ def _torso(head: Sprite) -> Sprite:
     return paint.crop(np.asarray(canvas))
 
 
+def _mirror_sprite(sprite: Sprite) -> Sprite:
+    """Flip a front mouth and put it on the other side of the canvas."""
+    flipped = ImageOps.mirror(sprite.image)
+    return Sprite(flipped, CANVAS[0] - sprite.x - flipped.width, sprite.y)
+
+
 def _view(name: str, head_path: Path, p82: Path, *, mouths: bool) -> View:
     source = _rgba(head_path)
     head_image = source.resize((HEAD_WIDTH, round(source.height * HEAD_WIDTH / source.width)), Image.Resampling.LANCZOS)
@@ -128,12 +134,18 @@ def _view(name: str, head_path: Path, p82: Path, *, mouths: bool) -> View:
     if mouths:
         for code in contract.VISEMES:
             visemes[code] = _placed(_rgba(p82 / f"front_mouth_smile_{code}.png"), scale, dx + hx, dy + hy)
-    document = {"canvas": {"w": CANVAS[0], "h": CANVAS[1]}, "mouthQA": {"mouthless": False, "charge": True}}
+        if name == "right":
+            visemes = {code: _mirror_sprite(sprite) for code, sprite in visemes.items()}
+    document = {
+        "canvas": {"w": CANVAS[0], "h": CANVAS[1]},
+        "mouthQA": {"mouthless": False, "charge": True, "frontDerived": name in ("left", "right")},
+        "body": {"provisional": True},
+    }
     return View(name, CANVAS, layers, visemes, {}, str(head_path), True, document)
 
 
 def build(heads: Path, p82: Path) -> Pack:
-    """Front from p82. Three-quarter views reuse that front set, squeezed. Profile is absent."""
+    """Front from p82. Three-quarter mouths are the front set, mirrored on the right. Profile is absent."""
     heads, p82 = Path(heads), Path(p82)
     views = {
         "front": _view("front", heads / "head_front.png", p82, mouths=True),
