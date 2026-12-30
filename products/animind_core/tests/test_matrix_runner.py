@@ -3,6 +3,7 @@ import os
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from products.animind_core.matrix import contract, settle
@@ -95,9 +96,17 @@ def test_newton_passes_after_offline_repair(tmp_path):
             shutil.copytree(sibling, copied.parent / f"{copied.name}_{suffix}")
     repaired = settle.settle(copied, tmp_path / "repaired", do_repair=True)
     assert (tmp_path / "repaired" / "matrix_sheet.png").is_file()
-    # Flat mouths and a mouth off the skin stay unready. Repair does not redraw the art.
+    # Original mouths stay. Repair places them and does not redraw the art.
     assert not repaired["ready"]
-    assert {"mouth_style", "mouth_inside"} & set(repaired["failedGates"])
+    assert "mouth_style" in repaired["failedGates"]
+    from products.animind_core.matrix import pack as pack_mod
+
+    filed_pack = pack_mod.load(NEWTON)
+    placed = pack_mod.load(tmp_path / "repaired")
+    for name, view in filed_pack.views.items():
+        assert np.array_equal(view.head_canvas, placed.views[name].head_canvas)
+    assert "smug_smile" not in placed.views["profile"].expressions
+    assert "stressed_grimace" not in placed.views["profile"].expressions
     named = tmp_path / "isaac_newton"
     shutil.copytree(NEWTON, named)
     for suffix in ("front", "profile"):

@@ -57,15 +57,41 @@ def _ink(view: View) -> tuple[int, int, int]:
 
 # ------------------------------------------------------------------ mouth
 
+def _premultiply(image: Image.Image) -> Image.Image:
+    """RGB times alpha, so a later resample does not fringe the edge."""
+    array = np.asarray(image.convert("RGBA")).astype(np.float32)
+    alpha = array[..., 3:4] / 255.0
+    array[..., :3] *= alpha
+    return Image.fromarray(np.clip(array, 0, 255).astype(np.uint8), "RGBA")
+
+
+def _unpremultiply(image: Image.Image) -> Image.Image:
+    array = np.asarray(image.convert("RGBA")).astype(np.float32)
+    alpha = array[..., 3:4] / 255.0
+    array[..., :3] = np.divide(array[..., :3], np.maximum(alpha, 1e-6))
+    array[..., :3][alpha[..., 0] < 1e-3] = 0
+    return Image.fromarray(np.clip(array, 0, 255).astype(np.uint8), "RGBA")
+
+
+def _resample(image: Image.Image, size: tuple[int, int] | None = None, turn: float = 0.0) -> Image.Image:
+    """Scale or turn with premultiplied alpha. Shrink uses area, otherwise Lanczos."""
+    work = _premultiply(image)
+    if size is not None and size != work.size:
+        shrink = size[0] < work.width or size[1] < work.height
+        work = work.resize(size, Image.Resampling.BOX if shrink else Image.Resampling.LANCZOS)
+    if turn:
+        work = work.rotate(turn, Image.Resampling.BICUBIC, expand=True)
+    return _unpremultiply(work)
+
+
 def _scaled(sprite: Sprite, kx: float, ky: float, turn: float = 0.0, flip: bool = False) -> Sprite:
     """Resize the drawn part about its own centre."""
     box = sprite.box
     part = sprite.image.crop((box[0] - sprite.x, box[1] - sprite.y, box[2] - sprite.x, box[3] - sprite.y))
     if flip:
         part = ImageOps.flip(part)
-    part = part.resize((max(1, round(part.width * kx)), max(1, round(part.height * ky))), Image.Resampling.LANCZOS)
-    if turn:
-        part = part.rotate(turn, Image.Resampling.BICUBIC, expand=True)
+    size = (max(1, round(part.width * kx)), max(1, round(part.height * ky)))
+    part = _resample(part, size, turn)
     return Sprite(part, round((box[0] + box[2]) / 2 - part.width / 2), round((box[1] + box[3]) / 2 - part.height / 2))
 
 
@@ -117,6 +143,8 @@ def align_mouth(view: View) -> View | None:
         turn = angle - marks["tilt"]
         if abs(turn) <= 2:
             return sprite
+        # A small turn squares the mouth to the face. A larger one would redraw the pose.
+        turn = float(np.clip(turn, -20.0, 20.0))
         ink_x = (sprite.box[0] + sprite.box[2]) / 2
         ink_y = (sprite.box[1] + sprite.box[3]) / 2
         local_x = ink_x - sprite.x
@@ -124,7 +152,7 @@ def align_mouth(view: View) -> View | None:
         pad = max(sprite.image.width, sprite.image.height) + 4
         canvas = Image.new("RGBA", (pad * 2, pad * 2), (0, 0, 0, 0))
         canvas.paste(sprite.image, (round(pad - local_x), round(pad - local_y)), sprite.image)
-        image = canvas.rotate(turn, Image.Resampling.BICUBIC, expand=True)
+        image = _resample(canvas, turn=turn)
         return Sprite(image, round(ink_x - image.width / 2), round(ink_y - image.height / 2))
 
     visemes = {name: turned(sprite) for name, sprite in view.visemes.items()}
@@ -162,13 +190,7 @@ def seat_mouth(view: View) -> View | None:
         box = (document.get("mouthQA") or {}).get(key)
         if box:
             document["mouthQA"][key] = [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy]
-    moved = changed(view, visemes=moved(view.visemes), expressions=moved(view.expressions), document=document)
-    # The old seat can hide a painted line. Once the mouth moves, that line has to go.
-    if not gates.erased_mouth(moved).passed:
-        cleaned = clean_mouth(moved)
-        if cleaned is not None:
-            return cleaned
-    return moved
+    return changed(view, visemes=moved(view.visemes), expressions=moved(view.expressions), document=document)
 
 
 def cap_mouth(view: View) -> View | None:
@@ -333,7 +355,9 @@ def split_moustache(view: View) -> View | None:
 
 
 def clean_mouth(view: View) -> View | None:
-    """Repaint the erased mouth with the flat tones around it: no line, no blurred patch."""
+    """Copy neighbouring skin over a painted mouth. A head that is already mouthless stays untouched."""
+    if gates.erased_mouth(view).passed:
+        return None
     found = gates._mouth_zone(view)
     if found is None:
         return None
@@ -369,7 +393,25 @@ def clean_mouth(view: View) -> View | None:
         hole |= stroke & solid.astype(bool)
     if hole.sum() < 20:
         return None
-    return changed(view, layers={"head": _head(view, paint.cel_fill(view.head_canvas, hole))})
+    return changed(view, layers={"head": _head(view, copy_skin(view.head_canvas, hole))})
+
+
+def copy_skin(image: np.ndarray, hole: np.ndarray) -> np.ndarray:
+    """Fill ``hole`` with the nearest skin of this same head. Hue and shading stay local."""
+    out = image.copy()
+    known = (image[..., 3] >= 250) & ~hole
+    if not known.any() or not hole.any():
+        return out
+    source = np.where(known, 0, 1).astype(np.uint8)
+    _dist, labels = cv2.distanceTransformWithLabels(source, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    ys, xs = np.nonzero(known)
+    label_at = labels[known]
+    lookup = np.zeros(int(labels.max()) + 1, np.int32)
+    lookup[label_at] = np.arange(len(label_at))
+    hy, hx = np.nonzero(hole)
+    src = lookup[labels[hy, hx]]
+    out[hy, hx] = image[ys[src], xs[src]]
+    return out
 
 
 # ------------------------------------------------------------------ eyes and brows
@@ -577,6 +619,52 @@ def inside_face(view: View) -> View | None:
     expressions = {name: slide(sprite) for name, sprite in view.expressions.items()}
     moved = any(visemes[name].x != view.visemes[name].x for name in visemes) or any(
         expressions[name].x != view.expressions[name].x for name in expressions
+    )
+    return changed(view, visemes=visemes, expressions=expressions) if moved else None
+
+
+def fit_mouth(view: View) -> View | None:
+    """Uniform scale, only when a seated mouth leaves the skin. The drawing stays the original."""
+    face = view.face
+    if face is None:
+        return None
+    skin = gates.skin_mask(view)
+    dist = cv2.distanceTransform(skin.astype(np.uint8), cv2.DIST_L2, 5)
+    margin = max(2.0, LIMITS.mouth_edge * face.height)
+
+    def inside(sprite: Sprite) -> bool:
+        drawn = sprite.mask(view.size)
+        if not drawn.any() or float((drawn & ~skin).sum()):
+            return False
+        if view.name == "profile":
+            return not gates._ahead_of_lip(view, drawn)
+        return float(dist[drawn].min()) >= margin
+
+    def fitted(sprite: Sprite) -> Sprite:
+        if not sprite.drawn or sprite.box is None or inside(sprite):
+            return sprite
+        centre = ((sprite.box[0] + sprite.box[2]) / 2, (sprite.box[1] + sprite.box[3]) / 2)
+        best = sprite
+        for step in range(19, 9, -1):
+            scale = step / 20
+            small = _scaled(sprite, scale, scale)
+            placed = Sprite(small.image, round(centre[0] - small.image.width / 2), round(centre[1] - small.image.height / 2))
+            # _scaled keeps the ink centre; put that centre back on the seat of this sprite.
+            if placed.box is not None:
+                placed = Sprite(
+                    placed.image,
+                    placed.x + round(centre[0] - (placed.box[0] + placed.box[2]) / 2),
+                    placed.y + round(centre[1] - (placed.box[1] + placed.box[3]) / 2),
+                )
+            best = placed
+            if inside(placed):
+                return placed
+        return best
+
+    visemes = {name: fitted(sprite) for name, sprite in view.visemes.items()}
+    expressions = {name: fitted(sprite) for name, sprite in view.expressions.items()}
+    moved = any(visemes[name] is not view.visemes[name] for name in visemes) or any(
+        expressions[name] is not view.expressions[name] for name in expressions
     )
     return changed(view, visemes=visemes, expressions=expressions) if moved else None
 
@@ -790,14 +878,10 @@ def mirror(view: View, name: str) -> View:
 # Gate -> repairs tried in order. The parts a view lacks come first because later gates measure them.
 Repair = Callable[[View], "View | None"]
 REPAIRS: dict[str, tuple[tuple[str, Repair], ...]] = {
-    "completeness": (("solid_ink", solid_ink), ("blank_sockets", blank_sockets), ("irises", irises), ("visemes", visemes), ("rests", rests), ("lids", lids), ("brows", brows)),
+    "completeness": (("solid_ink", solid_ink), ("blank_sockets", blank_sockets), ("irises", irises), ("lids", lids)),
     "anchors": (("same_mouth_canvas", same_mouth_canvas), ("seat_mouth", seat_mouth)),
     "mouth_anchor": (("align_mouth", align_mouth), ("seat_mouth", seat_mouth), ("same_mouth_canvas", same_mouth_canvas)),
-    "mouth_inside": (("inside_face", inside_face), ("seat_mouth", seat_mouth), ("cap_mouth", cap_mouth)),
-    "mouth_open": (("cap_mouth", cap_mouth),),
-    "mouth_range": (("visemes", visemes), ("open_speech", open_speech)),
-    "erased_mouth": (("split_moustache", split_moustache), ("clean_mouth", clean_mouth)),
-    "brows": (("brows", brows), ("heal_scars", heal_scars)),
+    "mouth_inside": (("inside_face", inside_face), ("seat_mouth", seat_mouth), ("fit_mouth", fit_mouth)),
     "eyes": (("drop_stray_iris", drop_stray_iris), ("blank_sockets", blank_sockets), ("irises", irises), ("lids", lids)),
 }
 
@@ -834,7 +918,9 @@ def repair_view(view: View, rounds: int = 3) -> tuple[View, list[str]]:
                 after = _faults(trial)
                 gained = after.get("completeness", 0) < faults.get("completeness", 0)
                 quieter = after.get("scars", 0) < faults.get("scars", 0)
-                if gained or quieter or sum(after.values()) < sum(faults.values()):
+                # A face that can be measured shows faults the blank view hid. Keep the part anyway.
+                faced = view.face is None and trial.face is not None
+                if gained or quieter or faced or sum(after.values()) < sum(faults.values()):
                     view, faults = trial, after
                     done.append(name)
         if view is before or not faults:
@@ -854,27 +940,20 @@ def repair(pack: Pack) -> tuple[Pack, dict[str, list[str]]]:
         if name not in views and twin in views:
             views[name] = mirror(views[twin], name)
             done.setdefault(name, []).append(f"mirror_{twin}")
-    front = views.get("front")
-    if front is not None and front.face is not None:
-        for check in gates.scale(Pack(pack.folder, pack.name, pack.eyes_track, views, pack.layout)):
-            view = None if check.passed else match_scale(views[check.view], front)
-            if view is not None:
-                views[check.view] = view
-                done.setdefault(check.view, []).append("match_scale")
-        trial = Pack(pack.folder, pack.name, pack.eyes_track, views, pack.layout)
-        off = [check for check in gates.skin(trial) if not check.passed]
-        tones = {name: tone for name, view in views.items() if (tone := gates.skin_tone(view)) is not None}
-        if off and len(off) == len(tones) - 1:
-            # The front alone is off. Move it to the turned views, which agree.
-            views["front"] = match_tone(front, np.mean([tones[c.view] for c in off], axis=0)) or front
-            done.setdefault("front", []).append("match_tone")
-        else:
-            for check in off:
-                views[check.view] = match_tone(views[check.view], tones["front"]) or views[check.view]
-                done.setdefault(check.view, []).append("match_tone")
-    # Scaling can thin a drawn mouth or push it off the face. Draw and seat again at the final size.
+    # Heads stay the original pixels. Mouths that are already drawn are only placed.
+    # A painted mouth is erased only when the source head still carries one.
+    painted = {name for name, view in pack.views.items() if not gates.erased_mouth(view).passed}
     for name, view in list(views.items()):
-        for step_name, step in (("visemes", visemes), ("rests", rests), ("align_mouth", align_mouth), ("seat_mouth", seat_mouth), ("inside_face", inside_face), ("same_mouth_canvas", same_mouth_canvas)):
+        if name in painted:
+            cleaned = clean_mouth(view)
+            if cleaned is not None:
+                views[name] = view = cleaned
+                done.setdefault(name, []).append("clean_mouth")
+        for step_name, step in (
+            ("align_mouth", align_mouth), ("seat_mouth", seat_mouth), ("fit_mouth", fit_mouth),
+            ("seat_mouth", seat_mouth), ("inside_face", inside_face), ("seat_mouth", seat_mouth),
+            ("same_mouth_canvas", same_mouth_canvas),
+        ):
             trial = step(view)
             if trial is None:
                 continue
