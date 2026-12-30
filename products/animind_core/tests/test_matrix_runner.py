@@ -127,6 +127,47 @@ def test_synthetic_pack_is_scored(tmp_path):
     assert "head" not in " ".join(item["note"] for item in record["failed"] if item["gate"] == "completeness")
 
 
+def test_rests_do_not_copy_a_thin_mouth(tmp_path):
+    from dataclasses import replace
+
+    from products.animind_core.matrix import pack, repair
+    from products.animind_core.matrix.pack import Sprite
+
+    pack_dir = _write_pack(tmp_path / "thin", head=True, open_eye=True)
+    view = pack.load_view(pack_dir / "views" / "profile", "profile")
+    thin = Sprite(__import__("PIL").Image.new("RGBA", (40, 1), (80, 30, 30, 255)), 96, 172)
+    view = replace(view, visemes={**view.visemes, "X": thin}, expressions={})
+    made = repair.rests(view)
+    assert made is not None
+    assert "neutral" not in made.expressions
+    assert "ironic" not in made.expressions
+    assert "thoughtful" not in made.expressions
+
+
+def test_clean_mouth_removes_a_profile_line(tmp_path):
+    import json
+
+    from PIL import Image, ImageDraw
+
+    from products.animind_core.matrix import gates, pack, repair
+
+    pack_dir = _write_pack(tmp_path / "lined", head=True, open_eye=True)
+    view_dir = pack_dir / "views" / "profile"
+    head = Image.open(view_dir / "head.png").convert("RGBA")
+    ImageDraw.Draw(head).line((40, 132, 120, 132), fill=(40, 20, 16, 255), width=3)
+    head.save(view_dir / "head.png")
+    doc = json.loads((view_dir / "view.json").read_text(encoding="utf-8"))
+    doc["mouthQA"]["mouthless"] = True
+    (view_dir / "view.json").write_text(json.dumps(doc), encoding="utf-8")
+    view = pack.load_view(view_dir, "profile")
+    before = gates.erased_mouth_stats(view)
+    assert before is not None and before[0] > contract.LIMITS.ghost_ink
+    cleaned = repair.clean_mouth(view)
+    assert cleaned is not None
+    after = gates.erased_mouth_stats(cleaned)
+    assert after is not None and after[0] <= contract.LIMITS.ghost_ink
+
+
 def test_one_pixel_mouth_fails_completeness_and_mouth_open(tmp_path):
     import json
 

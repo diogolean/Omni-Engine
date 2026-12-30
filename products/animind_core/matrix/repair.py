@@ -148,12 +148,23 @@ _RESTS = {
 }
 
 
+def _thin_mouth(view: View, sprite: Sprite | None) -> bool:
+    """A line is not a mouth to copy. Newton profile X is 0.003 F."""
+    if sprite is None or not sprite.drawn or sprite.box is None:
+        return True
+    height = sprite.box[3] - sprite.box[1]
+    if height < LIMITS.mouth_min_px:
+        return True
+    face = view.face
+    return bool(face and height < 0.03 * face.height)
+
+
 def rests(view: View) -> View | None:
     """Expression mouths the pack does not have, from the visemes it does."""
     made = {}
     for name, (code, kx, ky, turn, flip) in _RESTS.items():
         source = view.visemes.get(code)
-        if (view.expressions.get(name) is None or not view.expressions[name].drawn) and source is not None and source.drawn:
+        if (view.expressions.get(name) is None or not view.expressions[name].drawn) and not _thin_mouth(view, source):
             made[name] = _scaled(source, kx, ky, turn, flip)
     return changed(view, expressions=made) if made else None
 
@@ -162,8 +173,8 @@ def visemes(view: View) -> View | None:
     """Mouth shapes the pack does not have, from the shared drawn set."""
     face = view.face
     rest = view.mouth("X")
-    thin = bool(face and rest and rest.box and (rest.box[3] - rest.box[1]) < 0.03 * face.height)
-    gone = [code for code in contract.VISEMES if view.mouth(code) is None or thin]
+    thin = _thin_mouth(view, rest)
+    gone = [code for code in contract.VISEMES if view.mouth(code) is None or _thin_mouth(view, view.visemes.get(code)) or thin]
     if not gone or face is None:
         return None
     from .. import mouthset  # noqa: PLC0415
@@ -242,6 +253,20 @@ def clean_mouth(view: View) -> View | None:
     # Keep the outline of the jaw out of the hole.
     solid = cv2.erode((view.head_canvas[..., 3] >= 250).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=max(2, int(0.02 * face.height)))
     hole &= solid.astype(bool)
+    if view.name == "profile" and face.mouth is not None:
+        # The profile line sits off the front mouth ellipse. Take the dark stroke in the lower face.
+        unit = face.height
+        y0 = max(0, int(face.mouth[1] - 0.08 * unit))
+        y1 = min(view.size[1], int(face.chin - 0.10 * unit))
+        x0 = max(0, int(face.mouth[0] - 0.28 * unit))
+        x1 = min(view.size[0], int(face.mouth[0] + 0.28 * unit))
+        band = np.zeros(hole.shape, bool)
+        band[y0:y1, x0:x1] = True
+        light = paint.lab(view.head_canvas[..., :3])[..., 0]
+        skin = float(np.median(light[band & (view.head_canvas[..., 3] >= 250)])) if (band & (view.head_canvas[..., 3] >= 250)).any() else 70.0
+        stroke = band & (view.head_canvas[..., 3] >= 250) & (light < 0.72 * skin)
+        stroke = cv2.dilate(stroke.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        hole |= stroke & solid.astype(bool)
     if hole.sum() < 20:
         return None
     return changed(view, layers={"head": _head(view, paint.cel_fill(view.head_canvas, hole))})
