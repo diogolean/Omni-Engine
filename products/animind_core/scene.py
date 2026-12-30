@@ -408,7 +408,8 @@ class Scene:
     def __init__(self, *, template: str, scenario: str, rigs: list[dict[str, RigView] | None], script: list[dict[str, Any]],
                  envelope: np.ndarray, env_fps: int, duration_s: float, disclaimer: str, fps: int = FPS,
                  names: list[str] | None = None, roles: list[str] | None = None, lang: str = "pt-BR",
-                 fmt: str = "16:9", style: str = "cartoon", topic: str = "") -> None:
+                 fmt: str = "16:9", style: str = "cartoon", topic: str = "",
+                 actors: list[Any] | None = None) -> None:
         # 9:16 shoots a vertical window (VWIN frame px wide) of the same 16:9 set at 1080x1920.
         self.vertical = fmt == "9:16"
         self.OW, self.OH = (1080, 1920) if self.vertical else (W, H)
@@ -469,6 +470,15 @@ class Scene:
         self._mouth_ref: dict[Any, Any] = {}
         n = len(self.rigs)
         self.lights = [look.light_for(self.scenario, self.template, i, self.places[min(i, len(self.places) - 1)][0]) for i in range(n)]
+        # A finished pack is drawn by the same compositor as the character page.
+        # Anything else stays on the layer stack below.
+        from . import puppet_actor  # noqa: PLC0415
+
+        self.actors = list(actors or [])
+        self.performances = [
+            puppet_actor.Performance(actor, script, i) if actor is not None else None
+            for i, actor in enumerate(self.actors)
+        ]
 
     # ------------------------------------------------------------ titles
     def _plan_titles(self) -> None:
@@ -921,6 +931,10 @@ class Scene:
                     {"char": idx, "v": "X", "layers": 1, "view": view, "box": box, "ref": self._mouth_ref[key]}
                 )
             return
+        performance = self.performances[idx] if idx < len(self.performances) else None
+        if performance is not None and not soft:
+            self._draw_performance(stage, idx, t, vis, speaking=speaking)
+            return
         lids = eyes.blink(t, 7 + idx * 13)
         from . import brow_draw  # noqa: PLC0415
 
@@ -1117,6 +1131,30 @@ class Scene:
             bias += 0.35
         facing = {"left": -1, "right": 1}.get(view, 0)
         return eyes.gaze(t, 101 + idx * 57, toward=toward, view=view, facing=facing, camera_bias=bias)
+
+    def _draw_performance(
+        self, stage: Image.Image, idx: int, t: float, vis: tuple[str, str, float], *, speaking: bool,
+    ) -> None:
+        """Draw a finished pack the way the character page does. The voice only picks the mouth."""
+        actor = self.actors[idx]
+        pose = self.performances[idx].pose(t, vis[0] if speaking else "X")
+        canvas_h = actor.canvas[1]
+        scale = fit_scale(canvas_h, self.template, idx) * SS
+        cx = W * self.places[min(idx, len(self.places) - 1)][0] * SS
+        bottom = H * BUST_BOTTOM * SS
+        origin = (cx - actor.canvas[0] * scale / 2, bottom - canvas_h * scale)
+        puppet, info = actor.draw(pose, scale, origin, stage.size)
+        stage.alpha_composite(puppet)
+        self._face_log.append({
+            "char": idx, "blink": pose.lids, "emotion": self.performances[idx].mood(t)[1],
+            "view": pose.view, "gaze": [round(pose.gaze[0], 3), round(pose.gaze[1], 3)],
+            "head": [int(v) for v in info["head"]],
+        })
+        mouth = info["mouth"]
+        self._mouth_log.append({
+            "char": idx, "v": pose.viseme, "layers": 1, "view": pose.view,
+            "box": _qa_box((int(mouth[0]), int(mouth[1]), int(mouth[2]), int(mouth[3]))),
+        })
 
     def _iris(self, iris: Image.Image, xy: tuple[int, int], socket: tuple, shift: tuple[float, float],
               gx: float, gy: float) -> tuple[Image.Image, tuple[int, int]]:
