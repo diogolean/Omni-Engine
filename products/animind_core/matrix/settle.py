@@ -92,15 +92,31 @@ def settle(
     return record
 
 
-def after_generation(skin: Path, *, validated: bool = False) -> dict[str, Any] | None:
-    """One-click QA. Validated art is scored as filed and is not rewritten."""
+def generation_failures(report: dict[str, Any] | None) -> list[str]:
+    """A missing matrix report is a failed generation. The error stays on the report."""
+    if not report:
+        return ["matrix_missing"]
+    if report.get("ready"):
+        return []
+    gates_failed = list(report.get("failedGates") or ["failed"])
+    return [f"matrix_{gate}" for gate in gates_failed]
+
+
+def after_generation(skin: Path, *, validated: bool = False) -> dict[str, Any]:
+    """One-click QA. Validated art is scored as filed. A new pack is repaired beside the skin."""
     skin = Path(skin)
     if not skin.is_dir():
-        return None
+        return {
+            "schema": contract.SCHEMA, "version": contract.VERSION, "ready": False,
+            "failedGates": ["missing_pack"], "note": f"{skin} is missing",
+        }
     try:
         if validated or approved(skin):
             return settle(skin, do_repair=False, write=False)
-        # A new pack is repaired into skin/matrix. The generated views stay as the factory wrote them.
-        return settle(skin, skin / "matrix", do_repair=True)
-    except (FileNotFoundError, OSError, ValueError):
-        return None
+        # Sibling folder: the repair must not land inside the source pack.
+        return settle(skin, skin.parent / f"{skin.name}__matrix", do_repair=True)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        return {
+            "schema": contract.SCHEMA, "version": contract.VERSION, "ready": False,
+            "failedGates": ["matrix_error"], "note": str(exc),
+        }

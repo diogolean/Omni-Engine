@@ -132,6 +132,29 @@ def test_incomplete_pack_reports_missing_head_and_open_eye(tmp_path):
     assert "completeness" in record["failedGates"]
 
 
+def test_after_generation_repairs_beside_the_pack(tmp_path):
+    pack_dir = _write_pack(tmp_path / "fresh_character", head=True, open_eye=True)
+    report = settle.after_generation(pack_dir)
+    assert report["schema"] == contract.SCHEMA
+    assert (tmp_path / "fresh_character__matrix" / "matrix.json").is_file()
+    assert not (pack_dir / "matrix").exists()
+    assert settle.generation_failures(None) == ["matrix_missing"]
+    assert settle.generation_failures({"ready": False, "failedGates": ["completeness"]}) == ["matrix_completeness"]
+
+
+def test_after_generation_keeps_a_settle_error(tmp_path, monkeypatch):
+    pack_dir = _write_pack(tmp_path / "broken", head=True, open_eye=True)
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("repair refused")
+
+    monkeypatch.setattr(settle, "settle", boom)
+    report = settle.after_generation(pack_dir)
+    assert report["ready"] is False
+    assert report["failedGates"] == ["matrix_error"]
+    assert "repair refused" in report["note"]
+
+
 def test_missing_open_eye_fails_the_eyes_gate(tmp_path):
     pack_dir = _write_pack(tmp_path / "no_open_eye", head=True, open_eye=False)
     record = settle.settle(pack_dir, tmp_path / "score", do_repair=False)
