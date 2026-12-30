@@ -158,15 +158,23 @@ def _replay(frame, user_ref: str, key: str, digest: str, operation: str, body: d
             return job
         return {"id": found.get("resource_id"), "status": "unknown", "progress": 0.0, "replay": True}
     if operation == "character":
-        from products.animind_core import characters
+        from products.animind_core import character_jobs, characters, serverless
+        if serverless.enabled():
+            queued = character_jobs.get(str(found.get("resource_id") or ""), user_ref)
+            if queued is not None:
+                return queued
         saved = characters.load(str(found.get("resource_id") or ""))
         if saved is not None:
             return saved
         return {"id": found.get("resource_id"), "replay": True}
     if operation == "avatar":
-        from products.animind_core import admin_avatar, avatar_request
+        from products.animind_core import admin_avatar, avatar_request, character_jobs, serverless
 
         avatar_id = str(found.get("resource_id") or "")
+        if serverless.enabled():
+            queued = character_jobs.get(avatar_id, user_ref)
+            if queued is not None:
+                return queued
         saved = admin_avatar.get(user_ref, avatar_id) or avatar_request.get(avatar_id, user_ref)
         if saved is not None:
             return saved

@@ -57,7 +57,7 @@ def avatar_deadline_s() -> float | None:
     return _seconds("ANIMIND_AVATAR_DEADLINE_S", 170.0 if enabled() else None)
 
 
-def dispatch(job_id: str, base_url: str) -> str:
+def dispatch(job_id: str, base_url: str, path: str | None = None) -> str:
     """Ask this service to run a queued job in its own request.
 
     The answer only comes when the render ends, so a read timeout means the
@@ -65,7 +65,7 @@ def dispatch(job_id: str, base_url: str) -> str:
     """
     try:
         response = httpx.post(
-            f"{base_url}/v1/internal/jobs/{job_id}/run",
+            f"{base_url}{path or f'/v1/internal/jobs/{job_id}/run'}",
             headers={"Authorization": f"Bearer {settings.api_key()}"},
             timeout=httpx.Timeout(10.0, read=_ACCEPT_S),
         )

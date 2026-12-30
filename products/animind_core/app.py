@@ -19,6 +19,7 @@ from . import (
     admin_avatar,
     avatar_request,
     casting,
+    character_jobs,
     characters,
     debate,
     hosted_matte,
@@ -189,6 +190,14 @@ def get_puppets(request: Request) -> dict:
 def post_characters(body: dict, request: Request) -> dict:
     def run() -> dict:
         try:
+            if serverless.enabled():
+                try:
+                    user = owner.accept_user(request.headers.get("x-animind-user"))
+                except ValueError as exc:
+                    raise HTTPException(400, "user") from exc
+                if not user:
+                    raise HTTPException(404, "not found")
+                return character_jobs.submit("character", body, user, _base(request))
             return characters.create_character(body, _base(request))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -199,6 +208,35 @@ def post_characters(body: dict, request: Request) -> dict:
         return protect(request, body, "character", run)
     except portrait.PortraitRefused as exc:
         raise HTTPException(409, exc.decision) from exc
+
+
+@app.get("/v1/character-jobs/{job_id}", dependencies=[Depends(require_key)])
+def get_character_job(job_id: str, request: Request) -> dict:
+    try:
+        user = owner.accept_user(request.headers.get("x-animind-user"))
+    except ValueError as exc:
+        raise HTTPException(400, "user") from exc
+    try:
+        found = character_jobs.get(job_id, user)
+    except ledger.LedgerUnavailable:
+        raise http_error("ledger") from None
+    if found is None:
+        raise HTTPException(404, "job not found")
+    return found
+
+
+@app.post("/v1/internal/character-jobs/{job_id}/run", dependencies=[Depends(require_key)])
+def run_character_job(job_id: str) -> dict:
+    """The service calls this on itself. The build lives as long as this request."""
+    if not serverless.enabled():
+        raise HTTPException(404, "not found")
+    try:
+        outcome = character_jobs.run(job_id)
+    except ledger.LedgerUnavailable:
+        raise http_error("ledger") from None
+    if outcome == "busy":
+        raise HTTPException(503, "busy")
+    return {"id": job_id, "outcome": outcome}
 
 
 @app.post("/v1/portraits/plan", dependencies=[Depends(require_key)])
@@ -252,10 +290,14 @@ def post_avatar(body: dict, request: Request) -> dict:
             return admin_avatar.keep(user, result)
 
         def live() -> dict:
+            if serverless.enabled():
+                return character_jobs.submit("avatar", body, user, _base(request))
             return admin_avatar.run(body, user, _base(request))
 
         result = protect(request, body, "avatar", live)
         result["usage"] = publish_usage(result.get("usage"), job_id=result.get("id"))
+        if result.get("status") in {"queued", "running"}:
+            return result
         return admin_avatar.keep(user, result)
 
     def run() -> dict:
@@ -279,6 +321,17 @@ def get_avatar(job_id: str, request: Request) -> dict:
         user = avatar_request.accept_user(request.headers.get("x-animind-user"))
     except ValueError as exc:
         raise HTTPException(400, "user") from exc
+    if serverless.enabled():
+        try:
+            queued = character_jobs.get(job_id, user)
+        except ledger.LedgerUnavailable:
+            raise http_error("ledger") from None
+        if queued is not None:
+            if queued.get("status") == "done" and isinstance(queued.get("result"), dict):
+                return queued["result"]
+            if queued.get("status") == "failed":
+                raise HTTPException(500, queued.get("error") or "avatar_build_failed")
+            return queued
     found = avatar_request.get(job_id, user) or admin_avatar.get(user, job_id)
     if found is None:
         raise HTTPException(404, "avatar not found")
