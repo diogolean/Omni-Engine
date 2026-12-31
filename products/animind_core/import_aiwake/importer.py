@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from . import mapping
 from .catalog import puppet as catalog_puppet
 
 STAGE = (1080, 1920)
+CHARACTER_ID = re.compile(r"^[a-z0-9_]+$")
 
 
 def puppets_root(source: Path | None = None) -> Path:
@@ -39,14 +41,17 @@ def import_puppet(
 ) -> Path:
     """Write a CORE pack for ``aiwake_id`` and return the destination folder."""
     root = puppets_root(source)
-    folder = root / aiwake_id if (root / aiwake_id).is_dir() else root
-    manifest = _json(folder / "puppet.json")
+    _require_id(aiwake_id, "aiwake_id")
+    nested = _asset(root, aiwake_id)
+    folder = nested if nested is not None and nested.is_dir() else root.resolve()
+    manifest_path = _contained(folder, folder / "puppet.json")
+    manifest = _json(manifest_path) if manifest_path is not None and manifest_path.is_file() else {}
     if not manifest:
         raise FileNotFoundError(f"{folder}: puppet.json is missing")
     character = str(manifest.get("character_id") or aiwake_id)
+    _require_id(character, "character_id")
     out = Path(dest) if dest is not None else Path(os.environ.get("ANIMIND_IMPORT_DIR") or "/tmp/animind-import") / character
-    if out.exists():
-        _clear(out)
+    _prepare_dest(out, folder)
     out.mkdir(parents=True, exist_ok=True)
     missing: dict[str, list[str]] = {"profile": ["view"]}
     views_written: list[str] = []
@@ -101,8 +106,8 @@ def _write_view_authored(
 ) -> list[str]:
     out.mkdir(parents=True, exist_ok=True)
     gone: list[str] = []
-    head = _open(folder / str(spec.get("head") or ""))
-    body = _open(folder / str(spec.get("body") or ""))
+    head = _open(_asset(folder, spec.get("head")), folder)
+    body = _open(_asset(folder, spec.get("body")), folder)
     if head is None:
         return ["head", "view"]
     hx, hy = _xy(spec.get("head_xy"))
@@ -121,15 +126,15 @@ def _write_view_authored(
     lids = rig.get("eyes_lids") if isinstance(rig.get("eyes_lids"), dict) else {}
     for ours, keys in mapping.LID_FILES.items():
         path = _first_file(folder, _lid_candidates(folder, spec, lids, keys))
-        image = _open(path) if path else None
+        image = _open(path, folder) if path else None
         if image is None:
             gone.append(ours)
             continue
         layers.append(_save_layer(out, ours, image, hx, hy, 5 if ours == "eyes_half" else 6))
     brows = rig.get("eyebrows") if isinstance(rig.get("eyebrows"), dict) else {}
     for side, ours in (("left", "brow_left"), ("right", "brow_right")):
-        path = _first_file(folder / "eyebrows", mapping.BROW_FILES[ours])
-        image = _open(path) if path else None
+        path = _first_file(folder, [folder / "eyebrows" / name for name in mapping.BROW_FILES[ours]])
+        image = _open(path, folder) if path else None
         if image is None:
             gone.append(ours)
             continue
@@ -153,8 +158,8 @@ def _write_flat(folder: Path, manifest: dict[str, Any], name: str, out: Path) ->
     size = manifest.get("canvas_size") or STAGE
     canvas = (int(size[0]), int(size[1]))
     layers: list[dict[str, Any]] = []
-    body = _open(folder / str(files.get("body") or "body.png"))
-    head = _open(folder / str(files.get("head") or "head.png"))
+    body = _open(_asset(folder, files.get("body") or "body.png"), folder)
+    head = _open(_asset(folder, files.get("head") or "head.png"), folder)
     if head is None:
         return ["head", "view"]
     if body is not None:
@@ -163,16 +168,16 @@ def _write_flat(folder: Path, manifest: dict[str, Any], name: str, out: Path) ->
         gone.append("torso")
     layers.append(_save_trimmed(out, "head", head, 2))
     for ours, keys in (("eyes_half", ("eyes_half.png", "eyelid_half.png")), ("eyes_closed", ("eyes_blink.png", "eyelid_blink.png"))):
-        path = _first_file(folder, keys)
-        image = _open(path) if path else None
+        path = _first_file(folder, [folder / name for name in keys])
+        image = _open(path, folder) if path else None
         if image is None:
             gone.append(ours)
             continue
         layers.append(_save_trimmed(out, ours, image, 5 if ours == "eyes_half" else 6))
     anchors = manifest.get("anchors") if isinstance(manifest.get("anchors"), dict) else {}
     for side, ours in (("left", "brow_left"), ("right", "brow_right")):
-        path = _first_file(folder / "eyebrows", mapping.BROW_FILES[ours])
-        image = _open(path) if path else None
+        path = _first_file(folder, [folder / "eyebrows" / name for name in mapping.BROW_FILES[ours]])
+        image = _open(path, folder) if path else None
         eye = anchors.get(f"{side}_eye")
         if image is None or not eye:
             gone.append(ours)
@@ -187,7 +192,7 @@ def _write_flat(folder: Path, manifest: dict[str, Any], name: str, out: Path) ->
     mouth_at = anchors.get("mouth")
     for code, filename in mapping.VISEME_FILES.items():
         path = _mouth_file(folder, files, mouth_dir, filename, f"mouth_{code}")
-        image = _open(path) if path else None
+        image = _open(path, folder) if path else None
         if image is None or not mouth_at:
             gone.append(f"mouth_{code}")
             continue
@@ -198,7 +203,7 @@ def _write_flat(folder: Path, manifest: dict[str, Any], name: str, out: Path) ->
             path = _mouth_file(folder, files, mouth_dir, filename, filename[:-4])
             if path:
                 break
-        image = _open(path) if path else None
+        image = _open(path, folder) if path else None
         if image is None or not mouth_at:
             gone.append(f"rest_{expression}")
             continue
@@ -230,8 +235,8 @@ def _seat_mouths(
 ) -> dict[str, Any]:
     found: dict[str, Any] = {}
     for code, filename in files.items():
-        path = None if mouth_dir is None else mouth_dir / filename
-        image = _open(path) if path and path.is_file() else None
+        path = None if mouth_dir is None else _contained(mouth_dir, mouth_dir / filename)
+        image = _open(path, mouth_dir) if path else None
         if image is None:
             gone.append(f"{prefix}{code}")
             continue
@@ -254,11 +259,11 @@ def _seat_expressions(
         path = None
         if mouth_dir is not None:
             for filename in names:
-                candidate = mouth_dir / filename
-                if candidate.is_file():
+                candidate = _contained(mouth_dir, mouth_dir / filename)
+                if candidate is not None and candidate.is_file():
                     path = candidate
                     break
-        image = _open(path) if path else None
+        image = _open(path, mouth_dir) if path else None
         if image is None:
             gone.append(f"rest_{expression}")
             continue
@@ -377,8 +382,8 @@ def _mouth_dir(folder: Path, spec: dict[str, Any], theirs: str) -> Path | None:
     rig = spec.get("facial_rig") if isinstance(spec.get("facial_rig"), dict) else {}
     mouth = rig.get("mouth") if isinstance(rig.get("mouth"), dict) else {}
     if mouth.get("asset_dir"):
-        path = folder / str(mouth["asset_dir"])
-        if path.is_dir():
+        path = _asset(folder, mouth.get("asset_dir"))
+        if path is not None and path.is_dir():
             return path
     native = mapping.MOUTH_VIEW_DIR.get(theirs, theirs)
     for candidate in (
@@ -386,8 +391,10 @@ def _mouth_dir(folder: Path, spec: dict[str, Any], theirs: str) -> Path | None:
         folder / "mouths" / "expressions",
         folder / "mouths",
     ):
-        if candidate.is_dir() and (candidate / "mouth_X.png").is_file():
-            return candidate
+        safe = _contained(folder, candidate)
+        marker = None if safe is None else _contained(folder, safe / "mouth_X.png")
+        if safe is not None and safe.is_dir() and marker is not None and marker.is_file():
+            return safe
     return None
 
 
@@ -397,24 +404,29 @@ def _lid_candidates(folder: Path, spec: dict[str, Any], lids: dict[str, Any], ke
         value = lids.get(key)
         if not value:
             continue
-        path = folder / str(value)
-        if path.name in keys or any(path.name.endswith(name) for name in keys):
+        path = _asset(folder, value)
+        if path is not None and (path.name in keys or any(path.name.endswith(name) for name in keys)):
             found.append(path)
-    view_dir = folder / Path(str(spec.get("head") or "views")).parent
-    for name in keys:
-        found.append(view_dir / name)
+    head = _asset(folder, spec.get("head") or "views")
+    view_dir = head.parent if head is not None else None
+    if view_dir is not None:
+        for name in keys:
+            path = _contained(folder, view_dir / name)
+            if path is not None:
+                found.append(path)
     return found
 
 
 def _mouth_file(folder: Path, files: dict[str, Any], mouth_dir: Path, filename: str, layer_key: str) -> Path | None:
     listed = files.get(layer_key)
     if listed:
-        path = folder / str(listed)
-        if path.is_file():
+        path = _asset(folder, listed)
+        if path is not None and path.is_file():
             return path
     for candidate in (mouth_dir / filename, folder / "mouths" / "expressions" / filename, folder / filename):
-        if candidate.is_file():
-            return candidate
+        path = _contained(folder, candidate)
+        if path is not None and path.is_file():
+            return path
     return None
 
 
@@ -503,23 +515,49 @@ def _save_layer_file(path: Path, image: Image.Image, x: int, y: int, url: str, n
 
 
 def _first_file(folder: Path, names: tuple[str, ...] | list[Path]) -> Path | None:
-    if names and isinstance(names[0], Path):
-        for path in names:  # type: ignore[assignment]
-            if path.is_file():
-                return path
-        return None
     for name in names:
-        path = folder / str(name)
-        if path.is_file():
-            return path
+        path = name if isinstance(name, Path) else folder / str(name)
+        safe = _contained(folder, path)
+        if safe is not None and safe.is_file():
+            return safe
     return None
 
 
-def _open(path: Path | None) -> Image.Image | None:
-    if path is None or not path.is_file():
+def _open(path: Path | None, root: Path) -> Image.Image | None:
+    safe = _contained(root, path) if path is not None else None
+    if safe is None or not safe.is_file():
         return None
-    with Image.open(path) as image:
+    with Image.open(safe) as image:
         return image.convert("RGBA")
+
+
+def _require_id(value: str, label: str) -> None:
+    if not CHARACTER_ID.fullmatch(value):
+        raise ValueError(f"{label} must match {CHARACTER_ID.pattern}")
+
+
+def _asset(root: Path, raw: Any) -> Path | None:
+    """Resolve a manifest path that stays inside ``root``. ``..``, absolutes, and escaping symlinks are rejected."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    relative = Path(text)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    return _contained(root, root / relative)
+
+
+def _contained(root: Path, path: Path | None) -> Path | None:
+    if path is None:
+        return None
+    try:
+        resolved = path.resolve()
+        base = root.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(base):
+        return None
+    return resolved
 
 
 def _json(path: Path) -> dict[str, Any]:
@@ -536,11 +574,28 @@ def _xy(value: Any) -> tuple[int, int]:
     return 0, 0
 
 
+def _prepare_dest(out: Path, source: Path) -> None:
+    """Replace a previous import. Any other existing destination is left untouched."""
+    dest = out.resolve()
+    origin = source.resolve()
+    if dest == origin or dest.is_relative_to(origin) or origin.is_relative_to(dest):
+        raise ValueError(f"refusing to write {out}: destination overlaps the source {source}")
+    if not out.exists():
+        return
+    if not out.is_dir() or not (out / "import.json").is_file():
+        raise ValueError(f"refusing to delete {out}: no previous import.json")
+    _clear(out)
+
+
 def _clear(folder: Path) -> None:
+    base = folder.resolve()
     for path in sorted(folder.rglob("*"), reverse=True):
-        if path.is_file():
+        if path.is_symlink() or path.is_file():
             path.unlink()
-        elif path.is_dir():
+            continue
+        if path.is_dir():
+            if not path.resolve().is_relative_to(base):
+                raise ValueError(f"refusing to delete {path}: it leaves {folder}")
             path.rmdir()
     if folder.is_dir():
         folder.rmdir()

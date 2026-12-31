@@ -151,6 +151,100 @@ def test_backgrounds_copy_only_files_that_exist(tmp_path):
     assert (tmp_path / "backgrounds" / "aiwake_arena_panorama_v2.png").is_file()
 
 
+def test_character_id_must_be_a_folder_name(tmp_path):
+    source = tmp_path / "puppets"
+    folder = _skin(source)
+    manifest = json.loads((folder / "puppet.json").read_text(encoding="utf-8"))
+    manifest["character_id"] = "../escape"
+    (folder / "puppet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    dest_root = tmp_path / "imports"
+    try:
+        import_puppet("demo_cyborg", source=source, dest=dest_root / "pack")
+    except ValueError as exc:
+        assert "character_id" in str(exc)
+    else:
+        raise AssertionError("character_id with a path was accepted")
+    assert not (tmp_path / "escape").exists()
+    assert not dest_root.exists()
+
+
+def test_image_paths_cannot_leave_the_source(tmp_path):
+    source = tmp_path / "puppets"
+    folder = _skin(source)
+    secret = tmp_path / "secret.png"
+    _png(secret, (80, 90), (255, 0, 255, 255))
+    manifest = json.loads((folder / "puppet.json").read_text(encoding="utf-8"))
+    view = manifest["views"]["facing_front"]
+    view["body"] = str(secret)
+    (folder / "views" / "facing_front" / "eyelid_half.png").unlink()
+    view["facial_rig"]["eyes_lids"]["half_asset"] = "views/facing_front/escape_half.png"
+    (folder / "views" / "facing_front" / "escape_half.png").symlink_to(secret)
+    view["facial_rig"]["mouth"]["asset_dir"] = "../mouths"
+    (folder / "puppet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    dest = import_puppet("demo_cyborg", source=source, dest=tmp_path / "pack")
+    written = json.loads((dest / "views" / "front" / "view.json").read_text(encoding="utf-8"))
+    names = {layer["name"] for layer in written["layers"]}
+    assert "torso" not in names
+    assert "eyes_half" not in names
+    _assert_no_secret(dest)
+
+    view["head"] = "../secret.png"
+    (folder / "puppet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    escaped = tmp_path / "escaped"
+    try:
+        import_puppet("demo_cyborg", source=source, dest=escaped)
+    except (ValueError, FileNotFoundError):
+        pass
+    _assert_no_secret(escaped)
+    assert secret.is_file()
+
+
+def _assert_no_secret(folder: Path) -> None:
+    if not folder.exists():
+        return
+    for path in folder.rglob("*.png"):
+        pixel = Image.open(path).convert("RGBA").getpixel((0, 0))
+        assert pixel != (255, 0, 255, 255)
+
+
+def test_destination_is_cleared_only_for_a_previous_import(tmp_path):
+    source = tmp_path / "puppets"
+    folder = _skin(source)
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    marker = occupied / "keep.txt"
+    marker.write_text("stay", encoding="utf-8")
+    try:
+        import_puppet("demo_cyborg", source=source, dest=occupied)
+    except ValueError as exc:
+        assert "import.json" in str(exc)
+    else:
+        raise AssertionError("a destination without import.json was deleted")
+    assert marker.read_text(encoding="utf-8") == "stay"
+
+    try:
+        import_puppet("demo_cyborg", source=source, dest=folder)
+    except ValueError as exc:
+        assert "overlaps" in str(exc)
+    else:
+        raise AssertionError("the source folder was accepted as the destination")
+    assert (folder / "puppet.json").is_file()
+
+    nested = folder / "inside"
+    try:
+        import_puppet("demo_cyborg", source=source, dest=nested)
+    except ValueError as exc:
+        assert "overlaps" in str(exc)
+    else:
+        raise AssertionError("a destination inside the source was accepted")
+    assert not nested.exists()
+
+    pack_dir = import_puppet("demo_cyborg", source=source, dest=tmp_path / "pack")
+    again = import_puppet("demo_cyborg", source=source, dest=pack_dir)
+    assert (again / "import.json").is_file()
+    assert (again / "views" / "front" / "head.png").is_file()
+
+
 def test_alias_is_not_written_when_the_source_mouth_is_missing(tmp_path):
     source = tmp_path / "puppets"
     folder = _skin(source)
