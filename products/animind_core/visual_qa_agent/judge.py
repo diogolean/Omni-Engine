@@ -65,7 +65,9 @@ def _extract_json(text: str) -> dict[str, Any]:
     return json.loads(text[start:end + 1])
 
 
-def _post(url: str, key: str, model: str, image: Path) -> dict[str, Any]:
+def _post(url: str, key: str, model: str, image: Path, provider: str) -> dict[str, Any]:
+    from products.animind_core.spend.guard import billable
+
     body = {
         "model": model,
         "temperature": 0,
@@ -77,16 +79,22 @@ def _post(url: str, key: str, model: str, image: Path) -> dict[str, Any]:
             ],
         }],
     }
-    response = httpx.post(
-        url,
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json=body,
-        timeout=90.0,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    text = payload["choices"][0]["message"]["content"]
-    usage = payload.get("usage") or {}
+    with billable(provider=provider, model=model, operation="visual-qa", prompt=PROMPT, images=1) as attempt:
+        attempt.mark_sent()
+        response = httpx.post(
+            url,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json=body,
+            timeout=attempt.timeout(90.0),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        text = payload["choices"][0]["message"]["content"]
+        usage = payload.get("usage") or {}
+        attempt.observe(
+            input_tokens=int(usage.get("prompt_tokens") or 0),
+            output_tokens=int(usage.get("completion_tokens") or 0),
+        )
     parsed = parse_scores(_extract_json(text if isinstance(text, str) else json.dumps(text)))
     parsed["model"] = model
     parsed["inputTokens"] = int(usage.get("prompt_tokens") or 0)
@@ -114,6 +122,7 @@ def judge_sheet(image: Path) -> dict[str, Any]:
                 grok_key,
                 os.getenv("GROK_VISION_MODEL") or "grok-4.7",
                 image,
+                "grok",
             )
             result["provider"] = "grok"
             return result
@@ -124,7 +133,7 @@ def judge_sheet(image: Path) -> dict[str, Any]:
     if deepseek_key and model != "deepseek-v4-pro":
         try:
             base = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/")
-            result = _post(f"{base}/chat/completions", deepseek_key, model, image)
+            result = _post(f"{base}/chat/completions", deepseek_key, model, image, "deepseek")
             result["provider"] = "deepseek"
             result["fallbackFrom"] = errors
             return result
