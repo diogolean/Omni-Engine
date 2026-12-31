@@ -438,6 +438,24 @@ def _ffmpeg() -> str:
     return _resolve_ffmpeg()
 
 
+def _ffmpeg_run(cmd: list[str], *, text: bool = False) -> subprocess.CompletedProcess:
+    """Run ffmpeg with the worker deadline as the timeout, and stop if cancelled."""
+    from products.aiwake.deadline import check, ffmpeg_timeout
+
+    check()
+    try:
+        return subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=text,
+            timeout=ffmpeg_timeout(60.0),
+        )
+    except subprocess.TimeoutExpired:
+        check()
+        raise
+
+
 def _probe_duration(path: Path) -> float:
     from moviepy import AudioFileClip
 
@@ -478,27 +496,21 @@ def build_exchange_audio(workdir: Path, lines: list[dict]) -> tuple[Path, list[d
     gap_silence = workdir / "gap.wav"
     tail_silence = workdir / "tail.wav"
     for path, seconds in ((trim_silence, lead), (gap_silence, gap), (tail_silence, tail)):
-        subprocess.run(
+        _ffmpeg_run(
             [_ffmpeg(), "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", str(seconds), str(path)],
-            check=True,
-            capture_output=True,
         )
     # The concat demuxer drops clips when codecs differ, so every piece becomes WAV first.
     wavs: list[Path] = []
     for index, source in enumerate((trim_silence, timed[0]["audio"], gap_silence, timed[1]["audio"], tail_silence)):
         wav = workdir / f"piece_{index}.wav"
-        subprocess.run(
+        _ffmpeg_run(
             [_ffmpeg(), "-y", "-i", str(source), "-ar", "44100", "-ac", "2", str(wav)],
-            check=True,
-            capture_output=True,
         )
         wavs.append(wav)
     listing.write_text("".join(f"file '{path.as_posix()}'\n" for path in wavs), encoding="utf-8")
     mixed = workdir / "exchange.wav"
-    completed = subprocess.run(
+    completed = _ffmpeg_run(
         [_ffmpeg(), "-y", "-f", "concat", "-safe", "0", "-i", str(listing), "-c:a", "pcm_s16le", str(mixed)],
-        check=True,
-        capture_output=True,
         text=True,
     )
     duration = _probe_duration(mixed)
@@ -653,24 +665,18 @@ def build_solo_audio(
     for index, (source, seconds) in enumerate((("lead", lead), ("speech", spoken), ("tail", tail))):
         wav = workdir / f"piece_{index}.wav"
         if source == "speech":
-            subprocess.run(
+            _ffmpeg_run(
                 [_ffmpeg(), "-y", "-i", str(utterance), "-ar", "44100", "-ac", "2", str(wav)],
-                check=True,
-                capture_output=True,
             )
         else:
-            subprocess.run(
+            _ffmpeg_run(
                 [_ffmpeg(), "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", f"{seconds:.3f}", str(wav)],
-                check=True,
-                capture_output=True,
             )
         pieces.append(wav)
     listing.write_text("".join(f"file '{path.as_posix()}'\n" for path in pieces), encoding="utf-8")
     mixed = workdir / "solo.wav"
-    subprocess.run(
+    _ffmpeg_run(
         [_ffmpeg(), "-y", "-f", "concat", "-safe", "0", "-i", str(listing), "-c:a", "pcm_s16le", str(mixed)],
-        check=True,
-        capture_output=True,
     )
     duration = _probe_duration(mixed)
     timed = {**line, "start": lead, "end": lead + spoken, "audio": utterance}
@@ -814,7 +820,7 @@ def render_v6_contraplano(output_path: Path, scene: str = "random") -> Path:
     duration = _probe_duration(mixed)
     if duration < 5.95:
         padded = workdir / "audio" / "exchange_6s.wav"
-        subprocess.run(
+        _ffmpeg_run(
             [
                 _ffmpeg(),
                 "-y",
@@ -826,8 +832,6 @@ def render_v6_contraplano(output_path: Path, scene: str = "random") -> Path:
                 "pcm_s16le",
                 str(padded),
             ],
-            check=True,
-            capture_output=True,
         )
         mixed = padded
     turns = [

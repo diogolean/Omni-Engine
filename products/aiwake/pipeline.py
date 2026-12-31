@@ -484,6 +484,11 @@ def run_pipeline(
         pipeline_deadline = deadline
     else:
         pipeline_deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+    from .deadline import bind, check
+
+    if deadline is not None or pipeline_deadline is not None:
+        bind(pipeline_deadline, None)
+    check()
     if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
         raise TimeoutError("aiwake pipeline budget")
     # Seat overrides first: force_offline() reads the resolved routing, so
@@ -637,6 +642,7 @@ def run_pipeline(
     end_reason = "interrupted"
     exchanges = 0
     try:
+        check()
         if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
             raise TimeoutError("aiwake pipeline budget")
         result = provocateur.run(
@@ -672,6 +678,7 @@ def run_pipeline(
                 typewriter_core_only=True,
             )
 
+        check()
         if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
             with_video = False
         if (
@@ -708,6 +715,7 @@ def run_pipeline(
                 )
                 if production_publish:
                     archive_animation_prototypes(animation_dir)
+                check()
                 try:
                     video_path = render_debate_animation(
                         result.transcript,
@@ -758,6 +766,7 @@ def run_pipeline(
                 except ImportError:  # pragma: no cover — standalone extraction
                     from media.renderer import render_transcript  # type: ignore[no-redef]
 
+                check()
                 try:
                     video_path = render_transcript(
                         result.transcript,

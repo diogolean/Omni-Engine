@@ -31,6 +31,7 @@ import logging
 import math
 import os
 import textwrap
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -2237,6 +2238,18 @@ class TerminalRenderer:
             fps,
             len(segments),
         )
+        from ..deadline import abort_ffmpeg, check, ffmpeg_timeout
+
+        check()
+        encode_timeout = ffmpeg_timeout(max(30.0, total_duration * 8.0))
+        encode_done = threading.Event()
+
+        def _watch_encode() -> None:
+            if not encode_done.wait(encode_timeout):
+                abort_ffmpeg()
+
+        watcher = threading.Thread(target=_watch_encode, daemon=True)
+        watcher.start()
         try:
             clip.write_videofile(
                 str(destination),
@@ -2251,6 +2264,7 @@ class TerminalRenderer:
         except Exception as exc:  # noqa: BLE001
             raise RenderError(f"encoding failed: {exc}") from exc
         finally:
+            encode_done.set()
             clip.close()
             if audio_clip is not None:
                 audio_clip.close()
