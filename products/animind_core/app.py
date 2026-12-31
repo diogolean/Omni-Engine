@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from animation.parametric.rhubarb import find_rhubarb
 
@@ -17,6 +17,7 @@ from . import (
     API_VERSION,
     admin_auth,
     admin_avatar,
+    aiwake_jobs,
     avatar_request,
     casting,
     character_jobs,
@@ -373,6 +374,58 @@ def post_render(body: dict, request: Request) -> dict:
             user, str(result["id"]), publish_usage(result.get("usage"), job_id=str(result["id"])),
         )
     return result
+
+
+@app.post("/v1/aiwake/jobs", dependencies=[Depends(require_key)])
+def post_aiwake_job(body: dict, request: Request) -> JSONResponse:
+    """Queue one Aiwake debate. The worker writes the script; this request does not."""
+    try:
+        user = owner.accept_user(request.headers.get("x-animind-user"))
+    except ValueError as exc:
+        raise HTTPException(400, "user") from exc
+    if not user:
+        raise HTTPException(404, "not found")
+
+    def run() -> dict:
+        try:
+            if serverless.enabled():
+                return aiwake_jobs.submit(body, user, _base(request))
+            return aiwake_jobs.run_now(body, user, _base(request))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    result = protect(request, body, "aiwake", run)
+    status = 202 if result.get("status") == "queued" else 200
+    return JSONResponse(result, status_code=status)
+
+
+@app.get("/v1/aiwake/jobs/{job_id}", dependencies=[Depends(require_key)])
+def get_aiwake_job(job_id: str, request: Request) -> dict:
+    try:
+        user = owner.accept_user(request.headers.get("x-animind-user"))
+    except ValueError as exc:
+        raise HTTPException(400, "user") from exc
+    try:
+        found = aiwake_jobs.get(job_id, user)
+    except ledger.LedgerUnavailable:
+        raise http_error("ledger") from None
+    if found is None:
+        raise HTTPException(404, "job not found")
+    return found
+
+
+@app.post("/v1/internal/aiwake-jobs/{job_id}/run", dependencies=[Depends(require_key)])
+def run_aiwake_job(job_id: str) -> dict:
+    """The service calls this on itself. The debate lives as long as this request."""
+    if not serverless.enabled():
+        raise HTTPException(404, "not found")
+    try:
+        outcome = aiwake_jobs.run(job_id)
+    except ledger.LedgerUnavailable:
+        raise http_error("ledger") from None
+    if outcome == "busy":
+        raise HTTPException(503, "busy")
+    return {"id": job_id, "outcome": outcome}
 
 
 @app.post("/v1/debates", dependencies=[Depends(require_key)])

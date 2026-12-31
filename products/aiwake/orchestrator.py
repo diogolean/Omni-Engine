@@ -143,6 +143,7 @@ class Provocateur:
         long_form: bool = False,
         episode_plan: "EpisodePlan | None" = None,
         spoken_seconds: Callable[[Utterance], float | None] | None = None,
+        deadline: float | None = None,
     ) -> None:
         self.settings = settings or cached_settings()
         self.memory = memory or DebateMemory(self.settings.memory)
@@ -151,6 +152,7 @@ class Provocateur:
         self._long_form = bool(long_form)
         self._episode_plan = episode_plan
         self._spoken_seconds = spoken_seconds
+        self.deadline = deadline
         self._director: EpisodeDirector | None = None
         self._opening_dna: OpeningDNA | None = None
         self._focus: ProvocationFocus | None = None
@@ -169,7 +171,7 @@ class Provocateur:
     # -- Wiring ------------------------------------------------------------- #
     def seat_participants(self) -> DebateRoom:
         """Build both brains from config and seat them. Idempotent per room."""
-        orchestrator_brain, target_brain = LLMFactory.build_pair(self.settings)
+        orchestrator_brain, target_brain = LLMFactory.build_pair(self.settings, deadline=self.deadline)
         audio = self.settings.audio
 
         self.room.seat(

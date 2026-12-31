@@ -390,6 +390,9 @@ def run_pipeline(
     generate_thumbnail: bool | None = None,
     episode_plan: object | None = None,
     shorts_count: int | None = None,
+    timeout_s: float | None = None,
+    deadline: float | None = None,
+    video_min_s: float | None = None,
 ) -> PipelineResult:
     """Run a debate and (optionally) produce the video.
 
@@ -426,6 +429,9 @@ def run_pipeline(
         left_puppet: Optional orchestrator puppet ID override.
         right_puppet: Optional target puppet ID override.
         duration_override: Optional verification-render cap in seconds.
+        timeout_s: Seconds left in the caller's budget. None means no extra cap.
+        deadline: Monotonic instant when the caller must stop. Passed to each seat.
+        video_min_s: Seconds that must remain before a reel may start.
 
     Returns:
         A :class:`PipelineResult`. Partial runs still return their transcript
@@ -474,6 +480,17 @@ def run_pipeline(
             update={"debate": cfg.debate.model_copy(update=debate_update)}
         )
     pipeline_t0 = time.perf_counter()
+    if deadline is not None:
+        pipeline_deadline = deadline
+    else:
+        pipeline_deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+    from .deadline import bind, check
+
+    if deadline is not None or pipeline_deadline is not None:
+        bind(pipeline_deadline, None)
+    check()
+    if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
+        raise TimeoutError("aiwake pipeline budget")
     # Seat overrides first: force_offline() reads the resolved routing, so
     # swapping a brain and then dropping to the stub must not resurrect the
     # configured model. Long-form ignores the short-form yaml seats and
@@ -616,6 +633,7 @@ def run_pipeline(
             if long_form and voice_observer is not None
             else None
         ),
+        deadline=pipeline_deadline,
     )
     video_path: Path | None = None
     thumbnail_path: Path | None = None
@@ -624,6 +642,9 @@ def run_pipeline(
     end_reason = "interrupted"
     exchanges = 0
     try:
+        check()
+        if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
+            raise TimeoutError("aiwake pipeline budget")
         result = provocateur.run(
             topic=topic,
             turns=turns,
@@ -657,6 +678,16 @@ def run_pipeline(
                 typewriter_core_only=True,
             )
 
+        check()
+        if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
+            with_video = False
+        if (
+            with_video
+            and video_min_s is not None
+            and pipeline_deadline is not None
+            and pipeline_deadline - time.monotonic() < video_min_s
+        ):
+            with_video = False
         if with_video and result.transcript.utterances:
             if dynamic_animation:
                 # New parametric avatar battle path. Imported lazily so the
@@ -684,6 +715,7 @@ def run_pipeline(
                 )
                 if production_publish:
                     archive_animation_prototypes(animation_dir)
+                check()
                 try:
                     video_path = render_debate_animation(
                         result.transcript,
@@ -734,6 +766,7 @@ def run_pipeline(
                 except ImportError:  # pragma: no cover — standalone extraction
                     from media.renderer import render_transcript  # type: ignore[no-redef]
 
+                check()
                 try:
                     video_path = render_transcript(
                         result.transcript,
@@ -743,6 +776,9 @@ def run_pipeline(
                     )
                 except Exception as exc:  # noqa: BLE001 — a failed render must not lose the transcript
                     _LOG.error("render failed: %s", exc)
+
+        if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline and video_path is None:
+            raise TimeoutError("aiwake pipeline budget")
 
         if video_path is not None:
             result.transcript.metadata["video_path"] = str(video_path)

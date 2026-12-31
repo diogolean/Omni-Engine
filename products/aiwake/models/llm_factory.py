@@ -82,7 +82,7 @@ class LLMFactory:
     """Turns declarative :class:`ModelSpec` config into provider instances."""
 
     @staticmethod
-    def build(spec: ModelSpec, settings: AiwakeSettings | None = None) -> LLMProvider:
+    def build(spec: ModelSpec, settings: AiwakeSettings | None = None, deadline: float | None = None) -> LLMProvider:
         """Instantiate the provider named by ``spec.provider``.
 
         Any alias in ``spec.model`` is expanded against the reference dictionary
@@ -141,18 +141,20 @@ class LLMFactory:
             kwargs["gateway"] = settings.openrouter
         if settings is not None and "google_config" in provider_cls.__init__.__code__.co_varnames:
             kwargs["google_config"] = settings.google
+        if deadline is not None and "deadline" in provider_cls.__init__.__code__.co_varnames:
+            kwargs["deadline"] = deadline
 
         instance = provider_cls(spec, **kwargs)  # type: ignore[arg-type]
         _LOG.info("built %s for spec %s", type(instance).__name__, instance.label)
         return instance
 
     @staticmethod
-    def build_for_role(settings: AiwakeSettings, role: DebateRole) -> LLMProvider:
+    def build_for_role(settings: AiwakeSettings, role: DebateRole, deadline: float | None = None) -> LLMProvider:
         """Convenience wrapper: build the brain assigned to a debate seat."""
-        return LLMFactory.build(settings.spec_for(role), settings)
+        return LLMFactory.build(settings.spec_for(role), settings, deadline=deadline)
 
     @staticmethod
-    def build_pair(settings: AiwakeSettings) -> tuple[LLMProvider, LLMProvider]:
+    def build_pair(settings: AiwakeSettings, deadline: float | None = None) -> tuple[LLMProvider, LLMProvider]:
         """Build ``(orchestrator, target)`` in one call.
 
         Returns the same instance twice when both seats resolve to identical
@@ -160,10 +162,10 @@ class LLMFactory:
         """
         orchestrator_spec = settings.spec_for("orchestrator")
         target_spec = settings.spec_for("target")
-        orchestrator = LLMFactory.build(orchestrator_spec, settings)
+        orchestrator = LLMFactory.build(orchestrator_spec, settings, deadline=deadline)
         if orchestrator_spec == target_spec:
             return orchestrator, orchestrator
-        return orchestrator, LLMFactory.build(target_spec, settings)
+        return orchestrator, LLMFactory.build(target_spec, settings, deadline=deadline)
 
 
 def force_offline(settings: AiwakeSettings) -> AiwakeSettings:

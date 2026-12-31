@@ -99,7 +99,7 @@ def protect(request: Request, body: dict[str, Any], operation: str, handler: Cal
         lift_disabled(frame)
     digest = body_hash(body if isinstance(body, dict) else {"_": str(type(body))})
     with frame_scope(frame):
-        if operation in {"render", "character", "avatar"} and frame.block == "ledger":
+        if operation in {"render", "character", "avatar", "aiwake"} and frame.block == "ledger":
             raise http_error("ledger")
         replay = None
         if key:
@@ -167,6 +167,13 @@ def _replay(frame, user_ref: str, key: str, digest: str, operation: str, body: d
         if saved is not None:
             return saved
         return {"id": found.get("resource_id"), "replay": True}
+    if operation == "aiwake":
+        from products.animind_core import aiwake_jobs
+
+        queued = aiwake_jobs.get(str(found.get("resource_id") or ""), user_ref)
+        if queued is not None:
+            return queued
+        return {"id": found.get("resource_id"), "status": "unknown", "replay": True}
     if operation == "avatar":
         from products.animind_core import admin_avatar, avatar_request, character_jobs, serverless
 
