@@ -7,7 +7,11 @@ from pathlib import Path
 from PIL import Image
 
 from products.animind_core.import_aiwake import import_backgrounds, import_puppet, score_robot
-from products.animind_core.import_aiwake.mapping import EXPRESSION_ALIASES, EXPRESSION_FILES, VISEME_FILES
+from products.animind_core.import_aiwake.mapping import (
+    EXPRESSION_ALIASES,
+    EXPRESSION_FILES,
+    VISEME_FILES,
+)
 from products.animind_core.matrix import contract, pack
 
 
