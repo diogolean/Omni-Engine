@@ -125,6 +125,7 @@ class Pack:
     eyes_track: bool
     views: dict[str, View]
     layout: str
+    profile_optional: bool = False
 
 
 def _json(path: Path) -> dict[str, Any]:
@@ -383,6 +384,7 @@ def load(folder: Path, *, family: bool = True, eyes_track: bool | None = None) -
     """
     folder = Path(folder)
     track = tracks_eyes(folder, eyes_track)
+    optional_profile = bool(_json(folder / "character.json").get("profileOptional"))
     if (folder / "views").is_dir() and any((folder / "views" / name / "view.json").is_file() for name in contract.VIEWS):
         views = {
             name: view for name in contract.VIEWS
@@ -394,14 +396,14 @@ def load(folder: Path, *, family: bool = True, eyes_track: bool | None = None) -
                 view = load_view(sibling, name, eyes_track=track)
                 if view is not None:
                     views[name] = view
-        return Pack(folder, folder.name, track, views, "core")
+        return Pack(folder, folder.name, track, views, "core", optional_profile)
     manifest = _json(folder / "puppet.json")
     if _app_layout(manifest):
-        return Pack(folder, folder.name, track, _app_views(folder, manifest, track), "app")
+        return Pack(folder, folder.name, track, _app_views(folder, manifest, track), "app", optional_profile)
     if manifest.get("views"):
-        return Pack(folder, folder.name, track, _aiwake_views(folder, manifest, track), "aiwake-views")
+        return Pack(folder, folder.name, track, _aiwake_views(folder, manifest, track), "aiwake-views", optional_profile)
     if manifest.get("layers"):
-        return Pack(folder, folder.name, track, _aiwake_flat(folder, manifest, track), "aiwake-flat")
+        return Pack(folder, folder.name, track, _aiwake_flat(folder, manifest, track), "aiwake-flat", optional_profile)
     raise FileNotFoundError(f"{folder}: no views/<view>/view.json and no Aiwake puppet.json")
 
 

@@ -335,11 +335,16 @@ def face_landmarks(view: View) -> dict[str, float] | None:
         return None
     seat_y = tip_y + LIMITS.mouth_nose_chin * (chin_y - tip_y)
     # A moustache covers the mouth. The seat is then the lower edge of that moustache.
+    # A chin beard can sit in the same layer and still leave the mouth seat on bare skin.
     edge = mustache_edge(view)
     if edge is not None:
-        rest = view.mouth("X")
-        drop = 2.0 if rest is None or rest.box is None else max(2.0, 0.40 * (rest.box[3] - rest.box[1]))
-        seat_y = edge + drop
+        mask = mustache_mask(view)
+        rows = np.nonzero(mask.any(axis=1))[0]
+        top = float(rows.min()) if rows.size else edge
+        if top <= seat_y + 2:
+            rest = view.mouth("X")
+            drop = 2.0 if rest is None or rest.box is None else max(2.0, 0.40 * (rest.box[3] - rest.box[1]))
+            seat_y = edge + drop
     seat_x = tip_x
     if view.name == "profile":
         # The nose tip sticks out past the lip. The philtrum is the lip column just behind it.
@@ -1366,12 +1371,20 @@ def body(view: View) -> Check:
     return Check("body", view.name, passed, provisional or stub, False, note)
 
 
+def required_views(pack: Pack) -> tuple[str, ...]:
+    """Profile stays required unless the pack marks it optional."""
+    if pack.profile_optional:
+        return tuple(name for name in contract.REQUIRED_VIEWS if name != "profile")
+    return contract.REQUIRED_VIEWS
+
+
 def views_complete(pack: Pack) -> Check:
     """The 112-cell matrix needs front, both three-quarters and the profile."""
-    missing_views = [name for name in contract.REQUIRED_VIEWS if name not in pack.views]
+    needed = required_views(pack)
+    missing_views = [name for name in needed if name not in pack.views]
     return Check(
-        "views_complete", "pack", not missing_views, len(contract.REQUIRED_VIEWS) - len(missing_views),
-        len(contract.REQUIRED_VIEWS), "" if not missing_views else "missing " + ", ".join(missing_views),
+        "views_complete", "pack", not missing_views, len(needed) - len(missing_views),
+        len(needed), "" if not missing_views else "missing " + ", ".join(missing_views),
     )
 
 
@@ -1936,7 +1949,7 @@ def sprite_aliasing(view: View) -> Check:
 
 def run(pack: Pack, reference: Pack | None = None, source: Pack | None = None) -> list[Check]:
     checks: list[Check] = [views_complete(pack)]
-    for name in contract.REQUIRED_VIEWS:
+    for name in required_views(pack):
         if name not in pack.views:
             checks.append(Check("completeness", name, False, None, None, "view missing"))
     for view in pack.views.values():

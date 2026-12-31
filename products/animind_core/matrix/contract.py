@@ -312,7 +312,10 @@ def problems(record: Any) -> list[str]:
     if not isinstance(views, dict):
         return [*found, "views is not an object"]
     present = {pack_view(name) for name in views}
-    for name in REQUIRED_VIEWS:
+    needed = REQUIRED_VIEWS
+    if record.get("profileOptional"):
+        needed = tuple(name for name in REQUIRED_VIEWS if name != "profile")
+    for name in needed:
         if name not in present:
             found.append(f"view {name} is missing")
     for name, view in views.items():
