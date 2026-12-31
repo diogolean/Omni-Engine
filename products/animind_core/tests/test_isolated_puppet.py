@@ -277,6 +277,9 @@ def test_a_view_change_walks_the_silhouette():
         previous = mask
     assert worst_edge <= isolated.EDGE_PX, worst_edge
     assert worst_iou >= isolated.IOU_MIN, worst_iou
+    # The turn slide must not be what drops the silhouette under the gate.
+    peak = performance.pose(at, "X")
+    assert abs(peak.turn) > 1.0 or abs(performance.pose(at - 1 / isolated.FPS, "X").turn) > 1.0
 
 
 OLD_CLIP = Path("/tmp/work/einstein_7083f91.mp4")

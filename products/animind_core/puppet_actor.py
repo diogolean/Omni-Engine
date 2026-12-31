@@ -42,7 +42,7 @@ LEAD_S = 0.34  # the eyes leave first
 SLIDE_FRAMES = 6  # frames before the painting changes: features travel toward the turn
 SETTLE_FRAMES = 5  # frames after the change: the new view settles, with a small overshoot
 SLIDE_OF_FACE = 0.05  # of the face width
-TILT_DEG = 1.25
+TILT_DEG = 0.50
 EASE_S = 0.35  # brows, from one line's mood to the next
 MAX_RAISE = 0.34  # of the brow's own height
 BROW_CLEAR = 2  # canvas px kept between a brow and the eye opening
@@ -82,6 +82,7 @@ class Pose:
     breath: float = 0.0
     turn: float = 0.0
     follow: float = 0.0  # collar and shoulder shift, continuous across the painting change
+    tilt: float = 0.0  # extra head tilt of the turn, kept off the outline walk
     blend_from: str = ""  # outgoing view of a turn, empty when the view is held
     blend_to: str = ""  # incoming view of a turn
     blend: float = 0.0  # 0 = outgoing outline, 1 = incoming outline
@@ -676,14 +677,46 @@ class Actor:
         }
         return _straight(_over(body, head)), info
 
+    def _still_outline(self, pose: Pose) -> Pose:
+        """The same cues, without the turn slide, the collar follow, or the turn tilt.
+
+        Those move the face. The silhouette walk stays on the unturned outline, so a
+        view change keeps the IoU the held paintings already had.
+        """
+        return Pose(
+            view=pose.view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            expression=pose.expression, brows=pose.brows,
+            rot=pose.rot - pose.tilt, dx=pose.dx, dy=pose.dy, breath=pose.breath,
+        )
+
+    def _outline_pair(
+        self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
+    ) -> tuple[Image.Image, Image.Image]:
+        """Outgoing and incoming outlines with the turn motion removed."""
+        held = self._still_outline(Pose(
+            view=pose.blend_from, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
+            breath=pose.breath, tilt=pose.tilt,
+        ))
+        incoming = self._still_outline(Pose(
+            view=pose.blend_to, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
+            breath=pose.breath, tilt=pose.tilt,
+        ))
+        start, _info = self._draw_view(held, scale, origin, size)
+        end, _info = self._draw_view(incoming, scale, origin, size)
+        return start, end
+
     def _draw_blend(
         self, pose: Pose, scale: float, origin: tuple[float, float], size: tuple[int, int],
     ) -> tuple[Image.Image, dict[str, Any]]:
         """One painting only. The outline walks; the view itself changes on a single frame."""
-        start, end, painted, info = self._turn_paint(pose, scale, origin, size)
+        _start, _end, painted, info = self._turn_paint(pose, scale, origin, size)
+        outline_start, outline_end = self._outline_pair(pose, scale, origin, size)
         chin = int(info["head"][3])
         warped = _warp_to_blend(
-            np.asarray(painted), np.asarray(start), np.asarray(end), _outline_blend(pose.blend), chin,
+            np.asarray(painted), np.asarray(outline_start), np.asarray(outline_end),
+            _outline_blend(pose.blend), chin,
         )
         return Image.fromarray(warped, "RGBA"), info
 
@@ -692,12 +725,14 @@ class Actor:
     ) -> tuple[np.ndarray, np.ndarray]:
         """The outgoing and incoming paintings, each warped to this frame's outline."""
         start, end, _painted, info = self._turn_paint(pose, scale, origin, size)
+        outline_start, outline_end = self._outline_pair(pose, scale, origin, size)
         start_a, end_a = np.asarray(start), np.asarray(end)
+        from_a, to_a = np.asarray(outline_start), np.asarray(outline_end)
         outline = _outline_blend(pose.blend)
         chin = int(info["head"][3])
         return (
-            np.asarray(brow_draw.clean_fringe(Image.fromarray(_warp_to_blend(start_a, start_a, end_a, outline, chin), "RGBA"))),
-            np.asarray(brow_draw.clean_fringe(Image.fromarray(_warp_to_blend(end_a, start_a, end_a, outline, chin), "RGBA"))),
+            np.asarray(brow_draw.clean_fringe(Image.fromarray(_warp_to_blend(start_a, from_a, to_a, outline, chin), "RGBA"))),
+            np.asarray(brow_draw.clean_fringe(Image.fromarray(_warp_to_blend(end_a, from_a, to_a, outline, chin), "RGBA"))),
         )
 
     def _turn_paint(
@@ -706,12 +741,12 @@ class Actor:
         held = Pose(
             view=pose.blend_from, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath, turn=pose.turn, follow=pose.follow,
+            breath=pose.breath, turn=pose.turn, follow=pose.follow, tilt=pose.tilt,
         )
         incoming = Pose(
             view=pose.blend_to, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath, turn=pose.turn, follow=pose.follow,
+            breath=pose.breath, turn=pose.turn, follow=pose.follow, tilt=pose.tilt,
         )
         start, info_a = self._draw_view(held, scale, origin, size)
         end, info_b = self._draw_view(incoming, scale, origin, size)
@@ -1047,7 +1082,7 @@ class Performance:
             view=view, lids=self._lids(t), gaze=self._gaze(t, view), viseme=viseme,
             expression=self._expression(t, view), brows=self._brows(t), rot=rot + tilt, dy=dy,
             breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx), turn=slide, follow=self._follow(t, view),
-            blend_from=blend_from, blend_to=blend_to, blend=blend,
+            tilt=tilt, blend_from=blend_from, blend_to=blend_to, blend=blend,
         )
 
     def _slide(self, t: float, view: str) -> tuple[float, float]:
@@ -1083,7 +1118,7 @@ class Performance:
         at, old, new = turn
         ahead = 1.0 if self.actor.look_x(new) > self.actor.look_x(old) else -1.0
         hx0, _y0, hx1, _y1 = self.actor.head_box(view)
-        peak = 0.018 * max(1.0, hx1 - hx0)
+        peak = 0.0081 * max(1.0, hx1 - hx0)
         lead = SLIDE_FRAMES / 24.0
         settle = SETTLE_FRAMES / 24.0
         dt = t - at
