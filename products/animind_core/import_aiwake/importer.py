@@ -1,7 +1,8 @@
 """Convert one Aiwake puppet folder into an ``animind.matrix.v1`` CORE pack.
 
-The conversion copies existing art. It does not call an image model and it does
-not invent a part the source folder does not contain.
+The conversion copies existing art. It does not call an image model. A brow
+with no PNG is drawn from ``facial_rig`` and the ``puppet.json`` ink when the
+rig gives a width and a shape.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from products.animind_core.matrix import contract
 from shared.paths import assets_root
 
 from . import mapping
+from .brows import procedural_brow
 from .catalog import puppet as catalog_puppet
 
 STAGE = (1080, 1920)
@@ -135,10 +137,13 @@ def _write_view_authored(
     for side, ours in (("left", "brow_left"), ("right", "brow_right")):
         path = _first_file(folder, [folder / "eyebrows" / name for name in mapping.BROW_FILES[ours]])
         image = _open(path, folder) if path else None
+        node = brows.get(side) if isinstance(brows.get(side), dict) else None
+        if image is None:
+            image = procedural_brow(node, brows, manifest, side)
         if image is None:
             gone.append(ours)
             continue
-        placed, x, y = _seat_brow(image, brows.get(side) if isinstance(brows.get(side), dict) else None, spec.get(f"eyebrow_{side}"), hx, hy)
+        placed, x, y = _seat_brow(image, node, spec.get(f"eyebrow_{side}"), hx, hy)
         layers.append(_save_layer(out, ours, placed, x, y, 8))
     mouth_dir = _mouth_dir(folder, spec, theirs)
     mouth_node = rig.get("mouth") if isinstance(rig.get("mouth"), dict) else {}

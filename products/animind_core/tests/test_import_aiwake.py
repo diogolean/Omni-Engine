@@ -245,6 +245,47 @@ def test_destination_is_cleared_only_for_a_previous_import(tmp_path):
     assert (again / "views" / "front" / "head.png").is_file()
 
 
+def test_procedural_brows_survive_a_second_import(tmp_path):
+    source = tmp_path / "puppets"
+    folder = _skin(source)
+    (folder / "eyebrows" / "eyebrow_left.png").unlink()
+    (folder / "eyebrows" / "eyebrow_right.png").unlink()
+    manifest = json.loads((folder / "puppet.json").read_text(encoding="utf-8"))
+    manifest["brows"] = {"ink_color": "#242526"}
+    eyebrows = manifest["views"]["facing_front"]["facial_rig"]["eyebrows"]
+    eyebrows["style"] = "ink"
+    for side, tilt in (("left", 5.0), ("right", -5.0)):
+        eyebrows[side].update({
+            "shape": "taper",
+            "scale_x": 1.0,
+            "width_scale": 1.0,
+            "width_delta": 0,
+            "stroke_scale": 1.8,
+            "neutral_tilt": tilt,
+        })
+    (folder / "puppet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    dest = import_puppet("demo_cyborg", source=source, dest=tmp_path / "pack")
+    left = dest / "views" / "front" / "brow_left.png"
+    right = dest / "views" / "front" / "brow_right.png"
+    assert left.is_file() and right.is_file()
+    assert _drawn(left) and _drawn(right)
+    assert left.read_bytes() != right.read_bytes()
+    view = json.loads((dest / "views" / "front" / "view.json").read_text(encoding="utf-8"))
+    names = {layer["name"] for layer in view["layers"]}
+    assert {"brow_left", "brow_right"} <= names
+    missing = json.loads((dest / "import.json").read_text(encoding="utf-8"))["missing"]["front"]
+    assert "brow_left" not in missing and "brow_right" not in missing
+
+    again = import_puppet("demo_cyborg", source=source, dest=dest)
+    assert _drawn(again / "views" / "front" / "brow_left.png")
+    assert _drawn(again / "views" / "front" / "brow_right.png")
+
+
+def _drawn(path: Path) -> bool:
+    alpha = Image.open(path).convert("RGBA").getchannel("A")
+    return alpha.getextrema()[1] > 0
+
+
 def test_alias_is_not_written_when_the_source_mouth_is_missing(tmp_path):
     source = tmp_path / "puppets"
     folder = _skin(source)
