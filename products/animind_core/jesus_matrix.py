@@ -14,7 +14,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
 
 from animation.parametric.factory.landmark_detector import detect_landmarks
 from products.aiwake.animator.factory.create_puppet import remove_background
@@ -102,7 +102,11 @@ def _frame(image: Image.Image) -> Image.Image:
 
 def _cut(plate: Path, dest: Path) -> tuple[Image.Image, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    backend = remove_background(plate, dest)
+    from .spend.guard import admit_unpriced  # noqa: PLC0415
+
+    # Local BiRefNet. The spend guard records the cutout and charges nothing.
+    with admit_unpriced(provider="local", model="birefnet", operation="cutout"):
+        backend = remove_background(plate, dest)
     return _frame(Image.open(dest)), backend
 
 
