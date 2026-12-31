@@ -390,6 +390,7 @@ def run_pipeline(
     generate_thumbnail: bool | None = None,
     episode_plan: object | None = None,
     shorts_count: int | None = None,
+    timeout_s: float | None = None,
 ) -> PipelineResult:
     """Run a debate and (optionally) produce the video.
 
@@ -426,6 +427,7 @@ def run_pipeline(
         left_puppet: Optional orchestrator puppet ID override.
         right_puppet: Optional target puppet ID override.
         duration_override: Optional verification-render cap in seconds.
+        timeout_s: Seconds left in the caller's budget. None means no extra cap.
 
     Returns:
         A :class:`PipelineResult`. Partial runs still return their transcript
@@ -474,6 +476,9 @@ def run_pipeline(
             update={"debate": cfg.debate.model_copy(update=debate_update)}
         )
     pipeline_t0 = time.perf_counter()
+    pipeline_deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+    if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
+        raise TimeoutError("aiwake pipeline budget")
     # Seat overrides first: force_offline() reads the resolved routing, so
     # swapping a brain and then dropping to the stub must not resurrect the
     # configured model. Long-form ignores the short-form yaml seats and
@@ -624,6 +629,8 @@ def run_pipeline(
     end_reason = "interrupted"
     exchanges = 0
     try:
+        if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
+            raise TimeoutError("aiwake pipeline budget")
         result = provocateur.run(
             topic=topic,
             turns=turns,
@@ -657,6 +664,8 @@ def run_pipeline(
                 typewriter_core_only=True,
             )
 
+        if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
+            with_video = False
         if with_video and result.transcript.utterances:
             if dynamic_animation:
                 # New parametric avatar battle path. Imported lazily so the

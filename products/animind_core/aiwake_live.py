@@ -2,13 +2,14 @@
 
 The room is ``products.aiwake.room.DebateRoom``. The episode pass is
 ``products.aiwake.run_pipeline``. Both seats write with DeepSeek through the
-spend ledger. A fixture brain is used only when the host forces mock or the
-DeepSeek key is absent, and that path never opens a paid socket.
+spend ledger. A missing DeepSeek key fails the job. It does not finish as a
+fixture sample.
 """
 from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,13 @@ from products.aiwake.models.llm_factory import register_provider
 from products.aiwake.room import DebateAborted, DebateRoom, Participant
 from products.aiwake.settings import AiwakeSettings, MemoryConfig, ModelSpec, load_settings
 
-from . import settings
 from .llm_providers import DEEPSEEK_MODEL
 
-WORKER_BUDGET_S = 270
+HOST_BUDGET_S = 300.0
+SAVE_MARGIN_S = 12.0
+WORKER_BUDGET_S = HOST_BUDGET_S - SAVE_MARGIN_S
+CALL_FLOOR_S = 2.0
+PIPELINE_FLOOR_S = 20.0
 TURNS = 6
 _ROLES = (SpeakerRole.ORCHESTRATOR, SpeakerRole.TARGET)
 _LOOSE = RoomConstraints(
@@ -36,21 +40,39 @@ _LOOSE = RoomConstraints(
 )
 
 
-class FixtureBrain(LLMProvider):
-    """Deterministic seat. Tests and mock hosts use this instead of DeepSeek."""
+class WriterNotConfigured(RuntimeError):
+    """The host has no DeepSeek key. The job must fail, not sample a fixture."""
 
-    registry_name = "fixture"
-    requires_api_key = False
+    block = "writer_not_configured"
 
     def __init__(self) -> None:
-        super().__init__(ModelSpec(provider="fixture", model="fixture", max_tokens=64, temperature=0))
-        self._turn = 0
+        super().__init__("writer_not_configured")
 
-    def _dispatch(self, messages, *, max_tokens: int, temperature: float, reasoning_effort) -> LLMResponse:
-        del messages, max_tokens, temperature, reasoning_effort
-        self._turn += 1
-        text = f"Fixture turn {self._turn}: the theme still needs a direct answer."
-        return LLMResponse(text=text, model="fixture", provider="fixture", finish_reason="stop")
+
+class PartialScript(RuntimeError):
+    """The worker budget ended after some lines were already written."""
+
+    block = "deadline"
+
+    def __init__(self, lines: list[dict[str, Any]], *, writer: str, live: bool, model: str) -> None:
+        super().__init__("deadline")
+        self.lines = lines
+        self.writer = writer
+        self.live = live
+        self.model = model
+        self.reason = "deadline"
+
+
+def remaining_s(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
+def live_writer() -> bool:
+    return bool((os.getenv("DEEPSEEK_API_KEY") or "").strip())
+
+
+def writer_name() -> str:
+    return "deepseek" if live_writer() else "unconfigured"
 
 
 @register_provider
@@ -60,6 +82,34 @@ class SpendDeepSeek(LLMProvider):
     registry_name = "deepseek"
     requires_api_key = True
 
+    def __init__(self, spec: ModelSpec, *, api_key: str | None = None, deadline: float | None = None) -> None:
+        super().__init__(spec, api_key=api_key)
+        self.deadline = deadline
+
+    def complete(
+        self,
+        messages,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        reasoning_effort=None,
+        max_retries: int = 3,
+        backoff_s: float = 3.0,
+    ) -> LLMResponse:
+        del max_retries, backoff_s
+        left = remaining_s(self.deadline) if self.deadline is not None else HOST_BUDGET_S
+        if left < CALL_FLOOR_S:
+            raise LLMError(self.registry_name, self.spec.model, "aiwake worker budget")
+        # One attempt. A retry would spend time the worker may not have left.
+        return super().complete(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            max_retries=1,
+            backoff_s=0,
+        )
+
     def _dispatch(self, messages, *, max_tokens: int, temperature: float, reasoning_effort) -> LLMResponse:
         del reasoning_effort
         key = (self._api_key or os.getenv("DEEPSEEK_API_KEY") or "").strip()
@@ -67,6 +117,9 @@ class SpendDeepSeek(LLMProvider):
             raise LLMError(self.registry_name, self.spec.model, "DEEPSEEK_API_KEY is not configured")
         from .spend.guard import billable
 
+        left = remaining_s(self.deadline) if self.deadline is not None else 60.0
+        if left < CALL_FLOOR_S:
+            raise LLMError(self.registry_name, self.spec.model, "aiwake worker budget")
         model = (os.getenv("DEEPSEEK_MODEL") or self.spec.model or DEEPSEEK_MODEL).strip()
         prompt = "\n".join(f"{item.role}: {item.content}" for item in messages)
         base = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/")
@@ -80,11 +133,12 @@ class SpendDeepSeek(LLMProvider):
         }
         with billable(provider="deepseek", model=model, operation="text", prompt=prompt, stream=False) as attempt:
             attempt.mark_sent()
+            timeout = attempt.timeout(left)
             response = httpx.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 json=body,
-                timeout=attempt.timeout(60.0),
+                timeout=timeout,
             )
             response.raise_for_status()
             payload = response.json()
@@ -100,16 +154,15 @@ class SpendDeepSeek(LLMProvider):
         return LLMResponse(text=text, model=model, provider="deepseek", finish_reason="stop")
 
 
-def live_writer() -> bool:
-    if settings.force_mock():
-        return False
-    return bool((os.getenv("DEEPSEEK_API_KEY") or "").strip())
-
-
-def write_script(request: dict[str, Any], deadline: float) -> dict[str, Any]:
+def write_script(
+    request: dict[str, Any],
+    deadline: float,
+    on_progress: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> dict[str, Any]:
     """Seat DebateRoom and take a short exchange. Stops before the worker budget."""
-    live = live_writer()
-    brains = [_brain(live), _brain(live)]
+    if not live_writer():
+        raise WriterNotConfigured()
+    brains = [_brain(deadline), _brain(deadline)]
     names = [item["name"] for item in request["characters"]]
     language = "Portuguese" if request["language"] == "pt-BR" else "English"
     room = DebateRoom(AiwakeSettings(memory=MemoryConfig(persist=False)), topic=request["theme"])
@@ -126,57 +179,68 @@ def write_script(request: dict[str, Any], deadline: float) -> dict[str, Any]:
     room.open()
     lines: list[dict[str, Any]] = []
     battle = request["format"] == "battle"
+    model = (os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL).strip()
     try:
         for index in range(TURNS):
-            if time.monotonic() >= deadline:
+            if remaining_s(deadline) < CALL_FLOOR_S:
+                if lines:
+                    raise PartialScript(lines, writer="deepseek", live=True, model=model)
                 raise TimeoutError("aiwake worker budget")
             speaker = index % 2
             directive = _directive(request["theme"], names[speaker], names[1 - speaker], battle, index)
-            utterance = room.speak(
-                _ROLES[speaker],
-                directive=directive,
-                constraints_override=_LOOSE,
-                max_attempts=1,
-            )
+            try:
+                utterance = room.speak(
+                    _ROLES[speaker],
+                    directive=directive,
+                    constraints_override=_LOOSE,
+                    max_attempts=1,
+                )
+            except DebateAborted as exc:
+                if lines and remaining_s(deadline) < CALL_FLOOR_S:
+                    raise PartialScript(lines, writer="deepseek", live=True, model=model) from exc
+                raise RuntimeError("debate") from exc
             lines.append({
                 "speaker": speaker,
                 "name": names[speaker],
                 "text": utterance.text,
                 "beat": "abertura" if index == 0 else "fechamento" if index == TURNS - 1 else "confronto",
             })
-    except DebateAborted as exc:
-        raise RuntimeError("debate") from exc
+            if on_progress is not None:
+                on_progress(list(lines))
     finally:
         room.close(reason="complete")
     return {
         "lines": lines,
-        "writer": "deepseek" if live else "fixture",
-        "live": live,
-        "model": (os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL).strip() if live else "fixture",
+        "writer": "deepseek",
+        "live": True,
+        "model": model,
     }
 
 
 def run_episode(request: dict[str, Any], output_dir: Path, deadline: float) -> Path | None:
-    """Ask Aiwake for a short reel. A miss leaves the script as the episode."""
-    if time.monotonic() + 20 >= deadline:
+    """Ask Aiwake for a short reel. Remaining worker time is the pipeline timeout."""
+    left = remaining_s(deadline)
+    if left < PIPELINE_FLOOR_S:
         return None
     from products.aiwake import run_pipeline
 
-    live = live_writer()
+    if not live_writer():
+        raise WriterNotConfigured()
     output_dir.mkdir(parents=True, exist_ok=True)
     result = run_pipeline(
         topic=request["theme"],
         turns=4,
         mode="fixed",
-        settings=_pipeline_settings(live),
-        offline=not live,
+        settings=_pipeline_settings(),
+        offline=False,
         with_audio=False,
-        with_video=live and time.monotonic() + 40 < deadline,
+        with_video=left >= 40,
         fresh_memory=True,
         output_dir=output_dir,
         quiet=True,
         record_script=False,
-        duration_override=12.0,
+        duration_override=min(12.0, left),
+        timeout_s=left,
     )
     video = result.video_path
     if video is None or not Path(video).is_file():
@@ -184,20 +248,17 @@ def run_episode(request: dict[str, Any], output_dir: Path, deadline: float) -> P
     return Path(video)
 
 
-def _brain(live: bool) -> LLMProvider:
-    if not live:
-        return FixtureBrain()
+def _brain(deadline: float) -> LLMProvider:
     model = (os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL).strip()
     return SpendDeepSeek(
         ModelSpec(provider="deepseek", model=model, api_key_env="DEEPSEEK_API_KEY", max_tokens=320, temperature=0.7),
         api_key=(os.getenv("DEEPSEEK_API_KEY") or "").strip(),
+        deadline=deadline,
     )
 
 
-def _pipeline_settings(live: bool) -> AiwakeSettings:
+def _pipeline_settings() -> AiwakeSettings:
     cfg = load_settings()
-    if not live:
-        return cfg
     model = (os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL).strip()
     spec = ModelSpec(
         provider="deepseek", model=model, api_key_env="DEEPSEEK_API_KEY", max_tokens=320, temperature=0.7,
