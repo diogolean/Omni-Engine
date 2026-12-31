@@ -7,6 +7,7 @@ fixture sample.
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import threading
 import time
@@ -16,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from products.aiwake import deadline as aiwake_deadline
 from products.aiwake.contracts import RoomConstraints, SpeakerRole
 from products.aiwake.models.base import LLMError, LLMProvider, LLMResponse
 from products.aiwake.models.llm_factory import register_provider
@@ -107,6 +109,8 @@ class SpendDeepSeek(LLMProvider):
         backoff_s: float = 3.0,
     ) -> LLMResponse:
         del max_retries, backoff_s
+        if aiwake_deadline.cancelled():
+            raise LLMError(self.registry_name, self.spec.model, "aiwake worker budget")
         left = remaining_s(self.deadline) if self.deadline is not None else HOST_BUDGET_S
         if left < CALL_FLOOR_S:
             raise LLMError(self.registry_name, self.spec.model, "aiwake worker budget")
@@ -127,6 +131,8 @@ class SpendDeepSeek(LLMProvider):
             raise LLMError(self.registry_name, self.spec.model, "DEEPSEEK_API_KEY is not configured")
         from .spend.guard import billable
 
+        if aiwake_deadline.cancelled():
+            raise LLMError(self.registry_name, self.spec.model, "aiwake worker budget")
         left = remaining_s(self.deadline) if self.deadline is not None else 60.0
         if left < CALL_FLOOR_S:
             raise LLMError(self.registry_name, self.spec.model, "aiwake worker budget")
@@ -144,6 +150,8 @@ class SpendDeepSeek(LLMProvider):
         with billable(provider="deepseek", model=model, operation="text", prompt=prompt, stream=False) as attempt:
             attempt.mark_sent()
             timeout = attempt.timeout(left)
+            if aiwake_deadline.cancelled():
+                raise LLMError(self.registry_name, model, "aiwake worker budget")
             response = httpx.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -172,6 +180,7 @@ def write_script(
     """Seat DebateRoom and take a short exchange. Stops before the worker budget."""
     if not live_writer():
         raise WriterNotConfigured()
+    aiwake_deadline.bind(deadline, None)
     brains = [_brain(deadline), _brain(deadline)]
     names = [item["name"] for item in request["characters"]]
     language = "Portuguese" if request["language"] == "pt-BR" else "English"
@@ -192,6 +201,7 @@ def write_script(
     model = (os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL).strip()
     try:
         for index in range(TURNS):
+            aiwake_deadline.check()
             if remaining_s(deadline) < CALL_FLOOR_S:
                 if lines:
                     raise PartialScript(lines, writer="deepseek", live=True, model=model)
@@ -267,11 +277,17 @@ def run_episode(
         except Exception as exc:  # noqa: BLE001 — the waiter turns this into a job failure
             box["error"] = exc
 
-    thread = threading.Thread(target=target, daemon=True)
+    cancel = threading.Event()
+    aiwake_deadline.bind(deadline, cancel)
+    ctx = contextvars.copy_context()
+    thread = threading.Thread(target=ctx.run, args=(target,), daemon=True)
     thread.start()
     while thread.is_alive():
         left_now = remaining_s(deadline)
         if left_now <= 0:
+            cancel.set()
+            aiwake_deadline.abort_ffmpeg()
+            thread.join(timeout=2.0)
             raise TimeoutError("aiwake pipeline budget")
         if on_heartbeat is not None:
             on_heartbeat()
