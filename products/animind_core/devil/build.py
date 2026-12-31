@@ -579,7 +579,15 @@ def split_body(master: np.ndarray, eye_y: float, mid: float) -> tuple[np.ndarray
     """Head stops at the chin. The neck and the suit stay on their own layers."""
     _start, _tip, chin = _goatee_span(master, eye_y, mid)
     head = master.copy()
-    head[chin + 2 :, :, 3] = 0
+    # A straight alpha cut across the chin reads as a seam. Fade the last rows instead.
+    fade = 8
+    start = min(head.shape[0], chin + 3)
+    for step in range(fade):
+        y = start + step
+        if y >= head.shape[0]:
+            break
+        head[y, :, 3] = (head[y, :, 3].astype(np.uint16) * (fade - 1 - step) // fade).astype(np.uint8)
+    head[min(head.shape[0], start + fade) :, :, 3] = 0
     torso = master.copy()
     torso[: max(0, chin - 42), :, 3] = 0
     neck = master.copy()
@@ -1078,7 +1086,7 @@ def _trim_mouth(image: Image.Image) -> Image.Image:
     if int(teeth.sum()) < 12 and ink_h <= max(16, int(0.34 * ink_w)):
         arr[~ink, 3] = 0
         arr[arr[..., 3] < 80, 3] = 0
-        return Image.fromarray(arr, "RGBA")
+        return _feather_mouth(Image.fromarray(arr, "RGBA"))
     dist = cv2.distanceTransform(ink.astype(np.uint8), cv2.DIST_L2, 5)
     rim = ink & (dist <= 2.0)
     rim_green = float(np.median(rgb[..., 1][rim])) if rim.any() else 40.0
@@ -1099,6 +1107,19 @@ def _trim_mouth(image: Image.Image) -> Image.Image:
         keep = ink
     arr[~keep, 3] = 0
     arr[arr[..., 3] < 80, 3] = 0
+    return _feather_mouth(Image.fromarray(arr, "RGBA"))
+
+
+def _feather_mouth(image: Image.Image) -> Image.Image:
+    """A mouth edge keeps a soft alpha rim. A hard cut from clear to opaque fails the alias gate."""
+    arr = np.asarray(image.convert("RGBA")).copy()
+    if int((arr[..., 3] >= 16).sum()) < 8:
+        return image
+    soft = cv2.GaussianBlur(arr[..., 3], (0, 0), 0.7)
+    arr[..., 3] = np.maximum(arr[..., 3], soft)
+    # Keep the rim partial so the edge is not a hard step.
+    rim = (arr[..., 3] >= 240) & ~cv2.erode((arr[..., 3] >= 240).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    arr[rim, 3] = 210
     return Image.fromarray(arr, "RGBA")
 
 
@@ -1167,7 +1188,7 @@ def _polish_mouths(view: View) -> View:
     expressions = {name: polish(sprite, "rest", name) for name, sprite in view.expressions.items()}
     polished = View(view.name, view.size, view.layers, visemes, expressions, view.source, view.eyes_track, view.document)
     shaped = _shape_emotions(polished)
-    return _align_visemes(_open_speech(shaped))
+    return _feather_view(_align_visemes(_open_speech(shaped)))
 
 
 def _corner_ends(sprite: Sprite) -> tuple[float, float] | None:
@@ -1290,6 +1311,60 @@ def _open_speech(view: View) -> View:
     visemes = dict(view.visemes)
     visemes["X"] = placed
     return View(view.name, view.size, view.layers, visemes, view.expressions, view.source, view.eyes_track, view.document)
+
+
+def _raise_thin_mouths(view: View) -> View:
+    """A side mouth under 0.015 F is a line. Give every thin mouth a lip."""
+    face = view.face
+    if face is None:
+        return view
+    floor = max(contract.LIMITS.mouth_min_px + 4, int(round(0.018 * face.height)))
+
+    def raised(sprite: Sprite) -> Sprite:
+        if sprite.box is None:
+            return sprite
+        current = sprite
+        for _ in range(4):
+            if current.box is None:
+                return current
+            height = current.box[3] - current.box[1]
+            if height >= floor:
+                return current
+            scale = (floor + 1) / max(1, height)
+            image = current.image.resize(
+                (current.image.width, max(1, round(current.image.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+            box = image.getchannel("A").point(lambda a: 255 if a >= 128 else 0).getbbox()
+            if box is None:
+                return current
+            cx = (current.box[0] + current.box[2]) / 2
+            cy = (current.box[1] + current.box[3]) / 2
+            current = Sprite(image, int(round(cx - (box[0] + box[2]) / 2)), int(round(cy - (box[1] + box[3]) / 2)))
+        return current
+
+    visemes = {name: raised(sprite) for name, sprite in view.visemes.items()}
+    expressions = {name: raised(sprite) for name, sprite in view.expressions.items()}
+    return View(view.name, view.size, view.layers, visemes, expressions, view.source, view.eyes_track, view.document)
+
+
+def _grain_mouth_skin(view: View) -> View:
+    """Put cheek grain back where the mouth fill smoothed the skin."""
+    head = repair.grain_mouth(view, view.head_canvas.copy())
+    if np.array_equal(head, view.head_canvas):
+        return view
+    return _replace_head(view, head)
+
+
+def _feather_view(view: View) -> View:
+    """Every mouth sprite keeps a soft edge after the last resize."""
+    def feather(sprite: Sprite) -> Sprite:
+        image = _feather_mouth(sprite.image)
+        return Sprite(image, sprite.x, sprite.y)
+
+    visemes = {name: feather(sprite) for name, sprite in view.visemes.items()}
+    expressions = {name: feather(sprite) for name, sprite in view.expressions.items()}
+    return View(view.name, view.size, view.layers, visemes, expressions, view.source, view.eyes_track, view.document)
 
 
 def _align_visemes(view: View) -> View:
@@ -1573,6 +1648,15 @@ def build_view(name: str, plate_path: Path, work: Path) -> None:
     view = _inset_side_mouths(view)
     view = _polish_mouths(view)
     view = _inset_side_mouths(view)
+    corrected = repair.correct_emotions(view)
+    if corrected is not None:
+        view = corrected
+    seated = repair.seat_mouth(view)
+    if seated is not None:
+        view = seated
+    view = _raise_thin_mouths(view)
+    view = _grain_mouth_skin(view)
+    view = _feather_view(view)
     folder = work / "views" / name
     repair.save_view(view, folder)
     _keep_smile(view, folder)

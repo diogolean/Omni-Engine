@@ -143,6 +143,13 @@ def emotion_semantic(view: View) -> Check:
         }
         rule = rules.get(key)
         open_o = key != "surprised" or (cavity is not None and cavity >= 0.18)
+        # The contract table is the emotion check. The corner rule stays for the smile cell.
+        if key != "smile":
+            fault = "missing" if sprite is None else shared.shape_fault(key, shared.mouth_shape(sprite), view.name)
+            if fault:
+                marks.append(f"expression:{key}")
+                notes.append(f"{name} mouth shape does not match the emotion")
+            continue
         if sprite is None or rule is None or not rule(delta, aspect) or not open_o:
             marks.append(f"expression:{key}" if key != "smile" else "mouth:smile")
             notes.append(f"{name} mouth shape does not match the emotion")
