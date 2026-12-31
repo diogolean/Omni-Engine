@@ -86,6 +86,7 @@ class Pose:
     blend_from: str = ""  # outgoing view of a turn, empty when the view is held
     blend_to: str = ""  # incoming view of a turn
     blend: float = 0.0  # 0 = outgoing outline, 1 = incoming outline
+    mouth: bool = True  # False draws the same head with the mouth left off, for the preserve gate
 
 
 # ------------------------------------------------------------------ files
@@ -358,6 +359,21 @@ class ActorView:
         return float((top - lowest - 1)[both].min())
 
     # -------------------------------------------------------------- picture
+    def _mouth_under_mustache(self, mouth: Image.Image, xy: tuple[int, int]) -> Image.Image:
+        """The mouth stays under the moustache. A moustache pixel the mouth would darken is left as drawn."""
+        if "mustache" not in self.parts:
+            return mouth
+        mustache, (mx, my) = self.parts["mustache"]
+        cover = cv2.dilate(np.asarray(mustache.getchannel("A")), np.ones((3, 3), np.uint8))
+        pixels = np.array(mouth)
+        x0, y0 = xy
+        y_a, y_b = max(0, my - y0), min(pixels.shape[0], my + cover.shape[0] - y0)
+        x_a, x_b = max(0, mx - x0), min(pixels.shape[1], mx + cover.shape[1] - x0)
+        if y_b > y_a and x_b > x_a:
+            hidden = cover[y0 + y_a - my:y0 + y_b - my, x0 + x_a - mx:x0 + x_b - mx] > 0
+            pixels[y_a:y_b, x_a:x_b, 3] = np.where(hidden, 0, pixels[y_a:y_b, x_a:x_b, 3])
+        return Image.fromarray(pixels, "RGBA")
+
     def mouth(self, pose: Pose) -> tuple[Image.Image, tuple[int, int]]:
         if pose.expression and pose.expression in self.expressions:
             return self.expressions[pose.expression]
@@ -387,7 +403,9 @@ class ActorView:
         posed = any(any(brow) for brow in pose.brows)
         for _depth, name in sorted(order):
             if name == "mouth":
-                put(crop, *self.mouth(pose))
+                if pose.mouth:
+                    mouth, xy = self.mouth(pose)
+                    put(crop, self._mouth_under_mustache(mouth, xy), xy)
             elif name == "eye_socket":
                 put(crop, self.eye_image(pose.gaze), self.socket_xy)
             elif posed and name in ("brow_left", "brow_right"):
@@ -687,6 +705,7 @@ class Actor:
             view=pose.view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows,
             rot=pose.rot - pose.tilt, dx=pose.dx, dy=pose.dy, breath=pose.breath,
+            mouth=pose.mouth,
         )
 
     def _outline_pair(
@@ -696,12 +715,12 @@ class Actor:
         held = self._still_outline(Pose(
             view=pose.blend_from, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath, tilt=pose.tilt,
+            breath=pose.breath, tilt=pose.tilt, mouth=True,
         ))
         incoming = self._still_outline(Pose(
             view=pose.blend_to, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath, tilt=pose.tilt,
+            breath=pose.breath, tilt=pose.tilt, mouth=True,
         ))
         start, _info = self._draw_view(held, scale, origin, size)
         end, _info = self._draw_view(incoming, scale, origin, size)
@@ -741,12 +760,12 @@ class Actor:
         held = Pose(
             view=pose.blend_from, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath, turn=pose.turn, follow=pose.follow, tilt=pose.tilt,
+            breath=pose.breath, turn=pose.turn, follow=pose.follow, tilt=pose.tilt, mouth=pose.mouth,
         )
         incoming = Pose(
             view=pose.blend_to, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows, rot=pose.rot, dx=pose.dx, dy=pose.dy,
-            breath=pose.breath, turn=pose.turn, follow=pose.follow, tilt=pose.tilt,
+            breath=pose.breath, turn=pose.turn, follow=pose.follow, tilt=pose.tilt, mouth=pose.mouth,
         )
         start, info_a = self._draw_view(held, scale, origin, size)
         end, info_b = self._draw_view(incoming, scale, origin, size)

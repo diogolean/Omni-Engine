@@ -184,6 +184,17 @@ class Isolated:
         row.update(hair_fringe_score(np.asarray(rgb), self.background))
         if row["hairFringe"]:
             row["defects"].append("hair_fringe")
+        face = face_landmarks(self.actor, pose, info, self.scale, self.origin)
+        row.update(seam_detect_score(np.asarray(rgb), np.asarray(puppet), self.background, face, row["mouth"]))
+        if row["seam"]:
+            row["defects"].append("seam_detect")
+        row.update(blur_patch_score(np.asarray(rgb), self.background, face, row["mouth"]))
+        if row["blur"]:
+            row["defects"].append("blur_patch")
+        bare = self._bare(pose)
+        row.update(head_preserved_score(np.asarray(rgb), bare, face, row["mouth"], row["head"]))
+        if row["headChanged"]:
+            row["defects"].append("head_preserved")
         if pose.blend_to:
             row.update(self._ghost(np.asarray(rgb), pose, info))
             if row["ghost"]:
@@ -198,6 +209,18 @@ class Isolated:
         plate_b = self._composite(warped_b)
         box = info["head"]
         return ghost_score(frame, plate_a, plate_b, box)
+
+    def _bare(self, pose: puppet_actor.Pose) -> np.ndarray:
+        """The same frame with the mouth left off. The outline walk stays the mouthed one."""
+        bare = puppet_actor.Pose(
+            view=pose.view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
+            expression=pose.expression, brows=pose.brows, rot=pose.rot,
+            dx=pose.dx, dy=pose.dy, breath=pose.breath, turn=pose.turn, follow=pose.follow,
+            tilt=pose.tilt, blend_from=pose.blend_from, blend_to=pose.blend_to, blend=pose.blend,
+            mouth=False,
+        )
+        puppet, _info = self.actor.draw(bare, self.scale, self.origin, (W, H))
+        return self._composite(np.asarray(puppet))
 
     def _composite(self, puppet: np.ndarray) -> np.ndarray:
         canvas = self.background.copy()
@@ -217,7 +240,7 @@ class Isolated:
                 view=view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
                 expression=pose.expression, brows=pose.brows, rot=pose.rot,
                 dx=pose.dx, dy=pose.dy, breath=pose.breath, turn=pose.turn, follow=pose.follow,
-                tilt=pose.tilt, blend_from="", blend_to="", blend=0.0,
+                tilt=pose.tilt, blend_from="", blend_to="", blend=0.0, mouth=pose.mouth,
             )
             puppet, _info = self.actor.draw(held, self.scale, self.origin, (W, H))
             plates.append(self._composite(np.asarray(puppet)))
@@ -594,6 +617,218 @@ def ghost_score(frame: np.ndarray, view_a: np.ndarray, view_b: np.ndarray, box: 
     }
 
 
+SEAM_STEP = 12.0
+SEAM_SPAN = 0.18
+BLUR_RATIO = 0.42
+
+
+def face_landmarks(
+    actor: puppet_actor.Actor, pose: puppet_actor.Pose, info: dict[str, Any],
+    scale: float, origin: tuple[float, float],
+) -> dict[str, float]:
+    """Eye line, eye middle and chin of this frame. Face height is chin minus the eye line."""
+    view = actor.views[pose.view]
+    fit = view.fit
+    eye_x = (view.eye_x * fit[0] + fit[1]) * scale + origin[0]
+    eye_y = (view.eye_y * fit[0] + fit[2]) * scale + origin[1]
+    chin = float(info["head"][3])
+    return {"eyeX": eye_x, "eyeY": eye_y, "chin": chin, "height": max(1.0, chin - eye_y)}
+
+
+def _skin(frame: np.ndarray, background: Image.Image | np.ndarray, face: dict[str, float]) -> np.ndarray:
+    """Lit skin near the cheek tone. Hair, the set, and the jacket stay out."""
+    plate = np.asarray(background.convert("RGB") if isinstance(background, Image.Image) else background)
+    drawn = np.abs(frame.astype(np.int16) - plate.astype(np.int16)).max(axis=2) > 18
+    lab = cv2.cvtColor(frame, cv2.COLOR_RGB2LAB).astype(np.float32)
+    unit = face["height"]
+    y0, y1 = int(face["eyeY"] + 0.12 * unit), int(face["eyeY"] + 0.45 * unit)
+    x0, x1 = int(face["eyeX"] - 0.60 * unit), int(face["eyeX"] + 0.60 * unit)
+    y0, x0 = max(0, y0), max(0, x0)
+    y1, x1 = min(frame.shape[0], y1), min(frame.shape[1], x1)
+    patch = lab[y0:y1, x0:x1]
+    warm = drawn[y0:y1, x0:x1] & (patch[..., 0] > 120)
+    tone = np.median(patch[warm], axis=0) if warm.any() else np.array([180.0, 140.0, 140.0], np.float32)
+    delta = np.linalg.norm(lab - tone, axis=2)
+    skin = drawn & (delta < 24.0) & (lab[..., 0] > float(tone[0]) - 28.0)
+    if int(skin.sum()) >= 200:
+        skin = cv2.morphologyEx(skin.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)).astype(bool) & drawn
+    return skin
+
+
+def _mustache(frame: np.ndarray, mouth: list[int], unit: float) -> np.ndarray:
+    """Pale moustache hair above the mouth. A mouth that paints over it fails head_preserved."""
+    mask = np.zeros(frame.shape[:2], bool)
+    mx = (mouth[0] + mouth[2]) / 2.0
+    y0 = max(0, int(mouth[1] - 0.28 * unit))
+    y1 = min(frame.shape[0], int(mouth[1] + 0.02 * unit))
+    x0 = max(0, int(mx - 0.32 * unit))
+    x1 = min(frame.shape[1], int(mx + 0.32 * unit))
+    if y1 <= y0 or x1 <= x0:
+        return mask
+    band = frame[y0:y1, x0:x1]
+    sat = band.max(axis=2).astype(np.int16) - band.min(axis=2).astype(np.int16)
+    # Lit skin beside the moustache is warm and darker in the blue channel. The hair itself is pale and nearly grey.
+    mask[y0:y1, x0:x1] = (band.min(axis=2) > 145) & (sat < 36)
+    return mask
+
+
+def _flat_sides(light: np.ndarray, fixed: int, a0: int, a1: int, gap: int, axis: int) -> np.ndarray:
+    """True where both sides of a step are flat skin. A nose shade is a slope, not a seam."""
+    if axis == 0:
+        before = light[fixed - gap - 2:fixed - gap, a0:a1]
+        after = light[fixed + gap:fixed + gap + 2, a0:a1]
+        if before.shape[0] < 2 or after.shape[0] < 2:
+            return np.zeros(a1 - a0, bool)
+        return (before.std(axis=0) < 8.0) & (after.std(axis=0) < 8.0)
+    before = light[a0:a1, fixed - gap - 2:fixed - gap]
+    after = light[a0:a1, fixed + gap:fixed + gap + 2]
+    if before.shape[1] < 2 or after.shape[1] < 2:
+        return np.zeros(a1 - a0, bool)
+    return (before.std(axis=1) < 8.0) & (after.std(axis=1) < 8.0)
+
+
+def _long_run(flags: np.ndarray) -> int:
+    """Longest run. A gap of up to 3 pixels still belongs to the same straight seam."""
+    best = run = gap = 0
+    for flag in flags.tolist():
+        if flag:
+            run += gap + 1
+            gap = 0
+            best = max(best, run)
+        elif run:
+            gap += 1
+            if gap > 3:
+                run = gap = 0
+        else:
+            gap = 0
+    return best
+
+
+def seam_detect_score(
+    frame: np.ndarray, puppet: np.ndarray, background: Image.Image | np.ndarray,
+    face: dict[str, float], mouth: list[int],
+) -> dict[str, Any]:
+    """Fail a straight colour or luminance step along a face row or column."""
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    light = cv2.cvtColor(drawn, cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    plate = np.asarray(background.convert("RGB") if isinstance(background, Image.Image) else background)
+    opaque = np.abs(drawn.astype(np.int16) - plate.astype(np.int16)).max(axis=2) > 18
+    skin = cv2.erode((_skin(drawn, plate, face) & opaque).astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    unit = face["height"]
+    ignore = _mustache(drawn, mouth, unit)
+    ignore[max(0, mouth[1] - 4):min(ignore.shape[0], mouth[3] + 4), max(0, mouth[0] - 4):min(ignore.shape[1], mouth[2] + 4)] = True
+    ignore = cv2.dilate(ignore.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    skin &= ~ignore
+    y0 = max(4, int(face["eyeY"] - 0.42 * unit))
+    y1 = min(light.shape[0] - 4, int(face["chin"] - 0.10 * unit))
+    x0 = max(4, int(face["eyeX"] - 0.42 * unit))
+    x1 = min(light.shape[1] - 4, int(face["eyeX"] + 0.42 * unit))
+    span = max(16, int(SEAM_SPAN * unit))
+    worst = 0.0
+    hits: list[str] = []
+    gap = 4
+    if y1 > y0 and x1 > x0:
+        for y in range(y0, y1):
+            step = np.abs(light[y + gap, x0:x1] - light[y - gap, x0:x1])
+            live = skin[y, x0:x1] & opaque[y - gap, x0:x1] & opaque[y + gap, x0:x1]
+            live &= _flat_sides(light, y, x0, x1, gap, axis=0)
+            flagged = live & (step >= SEAM_STEP)
+            wide = int(live.sum()) >= span and int(flagged.sum()) >= 0.55 * int(live.sum())
+            if _long_run(flagged) >= span and wide and float(np.median(step[live])) >= SEAM_STEP:
+                worst = max(worst, float(np.median(step[live])))
+                hits.append(f"row {y}")
+        for x in range(x0, x1):
+            step = np.abs(light[y0:y1, x + gap] - light[y0:y1, x - gap])
+            live = skin[y0:y1, x] & opaque[y0:y1, x - gap] & opaque[y0:y1, x + gap]
+            live &= _flat_sides(light, x, y0, y1, gap, axis=1)
+            flagged = live & (step >= SEAM_STEP)
+            wide = int(live.sum()) >= span and int(flagged.sum()) >= 0.55 * int(live.sum())
+            if _long_run(flagged) >= span and wide and float(np.median(step[live])) >= SEAM_STEP:
+                worst = max(worst, float(np.median(step[live])))
+                hits.append(f"col {x}")
+    alpha = puppet[..., 3] if puppet.ndim == 3 and puppet.shape[2] == 4 else None
+    if alpha is not None and x1 > x0:
+        chin0 = max(1, int(face["chin"] - 0.12 * unit))
+        chin1 = min(alpha.shape[0] - 1, int(face["chin"] + 0.08 * unit))
+        chin_span = max(span, int(0.28 * unit))
+        for y in range(chin0, chin1):
+            drop = (alpha[y - 1, x0:x1] >= 200) & (alpha[y, x0:x1] < 40)
+            run = _long_run(drop)
+            if run >= chin_span:
+                hits.append(f"chin row {y}")
+                worst = max(worst, float(run))
+    return {
+        "seam": bool(hits),
+        "seamStep": round(worst, 2),
+        "seamHits": hits[:6],
+    }
+
+
+def blur_patch_score(
+    frame: np.ndarray, background: Image.Image | np.ndarray, face: dict[str, float], mouth: list[int],
+) -> dict[str, Any]:
+    """Fail mouth skin that is softer than the cheek beside it."""
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    light = cv2.cvtColor(drawn, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    lap = cv2.Laplacian(light, cv2.CV_32F)
+    unit = face["height"]
+    mx = (mouth[0] + mouth[2]) / 2.0
+    my = (mouth[1] + mouth[3]) / 2.0
+    skin = _skin(drawn, background, face)
+    mouth_m = np.zeros(light.shape, bool)
+    mouth_m[max(0, int(my - 0.08 * unit)):int(my + 0.10 * unit), max(0, int(mx - 0.16 * unit)):int(mx + 0.16 * unit)] = True
+    mouth_m &= skin
+    cheek = np.zeros(light.shape, bool)
+    cheek[max(0, int(my - 0.06 * unit)):int(my + 0.12 * unit), max(0, int(mx - 0.38 * unit)):int(mx - 0.20 * unit)] = True
+    cheek[max(0, int(my - 0.06 * unit)):int(my + 0.12 * unit), max(0, int(mx + 0.20 * unit)):int(mx + 0.38 * unit)] = True
+    cheek &= skin
+    lab = cv2.cvtColor(drawn, cv2.COLOR_RGB2LAB)[..., 0]
+    if mouth_m.any():
+        mouth_m &= lab >= float(np.median(lab[mouth_m])) - 16
+    if cheek.any():
+        cheek &= lab >= float(np.median(lab[cheek])) - 16
+    if int(mouth_m.sum()) < 30 or int(cheek.sum()) < 30:
+        return {"blur": False, "blurRatio": None, "blurMouth": int(mouth_m.sum()), "blurCheek": int(cheek.sum())}
+    ratio = float(lap[mouth_m].var()) / max(float(lap[cheek].var()), 1e-3)
+    return {
+        "blur": ratio < BLUR_RATIO,
+        "blurRatio": round(ratio, 3),
+        "blurMouth": int(mouth_m.sum()),
+        "blurCheek": int(cheek.sum()),
+    }
+
+
+def head_preserved_score(
+    frame: np.ndarray, bare: np.ndarray, face: dict[str, float], mouth: list[int], head: list[int],
+) -> dict[str, Any]:
+    """Outside the mouth mask, the head stays the pixels drawn without the mouth. A changed moustache fails."""
+    drawn = np.asarray(frame)
+    reference = np.asarray(bare)
+    if drawn.shape != reference.shape:
+        return {"headChanged": True, "headChangedPx": -1}
+    changed = np.any(drawn != reference, axis=2)
+    unit = face["height"]
+    mx = (mouth[0] + mouth[2]) / 2.0
+    my = (mouth[1] + mouth[3]) / 2.0
+    allowed = np.zeros(changed.shape, bool)
+    x0, x1 = max(0, int(mx - 0.22 * unit)), min(changed.shape[1], int(mx + 0.22 * unit))
+    y0, y1 = max(0, int(my - 0.10 * unit)), min(changed.shape[0], int(my + 0.14 * unit))
+    allowed[y0:y1, x0:x1] = True
+    allowed[max(0, mouth[1] - 3):min(changed.shape[0], mouth[3] + 4), max(0, mouth[0] - 3):min(changed.shape[1], mouth[2] + 4)] = True
+    allowed = cv2.dilate(allowed.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    allowed &= ~_mustache(reference, mouth, unit)
+    hx0, hy0, hx1, hy1 = (max(0, head[0]), max(0, head[1]), min(changed.shape[1], head[2]), min(changed.shape[0], head[3]))
+    region = np.zeros(changed.shape, bool)
+    region[hy0:hy1, hx0:hx1] = True
+    outside = changed & region & ~allowed
+    count = int(outside.sum())
+    return {"headChanged": count > 0, "headChangedPx": count}
+
+
 def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Fail the clip when a held view lets the head bounce, a frame lost a part, a view jumps, a face is doubled, or a hair contour is sliced into scanline shelves."""
     defects = [defect for row in rows for defect in row["defects"]]
@@ -652,6 +887,12 @@ def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "hairFringeFrames": sum(1 for row in rows if row.get("hairFringe")),
         "hairFringeCount": max((row.get("hairFringeCount") or 0 for row in rows), default=0),
         "hairFringeArea": max((row.get("hairFringeArea") or 0 for row in rows), default=0),
+        "seamFrames": sum(1 for row in rows if row.get("seam")),
+        "seamStep": max((row.get("seamStep") or 0.0 for row in rows), default=0.0),
+        "blurFrames": sum(1 for row in rows if row.get("blur")),
+        "blurRatioMin": min((row["blurRatio"] for row in rows if row.get("blurRatio") is not None), default=None),
+        "headChangedFrames": sum(1 for row in rows if row.get("headChanged")),
+        "headChangedPx": max((row.get("headChangedPx") or 0 for row in rows), default=0),
         "swaps": swaps,
         "defects": sorted(set(defects)),
         "badFrames": [row for row in rows if row["defects"]][:12],
@@ -739,6 +980,8 @@ def main(argv: list[str] | None = None) -> None:
         "swapIouMin", "swapEdgePx", "smearFrames", "smearJump", "smearBack",
         "browStainFrames", "browStainLum", "browStainHue", "browStainArea",
         "hairFringeFrames", "hairFringeCount", "hairFringeArea",
+        "seamFrames", "seamStep", "blurFrames", "blurRatioMin",
+        "headChangedFrames", "headChangedPx",
         "defects", "video", "contact", "qa",
     )}))
     if not report["pass"]:

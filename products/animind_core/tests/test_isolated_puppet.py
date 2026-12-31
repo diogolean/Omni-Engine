@@ -557,6 +557,73 @@ def test_three_quarter_mouths_keep_front_teeth_in_perspective():
             assert info["mouth"][3] - info["mouth"][1] >= tall, (view, viseme, info["mouth"])
 
 
+def _face_plate() -> tuple[np.ndarray, np.ndarray, dict[str, float], list[int]]:
+    """A flat skin face on a dark set, with a mouth box under the eye line."""
+    plate = np.zeros((isolated.H, isolated.W, 3), np.uint8)
+    plate[:] = (32, 58, 46)
+    frame = plate.copy()
+    frame[280:700, 760:1160] = (196, 158, 128)
+    face = {"eyeX": 960.0, "eyeY": 430.0, "chin": 650.0, "height": 220.0}
+    mouth = [920, 560, 1000, 590]
+    return frame, plate, face, mouth
+
+
+def test_a_straight_face_seam_fails_seam_detect():
+    """A long luminance step across the cheek fails. The same face without the step passes."""
+    frame, plate, face, mouth = _face_plate()
+    puppet = np.zeros((isolated.H, isolated.W, 4), np.uint8)
+    puppet[280:700, 760:1160] = (196, 158, 128, 255)
+    clean = isolated.seam_detect_score(frame, puppet, plate, face, mouth)
+    assert not clean["seam"], clean
+    seamed = frame.copy()
+    seamed[500:504, 820:1100] = (150, 112, 88)
+    failed = isolated.seam_detect_score(seamed, puppet, plate, face, mouth)
+    assert failed["seam"], failed
+    assert failed["seamStep"] >= 12.0
+
+
+def test_a_blurred_mouth_fails_blur_patch():
+    """Mouth skin softer than the cheek fails. Sharp mouth skin passes."""
+    frame, plate, face, mouth = _face_plate()
+    rng = np.random.default_rng(4)
+    noise = rng.integers(-18, 19, size=frame.shape, dtype=np.int16)
+    sharp = np.clip(frame.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    background = np.all(frame == plate, axis=2)
+    sharp[background] = plate[background]
+    passed = isolated.blur_patch_score(sharp, plate, face, mouth)
+    assert passed["blurRatio"] is not None and passed["blurRatio"] >= isolated.BLUR_RATIO, passed
+    assert not passed["blur"], passed
+    soft = sharp.copy()
+    soft[540:590, 900:1020] = cv2_blur(soft[540:590, 900:1020])
+    failed = isolated.blur_patch_score(soft, plate, face, mouth)
+    assert failed["blur"], failed
+    assert failed["blurRatio"] < isolated.BLUR_RATIO
+
+
+def cv2_blur(patch: np.ndarray) -> np.ndarray:
+    import cv2
+    return cv2.GaussianBlur(patch, (0, 0), 3.0)
+
+
+def test_a_changed_moustache_fails_head_preserved():
+    """A pixel changed outside the mouth fails. The same change inside the mouth passes."""
+    frame, plate, face, mouth = _face_plate()
+    frame[500:540, 900:1020] = (214, 214, 208)
+    bare = frame.copy()
+    head = [760, 280, 1160, 700]
+    same = isolated.head_preserved_score(frame, bare, face, mouth, head)
+    assert not same["headChanged"], same
+    inside = frame.copy()
+    inside[mouth[1]:mouth[3], mouth[0]:mouth[2]] = (40, 16, 18)
+    allowed = isolated.head_preserved_score(inside, bare, face, mouth, head)
+    assert not allowed["headChanged"], allowed
+    changed = frame.copy()
+    changed[510:518, 940:980] = (40, 40, 40)
+    failed = isolated.head_preserved_score(changed, bare, face, mouth, head)
+    assert failed["headChanged"], failed
+    assert failed["headChangedPx"] > 0
+
+
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
 def test_the_validated_front_is_not_the_left_view():
     actor = puppet_actor.load(PACK)
