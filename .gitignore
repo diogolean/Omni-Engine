@@ -115,8 +115,9 @@ _tmp*/
 _cp_preview/
 _review/
 
-# Imported Animindly packs. The art stays out of git.
-products/animind_core/.tmp/animind-import/
+# Imported Animindly packs. The importer writes /tmp/animind-import by default.
+# Ignore the same folder if it is created inside the repository.
+animind-import/
 
 # OS noise
 .DS_Store

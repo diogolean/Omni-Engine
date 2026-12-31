@@ -286,6 +286,72 @@ def _drawn(path: Path) -> bool:
     return alpha.getextrema()[1] > 0
 
 
+def test_background_symlink_is_not_copied(tmp_path):
+    source = tmp_path / "puppets" / "shared_backgrounds"
+    source.mkdir(parents=True)
+    secret = tmp_path / "secret.png"
+    _png(secret, (16, 9), (255, 0, 255, 255))
+    (source / "aiwake_arena_panorama_v2.png").symlink_to(secret)
+    catalog = import_backgrounds(tmp_path / "puppets", tmp_path / "backgrounds")
+    assert "aiwake_arena_panorama_v2" in catalog["missing"]
+    assert not (tmp_path / "backgrounds" / "aiwake_arena_panorama_v2.png").exists()
+    _assert_no_secret(tmp_path / "backgrounds")
+
+
+def test_symlink_destination_is_rejected(tmp_path):
+    source = tmp_path / "puppets"
+    _skin(source)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep.txt"
+    marker.write_text("stay", encoding="utf-8")
+    dest = tmp_path / "pack"
+    dest.symlink_to(outside)
+    try:
+        import_puppet("demo_cyborg", source=source, dest=dest)
+    except ValueError as exc:
+        assert "symlink" in str(exc)
+    else:
+        raise AssertionError("a symlink destination was accepted")
+    assert marker.read_text(encoding="utf-8") == "stay"
+    assert not (outside / "import.json").exists()
+
+    bg_dest = tmp_path / "backgrounds"
+    bg_dest.symlink_to(outside)
+    arenas = tmp_path / "puppets" / "shared_backgrounds"
+    arenas.mkdir()
+    _png(arenas / "aiwake_arena_panorama_v2.png", (16, 9), (30, 40, 50, 255))
+    try:
+        import_backgrounds(tmp_path / "puppets", bg_dest)
+    except ValueError as exc:
+        assert "symlink" in str(exc)
+    else:
+        raise AssertionError("a symlink background destination was accepted")
+    assert not (outside / "aiwake_arena_panorama_v2.png").exists()
+
+
+def test_failed_import_removes_the_partial_pack(tmp_path, monkeypatch):
+    source = tmp_path / "puppets"
+    _skin(source)
+    dest = tmp_path / "pack"
+
+    def boom(folder, write=True):
+        raise RuntimeError("score failed")
+
+    monkeypatch.setattr("products.animind_core.import_aiwake.robot.score", boom)
+    try:
+        import_puppet("demo_cyborg", source=source, dest=dest)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a failed score left the import standing")
+    assert not dest.exists()
+    monkeypatch.undo()
+    again = import_puppet("demo_cyborg", source=source, dest=dest)
+    assert (again / "import.json").is_file()
+    assert not (again / "import.json.tmp").exists()
+
+
 def test_alias_is_not_written_when_the_source_mouth_is_missing(tmp_path):
     source = tmp_path / "puppets"
     folder = _skin(source)

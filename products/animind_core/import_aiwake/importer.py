@@ -55,46 +55,52 @@ def import_puppet(
     out = Path(dest) if dest is not None else Path(os.environ.get("ANIMIND_IMPORT_DIR") or "/tmp/animind-import") / character
     _prepare_dest(out, folder)
     out.mkdir(parents=True, exist_ok=True)
-    missing: dict[str, list[str]] = {"profile": ["view"]}
-    views_written: list[str] = []
-    if isinstance(manifest.get("views"), dict) and any(key in mapping.VIEW_MAP for key in manifest["views"]):
-        for theirs, spec in manifest["views"].items():
-            name = mapping.VIEW_MAP.get(str(theirs))
-            if name is None or not isinstance(spec, dict):
-                continue
-            gone = _write_view_authored(folder, manifest, spec, str(theirs), name, out / "views" / name)
+    try:
+        missing: dict[str, list[str]] = {"profile": ["view"]}
+        views_written: list[str] = []
+        if isinstance(manifest.get("views"), dict) and any(key in mapping.VIEW_MAP for key in manifest["views"]):
+            for theirs, spec in manifest["views"].items():
+                name = mapping.VIEW_MAP.get(str(theirs))
+                if name is None or not isinstance(spec, dict):
+                    continue
+                gone = _write_view_authored(folder, manifest, spec, str(theirs), name, out / "views" / name)
+                missing[name] = gone
+                views_written.append(name)
+        else:
+            name = mapping.FLAT_FACING.get(str(manifest.get("facing") or (manifest.get("calibration") or {}).get("facing") or ""), "front")
+            gone = _write_flat(folder, manifest, name, out / "views" / name)
             missing[name] = gone
             views_written.append(name)
-    else:
-        name = mapping.FLAT_FACING.get(str(manifest.get("facing") or (manifest.get("calibration") or {}).get("facing") or ""), "front")
-        gone = _write_flat(folder, manifest, name, out / "views" / name)
-        missing[name] = gone
-        views_written.append(name)
-    for name in contract.REQUIRED_VIEWS:
-        if name not in views_written:
-            missing.setdefault(name, ["view"])
-    record = catalog_puppet(character) or {}
-    character_doc = {
-        "id": character,
-        "name": str(manifest.get("name") or record.get("name") or character),
-        "schema": contract.SCHEMA,
-        "eyesTrack": False,
-        "source": "aiwake",
-        "aiwakeId": character,
-        "mouthProfile": mapping.ROBOT_PROFILE,
-        "profileOptional": True,
-        "views": views_written,
-        "missing": missing,
-    }
-    aliases = _pack_aliases(out, views_written)
-    (out / "character.json").write_text(json.dumps(character_doc, indent=2), encoding="utf-8")
-    (out / "import.json").write_text(json.dumps({
-        "id": character, "missing": missing, "views": views_written, "aliases": aliases,
-        "mouthProfile": mapping.ROBOT_PROFILE,
-    }, indent=2), encoding="utf-8")
-    from .robot import score as score_robot
+        for name in contract.REQUIRED_VIEWS:
+            if name not in views_written:
+                missing.setdefault(name, ["view"])
+        record = catalog_puppet(character) or {}
+        character_doc = {
+            "id": character,
+            "name": str(manifest.get("name") or record.get("name") or character),
+            "schema": contract.SCHEMA,
+            "eyesTrack": False,
+            "source": "aiwake",
+            "aiwakeId": character,
+            "mouthProfile": mapping.ROBOT_PROFILE,
+            "profileOptional": True,
+            "views": views_written,
+            "missing": missing,
+        }
+        aliases = _pack_aliases(out, views_written)
+        _write_json(out / "character.json", character_doc)
+        from .robot import score as score_robot
 
-    score_robot(out)
+        score_robot(out)
+        # Written last, and replaced in one step, so a failed import leaves no import.json.
+        _write_json(out / "import.json", {
+            "id": character, "missing": missing, "views": views_written, "aliases": aliases,
+            "mouthProfile": mapping.ROBOT_PROFILE,
+        })
+    except Exception:
+        if out.exists() and not out.is_symlink():
+            _clear(out)
+        raise
     return out
 
 
@@ -579,15 +585,25 @@ def _xy(value: Any) -> tuple[int, int]:
     return 0, 0
 
 
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing to write {path}: destination is a symlink")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
 def _prepare_dest(out: Path, source: Path) -> None:
     """Replace a previous import. Any other existing destination is left untouched."""
+    if out.is_symlink():
+        raise ValueError(f"refusing to write {out}: destination is a symlink")
     dest = out.resolve()
     origin = source.resolve()
     if dest == origin or dest.is_relative_to(origin) or origin.is_relative_to(dest):
         raise ValueError(f"refusing to write {out}: destination overlaps the source {source}")
     if not out.exists():
         return
-    if not out.is_dir() or not (out / "import.json").is_file():
+    if not out.is_dir() or not (out / "import.json").is_file() or (out / "import.json").is_symlink():
         raise ValueError(f"refusing to delete {out}: no previous import.json")
     _clear(out)
 
