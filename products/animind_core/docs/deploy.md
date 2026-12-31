@@ -170,8 +170,10 @@ Pro, raise the project's Function Max Duration (up to 800 s) and
 
 - Hobby includes 4 hours of Active CPU a month, about 95 episodes like the ones
   above. Past that, Vercel pauses the project. Hobby is for non-commercial use.
-- `POST /v1/avatars` answers when the character is finished, so the web route
-  needs its own `maxDuration` of 300.
+- On a serverless host, `POST /v1/characters` and `POST /v1/avatars` return a
+  job id at once. The build runs in `POST /v1/internal/character-jobs/{id}/run`,
+  and the caller polls until that job is done. One worker request is still
+  limited to 300 s.
 - A response over 4.5 MB must be streamed. CORE streams large videos and answers
   range requests in 4 MB parts.
 - Blob on Hobby includes 2,000 uploads a month. A character is one, an episode

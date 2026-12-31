@@ -171,10 +171,23 @@ def test_dispatch_reads_a_timeout_as_accepted(monkeypatch, error, status, outcom
     assert seen["headers"] == {"Authorization": f"Bearer {KEY}"}
 
 
-def test_another_instance_serves_a_character_but_not_to_another_user(host, blob, tmp_path):
-    made = host.post("/v1/characters", headers=OWN, json={
-        "name": "Ada", "source": {"kind": "prompt", "prompt": "Ada bust"},
-    }).json()
+def _character(host, name: str, prompt: str) -> dict:
+    posted = host.post("/v1/characters", headers=OWN, json={
+        "name": name, "source": {"kind": "prompt", "prompt": prompt},
+    })
+    assert posted.status_code == 200, posted.text
+    job = posted.json()
+    assert job["status"] == "queued"
+    ran = host.post(f"/v1/internal/character-jobs/{job['id']}/run", headers=RUN)
+    assert ran.status_code == 200 and ran.json()["outcome"] == "ran"
+    done = host.get(f"/v1/character-jobs/{job['id']}", headers=OWN).json()
+    assert done["status"] == "done", done.get("error")
+    return done["result"]
+
+
+def test_another_instance_serves_a_character_but_not_to_another_user(host, blob, tmp_path, monkeypatch):
+    monkeypatch.setattr(serverless, "dispatch", lambda job_id, base, path=None: "accepted")
+    made = _character(host, "Ada", "Ada bust")
     assert len(blob.files) == 1, "a character is one upload"
     host.new_instance()
     layer = made["views"]["front"]["layers"][0]["url"].split("/v1/files/", 1)[1]
@@ -231,12 +244,10 @@ def test_an_episode_is_rendered_by_one_instance_and_watched_from_another(host, m
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("ffmpeg/ffprobe not installed")
     monkeypatch.setattr(render, "_voice_line", _speak)
-    monkeypatch.setattr(serverless, "dispatch", lambda job_id, base: "failed")
+    monkeypatch.setattr(serverless, "dispatch", lambda job_id, base, path=None: "failed")
     monkeypatch.setenv("ANIMIND_MAX_DURATION_S", "12")
     names = ["Ada Lovelace", "Alan Turing"][: 2 if template == "debate" else 1]
-    cast = [host.post("/v1/characters", headers=OWN, json={
-        "name": name, "source": {"kind": "prompt", "prompt": f"{name} bust"},
-    }).json() for name in names]
+    cast = [_character(host, name, f"{name} bust") for name in names]
     host.new_instance()
     job = _submit(host, characters=cast, template=template, language="en-US", duration=90)
 
