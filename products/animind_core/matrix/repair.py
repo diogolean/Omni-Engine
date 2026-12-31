@@ -936,6 +936,97 @@ def lift_brows(view: View) -> View | None:
     return changed(view, layers={"head": _head(view, filled), **layers})
 
 
+def clear_brow_ghost(view: View) -> View | None:
+    """Erase the pale rim a lifted brow leaves on the forehead.
+
+    The dark stroke is already gone. What remains is a faint curve where that
+    stroke used to sit, and it shows as soon as the brow is raised. Each bad
+    pixel takes the forehead colour from the skin just above it, so the brow
+    shade below stays.
+    """
+    face = view.face
+    if face is None or view.name == "profile" or not face.eyes:
+        return None
+    head = view.head_canvas.copy()
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    opening = view.layer("eye_socket") or view.layer("eyes")
+    eye = np.zeros(head.shape[:2], bool) if opening is None else cv2.dilate(
+        opening.mask(view.size).astype(np.uint8), np.ones((7, 7), np.uint8),
+    ).astype(bool)
+    hair = cv2.dilate(((head[..., 3] >= 250) & (light < 112)).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    turned = view.look != 0
+    reach = 21 if turned else 15
+    low = 0.015 if turned else 0.04
+    delta = 3.5 if turned else 4.0
+    zone = np.zeros(head.shape[:2], bool)
+    for name in ("brow_left", "brow_right"):
+        layer = view.layer(name)
+        if layer is None:
+            continue
+        zone |= cv2.dilate(layer.mask(view.size, 20).astype(np.uint8), np.ones((reach, reach), np.uint8)).astype(bool)
+    band = np.zeros_like(zone)
+    band[
+        max(0, int(face.eye_line - 0.36 * face.height)):min(head.shape[0], int(face.eye_line - low * face.height)),
+        :,
+    ] = True
+    zone &= band & ~eye & ~hair & (head[..., 3] >= 250) & (light > 128)
+    if int(zone.sum()) < 40:
+        return None
+    ref = np.full(head.shape[1], np.nan, np.float32)
+    refc = np.zeros((head.shape[1], 3), np.float32)
+    for x in range(head.shape[1]):
+        rows = np.nonzero(zone[:, x])[0]
+        if rows.size == 0:
+            continue
+        top = int(rows.min())
+        sample: list[float] = []
+        cols: list[np.ndarray] = []
+        for y in range(top - 3, max(0, top - 16), -1):
+            if head[y, x, 3] >= 250 and light[y, x] > 140 and not hair[y, x]:
+                sample.append(float(light[y, x]))
+                cols.append(head[y, x, :3].astype(np.float32))
+            if len(sample) >= 6:
+                break
+        if len(sample) >= 3:
+            ref[x] = float(np.median(sample))
+            refc[x] = np.median(np.asarray(cols), axis=0)
+    good = np.flatnonzero(~np.isnan(ref))
+    if good.size < 8:
+        return None
+    for x in range(head.shape[1]):
+        if np.isnan(ref[x]):
+            nearest = good[np.argmin(np.abs(good - x))]
+            ref[x] = ref[nearest]
+            refc[x] = refc[nearest]
+    ref = cv2.GaussianBlur(ref.reshape(1, -1), (0, 0), 2.0).ravel()
+    for channel in range(3):
+        refc[:, channel] = cv2.GaussianBlur(refc[:, channel].reshape(1, -1), (0, 0), 1.6).ravel()
+    hole = zone & (np.abs(light - ref[None, :]) >= delta)
+    hole = cv2.morphologyEx(hole.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)).astype(bool) & zone
+    total, labels, stats, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8), 8)
+    keep = np.zeros_like(hole)
+    for index in range(1, total):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        if 10 <= area <= 4000:
+            keep |= labels == index
+    hole = keep
+    if int(hole.sum()) < 24:
+        return None
+    filled = head.copy()
+    rows, cols_x = np.nonzero(hole)
+    filled[rows, cols_x, :3] = np.clip(refc[cols_x], 0, 255).astype(np.uint8)
+    weight = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)[..., None]
+    mixed = np.clip(filled[..., :3] * weight + head[..., :3] * (1.0 - weight), 0, 255).astype(np.uint8)
+    interior = cv2.erode(hole.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    filled[..., :3] = np.where(interior[..., None], filled[..., :3], mixed)
+    feather = cv2.dilate(hole.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    out = head.copy()
+    out[feather] = filled[feather]
+    if np.array_equal(out, head):
+        return None
+    return changed(view, layers={"head": _head(view, out)})
+
+
 def heal_scars(view: View) -> View | None:
     """Replace torn brow pixels with the skin beside them. The brow layer itself is not touched."""
     face = view.face
@@ -1637,6 +1728,26 @@ def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[s
             view = healed
             if "heal_scars" not in done.get(name, []):
                 done.setdefault(name, []).append("heal_scars")
+        # A lifted brow can leave a pale curve the residue gate does not see.
+        if not gates.brows(pack.views[name]).passed:
+            cleared = clear_brow_ghost(view)
+            if (
+                cleared is not None
+                and gates.brows(cleared).passed
+                and gates.seam_detect(cleared).passed
+                and gates.brow_scar(cleared) <= gates.brow_scar(view) + 4
+            ):
+                view = cleared
+                done.setdefault(name, []).append("clear_brow_ghost")
+                for _pass in range(3):
+                    if gates.brow_scar(view) <= LIMITS.brow_scar:
+                        break
+                    healed = heal_scars(view)
+                    if healed is None or gates.brow_scar(healed) >= gates.brow_scar(view):
+                        break
+                    view = healed
+                    if "heal_scars" not in done.get(name, []):
+                        done.setdefault(name, []).append("heal_scars")
         # Match the filed drawings before a turn or a seat changes the curve.
         matched = match_emotions(view)
         if matched is not None:
