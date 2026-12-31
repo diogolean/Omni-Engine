@@ -318,3 +318,234 @@ def test_live_seat_refuses_to_call_deepseek_when_the_ledger_blocks(monkeypatch):
     else:
         raise AssertionError("blocked ledger still spoke")
     assert calls == []
+
+
+def _ledger_limits(monkeypatch, tmp_path):
+    from products.animind_core.tests.test_spend_guard import _limits
+
+    _limits(monkeypatch, "public", ANIMIND_SPEND_LEDGER="sqlite")
+    monkeypatch.delenv("ANIMIND_SPEND_DATABASE_URL", raising=False)
+    monkeypatch.setenv("ANIMIND_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("products.animind_core.serverless.ephemeral_disk", lambda: False)
+
+
+def _spend_client(monkeypatch, tmp_path, *, generation: str | None = "1"):
+    client = _client(monkeypatch, tmp_path)
+    _ledger_limits(monkeypatch, tmp_path)
+    if generation is None:
+        monkeypatch.delenv("ANIMIND_GENERATION", raising=False)
+    else:
+        monkeypatch.setenv("ANIMIND_GENERATION", generation)
+    from products.animind_core.spend.guard import frame_scope, open_frame, user_hash
+
+    def protect(request, body, operation, handler):
+        del request, body, operation
+        frame = open_frame(user_ref=user_hash("user_one"), role="user", request="req_aiwake_spend", origin="test")
+        with frame_scope(frame):
+            return handler()
+
+    monkeypatch.setattr("products.animind_core.app.protect", protect)
+    monkeypatch.setattr("products.animind_core.aiwake_live.write_script", _script)
+    return client
+
+
+def _deepseek_ok(*args, **kwargs):
+    del args, kwargs
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": "A proof needs a witness before it can stand."}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "prompt_cache_hit_tokens": 0},
+            }
+
+    return Response()
+
+
+def _pipeline_that_speaks(**kwargs):
+    from products.aiwake.contracts import ChatMessage
+    from products.aiwake.models.llm_factory import LLMFactory
+    from products.aiwake.settings import ModelSpec
+
+    brain = LLMFactory.build(
+        ModelSpec(provider="deepseek", model="deepseek-flash", api_key_env="DEEPSEEK_API_KEY"),
+        deadline=kwargs.get("deadline"),
+    )
+    brain.complete([ChatMessage(role="user", content="Say one line.")])
+
+    class Result:
+        video_path = None
+
+    return Result()
+
+
+def test_pipeline_thread_bills_the_job_user_not_the_library(monkeypatch, tmp_path):
+    from products.animind_core import aiwake_live
+
+    real_episode = aiwake_live.run_episode
+    client = _spend_client(monkeypatch, tmp_path, generation="1")
+    monkeypatch.setattr("products.animind_core.serverless.dispatch", lambda job_id, base, path=None: "accepted")
+    monkeypatch.setattr("products.aiwake.run_pipeline", _pipeline_that_speaks)
+    monkeypatch.setattr("products.animind_core.aiwake_live.run_episode", real_episode)
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return _deepseek_ok(*args, **kwargs)
+
+    monkeypatch.setattr("httpx.post", counted)
+    posted = client.post("/v1/aiwake/jobs", headers=OWN, json=BODY)
+    job_id = posted.json()["id"]
+    ran = client.post(f"/v1/internal/aiwake-jobs/{job_id}/run", headers=RUN)
+    assert ran.status_code == 200 and ran.json()["outcome"] == "ran"
+    assert calls == [1]
+    from products.animind_core.spend import ledger
+    from products.animind_core.spend.guard import ref_hash, user_hash
+
+    rows = ledger.rows_for_job(ref_hash(job_id) or "")
+    assert rows
+    assert {row["user_id"] for row in rows} == {user_hash("user_one")}
+    assert user_hash("library") not in {row["user_id"] for row in rows}
+    done = client.get(f"/v1/aiwake/jobs/{job_id}", headers=OWN).json()
+    assert done["status"] == "done"
+    assert done["cost"]["costCents"] >= 1
+    assert done["cost"]["source"] in {"reported", "estimated"}
+
+
+def test_without_generation_every_thread_call_still_reserves(monkeypatch, tmp_path):
+    from products.animind_core import aiwake_live
+
+    real_episode = aiwake_live.run_episode
+    client = _spend_client(monkeypatch, tmp_path, generation="1")
+    monkeypatch.setattr("products.animind_core.serverless.dispatch", lambda job_id, base, path=None: "accepted")
+    monkeypatch.setattr("products.aiwake.run_pipeline", _pipeline_that_speaks)
+    monkeypatch.setattr("products.animind_core.aiwake_live.run_episode", real_episode)
+    monkeypatch.setattr("httpx.post", _deepseek_ok)
+    posted = client.post("/v1/aiwake/jobs", headers=OWN, json=BODY)
+    job_id = posted.json()["id"]
+    monkeypatch.delenv("ANIMIND_GENERATION", raising=False)
+    ran = client.post(f"/v1/internal/aiwake-jobs/{job_id}/run", headers=RUN)
+    assert ran.status_code == 200
+    from products.animind_core.spend import ledger
+    from products.animind_core.spend.guard import ref_hash, user_hash
+
+    rows = ledger.rows_for_job(ref_hash(job_id) or "")
+    assert rows
+    assert all(row.get("reserved_cents") for row in rows)
+    assert {row["user_id"] for row in rows} == {user_hash("user_one")}
+    done = client.get(f"/v1/aiwake/jobs/{job_id}", headers=OWN).json()
+    assert done["cost"]["costCents"] >= 1
+
+
+def test_deadline_cancels_the_pipeline_before_another_llm_call(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "not-a-real-key")
+    monkeypatch.setattr("products.animind_core.aiwake_live.PIPELINE_FLOOR_S", 0.0)
+    monkeypatch.setattr("products.animind_core.aiwake_live.video_minimum_s", lambda: 10_000.0)
+    calls = []
+    monkeypatch.setattr("httpx.post", lambda *args, **kwargs: calls.append(1))
+
+    def late_pipeline(**kwargs):
+        import time as clock
+
+        from products.aiwake.contracts import ChatMessage
+        from products.aiwake.deadline import cancelled
+        from products.aiwake.models.llm_factory import LLMFactory
+        from products.aiwake.settings import ModelSpec
+
+        end = clock.monotonic() + 4
+        while clock.monotonic() < end and not cancelled():
+            clock.sleep(0.02)
+        if cancelled():
+            class Stopped:
+                video_path = None
+
+            return Stopped()
+        brain = LLMFactory.build(
+            ModelSpec(provider="deepseek", model="deepseek-flash", api_key_env="DEEPSEEK_API_KEY"),
+            deadline=kwargs.get("deadline"),
+        )
+        brain.complete([ChatMessage(role="user", content="Say one line.")])
+        class Late:
+            video_path = None
+
+        return Late()
+
+    monkeypatch.setattr("products.aiwake.run_pipeline", late_pipeline)
+    from products.animind_core.aiwake_live import run_episode
+
+    try:
+        run_episode(BODY, tmp_path / "episode", time.monotonic() + 0.25)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("deadline did not stop the episode")
+    time.sleep(0.4)
+    assert calls == []
+
+
+def test_a_long_first_speech_keeps_the_heartbeat_fresh(monkeypatch, tmp_path):
+    import threading
+
+    client = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr("products.animind_core.serverless.dispatch", lambda job_id, base, path=None: "accepted")
+    from products.animind_core import aiwake_jobs
+
+    clock = {"t": 1_700_000_000.0}
+    monkeypatch.setattr("products.animind_core.aiwake_jobs.time.time", lambda: clock["t"])
+    monkeypatch.setattr(aiwake_jobs, "HEARTBEAT_EVERY_S", 0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        release.wait(8)
+        return _deepseek_ok(*args, **kwargs)
+
+    monkeypatch.setattr("httpx.post", blocked)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def free_call(**kwargs):
+        del kwargs
+
+        class Attempt:
+            def mark_sent(self):
+                return None
+
+            def timeout(self, default):
+                return default
+
+            def observe(self, **obs):
+                del obs
+
+        yield Attempt()
+
+    monkeypatch.setattr("products.animind_core.spend.guard.billable", free_call)
+    posted = client.post("/v1/aiwake/jobs", headers=OWN, json=BODY)
+    job_id = posted.json()["id"]
+    worker = threading.Thread(target=aiwake_jobs.run, args=(job_id,), daemon=True)
+    worker.start()
+    assert entered.wait(5)
+    first = aiwake_jobs._MEMORY[job_id]["job"].get("heartbeatAt")
+    assert first
+    clock["t"] += 90
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        beat = aiwake_jobs._MEMORY[job_id]["job"].get("heartbeatAt")
+        if beat and beat >= clock["t"]:
+            break
+        time.sleep(0.02)
+    else:
+        release.set()
+        worker.join(2)
+        raise AssertionError("heartbeat did not move during the long speech")
+    live = client.get(f"/v1/aiwake/jobs/{job_id}", headers=OWN).json()
+    assert live["status"] == "running"
+    assert live.get("reason") != "worker_lost"
+    release.set()
+    worker.join(8)
+    assert not worker.is_alive()
