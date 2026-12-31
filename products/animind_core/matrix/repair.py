@@ -1698,7 +1698,7 @@ def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[s
                 [note for note in (corrected.document.get("emotionFixes") or []) if note not in done.get(name, [])]
                 or ["correct_emotions"]
             )
-    return Pack(pack.folder, pack.name, pack.eyes_track, views, pack.layout), done
+    return Pack(pack.folder, pack.name, pack.eyes_track, views, pack.layout, pack.profile_optional), done
 
 
 # ------------------------------------------------------------------ storage

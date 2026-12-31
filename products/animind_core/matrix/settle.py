@@ -90,6 +90,7 @@ def _record(found: pack.Pack, checks: list[gates.Check], steps: dict[str, list[s
         "version": contract.VERSION,
         "name": found.name,
         "eyesTrack": found.eyes_track,
+        "profileOptional": bool(found.profile_optional),
         "ready": not failed,
         "status": "ready" if not failed else "review_required",
         "failed": [check.to_dict() for check in failed],

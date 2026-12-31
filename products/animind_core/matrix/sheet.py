@@ -62,7 +62,10 @@ def _failed(checks: list[Check], view: str, column: dict[str, str]) -> bool:
 def build(pack: Pack, checks: list[Check], path: Path) -> Path:
     """One row per matrix view, one column per contract column."""
     columns = contract.columns()
-    rows = [name for name in contract.VIEWS if name in pack.views or name in contract.REQUIRED_VIEWS]
+    rows = [
+        name for name in contract.VIEWS
+        if name in pack.views or (name in contract.REQUIRED_VIEWS and not (name == "profile" and pack.profile_optional))
+    ]
     width = LABEL + len(columns) * CELL
     height = 36 + LABEL + len(rows) * CELL
     sheet = Image.new("RGBA", (width, height), PAPER)

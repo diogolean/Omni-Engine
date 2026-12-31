@@ -1366,12 +1366,20 @@ def body(view: View) -> Check:
     return Check("body", view.name, passed, provisional or stub, False, note)
 
 
+def required_views(pack: Pack) -> tuple[str, ...]:
+    """Profile stays required unless the pack marks it optional."""
+    if pack.profile_optional:
+        return tuple(name for name in contract.REQUIRED_VIEWS if name != "profile")
+    return contract.REQUIRED_VIEWS
+
+
 def views_complete(pack: Pack) -> Check:
     """The 112-cell matrix needs front, both three-quarters and the profile."""
-    missing_views = [name for name in contract.REQUIRED_VIEWS if name not in pack.views]
+    needed = required_views(pack)
+    missing_views = [name for name in needed if name not in pack.views]
     return Check(
-        "views_complete", "pack", not missing_views, len(contract.REQUIRED_VIEWS) - len(missing_views),
-        len(contract.REQUIRED_VIEWS), "" if not missing_views else "missing " + ", ".join(missing_views),
+        "views_complete", "pack", not missing_views, len(needed) - len(missing_views),
+        len(needed), "" if not missing_views else "missing " + ", ".join(missing_views),
     )
 
 
@@ -1936,7 +1944,7 @@ def sprite_aliasing(view: View) -> Check:
 
 def run(pack: Pack, reference: Pack | None = None, source: Pack | None = None) -> list[Check]:
     checks: list[Check] = [views_complete(pack)]
-    for name in contract.REQUIRED_VIEWS:
+    for name in required_views(pack):
         if name not in pack.views:
             checks.append(Check("completeness", name, False, None, None, "view missing"))
     for view in pack.views.values():
