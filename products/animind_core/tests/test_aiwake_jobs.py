@@ -1,6 +1,8 @@
 """Aiwake posts return a job. The debate is a second request, and tests stay offline."""
 from __future__ import annotations
 
+import time
+
 from fastapi.testclient import TestClient
 
 KEY = "core-test-key"
@@ -16,16 +18,23 @@ BODY = {
     "format": "debate",
     "language": "en-US",
 }
+LINES = [
+    {"speaker": 0, "name": "Socrates", "text": "Where does the proof start?", "beat": "abertura"},
+    {"speaker": 1, "name": "Isaac Newton", "text": "With a witness.", "beat": "fechamento"},
+]
 
 
-def _client(monkeypatch, tmp_path):
+def _client(monkeypatch, tmp_path, *, key: str | None = "not-a-real-key"):
     monkeypatch.setenv("CORE_API_KEY", KEY)
     monkeypatch.setenv("ANIMIND_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("ANIMIND_SERVERLESS", "1")
     monkeypatch.setenv("ANIMIND_JOB_STORE", "memory")
-    monkeypatch.setenv("ANIMIND_FORCE_MOCK", "1")
     monkeypatch.setenv("ANIMIND_SPEND_ORIGIN", "test")
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("ANIMIND_FORCE_MOCK", raising=False)
+    if key is None:
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("DEEPSEEK_API_KEY", key)
     from products.animind_core import aiwake_jobs
     from products.animind_core.app import app
 
@@ -42,6 +51,14 @@ def _client(monkeypatch, tmp_path):
     return TestClient(app)
 
 
+def _script(request, deadline, on_progress=None):
+    del request, deadline
+    if on_progress is not None:
+        on_progress(LINES[:1])
+        on_progress(LINES)
+    return {"lines": LINES, "writer": "deepseek", "live": True, "model": "deepseek-flash"}
+
+
 def test_aiwake_post_returns_before_the_debate(monkeypatch, tmp_path):
     client = _client(monkeypatch, tmp_path)
     calls = []
@@ -51,6 +68,7 @@ def test_aiwake_post_returns_before_the_debate(monkeypatch, tmp_path):
         raise AssertionError("paid provider")
 
     monkeypatch.setattr("httpx.post", blocked)
+    monkeypatch.setattr("products.animind_core.aiwake_live.write_script", _script)
     sent = []
     monkeypatch.setattr(
         "products.animind_core.serverless.dispatch",
@@ -67,12 +85,135 @@ def test_aiwake_post_returns_before_the_debate(monkeypatch, tmp_path):
     assert ran.status_code == 200 and ran.json()["outcome"] == "ran"
     done = client.get(f"/v1/aiwake/jobs/{job['id']}", headers=OWN).json()
     assert done["status"] == "done"
-    assert done["result"]["writer"] == "fixture"
-    assert done["result"]["live"] is False
+    assert done["result"]["writer"] == "deepseek"
+    assert done["result"]["live"] is True
     assert done["result"]["videoUrl"] is None
-    assert len(done["result"]["script"]) == 6
+    assert len(done["result"]["script"]) == 2
     assert done["result"]["script"][0]["name"] == "Socrates"
+    assert done["cost"]["reservedCents"] is None
     assert calls == []
+
+
+def test_missing_deepseek_key_fails_the_job(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path, key=None)
+    calls = []
+    monkeypatch.setattr("httpx.post", lambda *args, **kwargs: calls.append(1))
+    monkeypatch.setattr("products.animind_core.serverless.dispatch", lambda job_id, base, path=None: "accepted")
+    posted = client.post("/v1/aiwake/jobs", headers=OWN, json=BODY)
+    job = posted.json()
+    ran = client.post(f"/v1/internal/aiwake-jobs/{job['id']}/run", headers=RUN)
+    assert ran.status_code == 200
+    failed = client.get(f"/v1/aiwake/jobs/{job['id']}", headers=OWN).json()
+    assert failed["status"] == "failed"
+    assert failed["reason"] == "writer_not_configured"
+    assert failed["code"] == "writer_not_configured"
+    assert failed["result"]["writer"] == "unconfigured"
+    assert failed["result"]["live"] is False
+    assert calls == []
+
+
+def test_deadline_saves_partial_script_and_heartbeats(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr("products.animind_core.serverless.dispatch", lambda job_id, base, path=None: "accepted")
+    seen = {}
+
+    def partial(request, deadline, on_progress=None):
+        del request, deadline
+        from products.animind_core.aiwake_live import PartialScript
+
+        if on_progress is not None:
+            on_progress(LINES[:1])
+        seen["mid"] = True
+        raise PartialScript(LINES[:1], writer="deepseek", live=True, model="deepseek-flash")
+
+    monkeypatch.setattr("products.animind_core.aiwake_live.write_script", partial)
+    posted = client.post("/v1/aiwake/jobs", headers=OWN, json=BODY)
+    job_id = posted.json()["id"]
+
+    original = __import__("products.animind_core.aiwake_jobs", fromlist=["_save"])._save
+
+    def watch(job):
+        original(job)
+        if job.get("status") == "running" and (job.get("result") or {}).get("script"):
+            seen["heartbeat"] = job.get("heartbeatAt")
+            seen["script"] = job["result"]["script"]
+
+    monkeypatch.setattr("products.animind_core.aiwake_jobs._save", watch)
+    ran = client.post(f"/v1/internal/aiwake-jobs/{job_id}/run", headers=RUN)
+    assert ran.status_code == 200
+    partial_job = client.get(f"/v1/aiwake/jobs/{job_id}", headers=OWN).json()
+    assert partial_job["status"] == "partial"
+    assert partial_job["reason"] == "deadline"
+    assert partial_job["result"]["script"][0]["text"] == LINES[0]["text"]
+    assert partial_job["result"]["writer"] == "deepseek"
+    assert seen.get("heartbeat")
+    assert seen.get("script")
+
+
+def test_deepseek_timeout_uses_remaining_budget_and_does_not_retry(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "not-a-real-key")
+    from products.aiwake.contracts import ChatMessage
+    from products.aiwake.settings import ModelSpec
+    from products.animind_core.aiwake_live import SpendDeepSeek
+
+    brain = SpendDeepSeek(
+        ModelSpec(provider="deepseek", model="deepseek-flash", api_key_env="DEEPSEEK_API_KEY"),
+        api_key="not-a-real-key",
+        deadline=time.monotonic() + 9,
+    )
+    seen = {"calls": 0, "timeout": None}
+
+    class Attempt:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def mark_sent(self):
+            return None
+
+        def timeout(self, default):
+            return default
+
+        def observe(self, **kwargs):
+            return None
+
+    def boom(*args, **kwargs):
+        seen["calls"] += 1
+        seen["timeout"] = kwargs.get("timeout")
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr("products.animind_core.spend.guard.billable", lambda **kwargs: Attempt())
+    monkeypatch.setattr("httpx.post", boom)
+    try:
+        brain.complete([ChatMessage(role="user", content="Say one line.")], max_retries=3, backoff_s=3)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("failed provider still returned")
+    assert seen["calls"] == 1
+    assert seen["timeout"] is not None and seen["timeout"] <= 9
+
+
+def test_job_get_reports_ledger_cents(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path)
+    monkeypatch.setattr("products.animind_core.aiwake_live.write_script", _script)
+    monkeypatch.setattr("products.animind_core.serverless.dispatch", lambda job_id, base, path=None: "accepted")
+    posted = client.post("/v1/aiwake/jobs", headers=OWN, json=BODY)
+    job_id = posted.json()["id"]
+    client.post(f"/v1/internal/aiwake-jobs/{job_id}/run", headers=RUN)
+
+    def rows(job_ref):
+        del job_ref
+        return [
+            {"status": "succeeded", "reserved_cents": 4},
+            {"status": "reserved", "reserved_cents": 2},
+        ]
+
+    monkeypatch.setattr("products.animind_core.spend.ledger.rows_for_job", rows)
+    done = client.get(f"/v1/aiwake/jobs/{job_id}", headers=OWN).json()
+    assert done["cost"] == {"reservedCents": 6, "spentCents": 4, "currency": "USD"}
 
 
 def test_rap_battle_is_refused_and_a_missing_user_cannot_queue(monkeypatch, tmp_path):
@@ -86,7 +227,6 @@ def test_rap_battle_is_refused_and_a_missing_user_cannot_queue(monkeypatch, tmp_
 
 def test_live_seat_refuses_to_call_deepseek_when_the_ledger_blocks(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "not-a-real-key")
-    monkeypatch.delenv("ANIMIND_FORCE_MOCK", raising=False)
     from products.aiwake.contracts import ChatMessage
     from products.aiwake.settings import ModelSpec
     from products.animind_core.aiwake_live import SpendDeepSeek
@@ -95,6 +235,7 @@ def test_live_seat_refuses_to_call_deepseek_when_the_ledger_blocks(monkeypatch):
     brain = SpendDeepSeek(
         ModelSpec(provider="deepseek", model="deepseek-flash", api_key_env="DEEPSEEK_API_KEY"),
         api_key="not-a-real-key",
+        deadline=time.monotonic() + 30,
     )
     calls = []
     monkeypatch.setattr("httpx.post", lambda *args, **kwargs: calls.append(1))
