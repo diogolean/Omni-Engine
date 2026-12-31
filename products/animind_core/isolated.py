@@ -720,6 +720,10 @@ def seam_detect_score(
     ignore = _mustache(drawn, mouth, unit)
     ignore[max(0, mouth[1] - 4):min(ignore.shape[0], mouth[3] + 4), max(0, mouth[0] - 4):min(ignore.shape[1], mouth[2] + 4)] = True
     ignore = cv2.dilate(ignore.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    # The eye line and the under-eye strokes are drawn features, like the mouth. A pasted seam is not.
+    eye0 = max(0, int(face["eyeY"] - 0.08 * unit))
+    eye1 = min(ignore.shape[0], int(face["eyeY"] + 0.20 * unit))
+    ignore[eye0:eye1, :] = True
     skin &= ~ignore
     y0 = max(4, int(face["eyeY"] - 0.42 * unit))
     y1 = min(light.shape[0] - 4, int(face["chin"] - 0.10 * unit))
