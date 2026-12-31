@@ -48,6 +48,22 @@ def test_opaque_board_does_not_count_as_the_original(tmp_path, monkeypatch):
     assert any(row["path"].endswith("/albert_einstein") and row["exists"] is False for row in body["searched"])
     assert not any("ca8386e2" in row["path"] for row in body["searched"])
     assert body["scenario"] == {"embedded": False, "control": "shared", "states": ["on", "off"]}
+    imported = tmp_path / "import" / "deepseek_cyborg_v3"
+    (imported / "views" / "front").mkdir(parents=True)
+    (imported / "views" / "left").mkdir()
+    (imported / "views" / "right").mkdir()
+    for name in ("front", "left", "right"):
+        (imported / "views" / name / "view.json").write_text("{}", encoding="utf-8")
+    (imported / "character.json").write_text(json.dumps({"id": "deepseek_cyborg_v3", "mouthProfile": "robot_capsule"}), encoding="utf-8")
+    (imported / "matrix.json").write_text(json.dumps({"schema": "animind.matrix.v1", "ready": True, "mouthProfile": "robot_capsule"}), encoding="utf-8")
+    monkeypatch.setenv("ANIMIND_PUPPETS_DIR", str(tmp_path / "import"))
+    catalogued = client.get("/v1/puppets", headers={**H, "X-Animind-User": "user_one"})
+    robot = {item["id"]: item for item in catalogued.json()["puppets"]}["deepseek_cyborg_v3"]
+    assert robot["matrix"] is True
+    assert robot["matrixReady"] is True
+    assert robot["mouthProfile"] == "robot_capsule"
+    assert robot["views"] == {"front": True, "left": True, "right": True}
+    assert robot["ready"] is False
     charge = tmp_path / "recovered" / "einstein_v1"
     charge.mkdir(parents=True)
     head = Image.new("RGBA", (32, 32), (0, 0, 0, 0))

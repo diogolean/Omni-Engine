@@ -10,6 +10,7 @@ for that file.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,11 @@ def search_roots() -> list[Path]:
     add(data / "puppets")
     add(data / "recovered")
     add(data / "users")
+    # Imported Aiwake packs land here. The folder holds matrix.json, not git assets.
+    for key in ("ANIMIND_PUPPETS_DIR", "HANDOFF_DIR", "ANIMIND_IMPORT_DIR"):
+        raw = (os.environ.get(key) or "").strip()
+        if raw:
+            add(Path(raw))
     return roots
 
 
@@ -136,9 +142,11 @@ def _sha(path: Path) -> str:
 def _puppet(folder: Path) -> dict[str, Any] | None:
     rig_doc = folder / "rig.json"
     puppet_doc = folder / "puppet.json"
-    if not rig_doc.is_file() and not puppet_doc.is_file():
+    matrix_doc = folder / "matrix.json"
+    if not rig_doc.is_file() and not puppet_doc.is_file() and not matrix_doc.is_file():
         return None
     character = _read(folder / "character.json")
+    matrix = _read(matrix_doc)
     original = folder / "source_original.png"
     transparent = _has_transparency(original)
     sheet = folder / "views_contact_sheet.png"
@@ -161,6 +169,9 @@ def _puppet(folder: Path) -> dict[str, Any] | None:
         "views": views,
         "rig": rig_doc.is_file(),
         "puppet": puppet_doc.is_file(),
+        "matrix": matrix_doc.is_file(),
+        "matrixReady": bool(matrix and matrix.get("ready") is True),
+        "mouthProfile": (matrix or character or {}).get("mouthProfile"),
         "ready": rig_doc.is_file() and transparent is True and all(views.values()),
     }
 
