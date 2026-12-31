@@ -108,7 +108,9 @@ def get(job_id: str, owner_id: str | None) -> dict[str, Any] | None:
     job, task = found
     if job["status"] == "queued" and serverless.enabled():
         _offer(job_id, task["baseUrl"])
-    return _public(job)
+    public = _public(job)
+    public["cost"] = _cost(job_id)
+    return public
 
 
 def run(job_id: str) -> str:
@@ -123,32 +125,57 @@ def run(job_id: str) -> str:
             return "skipped"
         job, task = claimed
         frame = reopen_frame(task["frame"])
+        job["heartbeatAt"] = time.time()
+        _save(job)
         try:
             with frame_scope(frame):
-                result = _build(job_id, task)
-            job.update(status="done", progress=1.0, stage="episode", result=result)
+                result = _build(job_id, task, job)
+            job.update(status="done", progress=1.0, stage="episode", result=result, heartbeatAt=time.time())
+            job.pop("reason", None)
         except Exception as exc:  # noqa: BLE001 — the poll reads the failure
-            code = getattr(exc, "block", None) or type(exc).__name__
-            job.update(status="failed", error=(str(exc) or type(exc).__name__)[:300], code=str(code)[:80])
+            _fail(job, task, exc)
         _save(job)
         return "ran"
     finally:
         _WORKER.release()
 
 
-def _build(job_id: str, task: dict[str, Any]) -> dict[str, Any]:
+def _build(job_id: str, task: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
     from . import aiwake_live
 
     deadline = time.monotonic() + aiwake_live.WORKER_BUDGET_S
     request = task["body"]
-    written = aiwake_live.write_script(request, deadline)
+    if not aiwake_live.live_writer():
+        raise aiwake_live.WriterNotConfigured()
+
+    def progress(lines: list[dict[str, Any]]) -> None:
+        job.update(
+            status="running",
+            stage="script",
+            progress=min(0.85, 0.15 + 0.1 * len(lines)),
+            heartbeatAt=time.time(),
+            result=_script_result(request, lines, writer="deepseek", live=True, model=_model(), video_url=None, episode="script"),
+        )
+        _save(job)
+
+    written = aiwake_live.write_script(request, deadline, on_progress=progress)
     video_url = None
     episode = "script"
     folder = settings.data_dir() / "users" / task["owner"] / "aiwake" / job_id
+    job.update(stage="episode", heartbeatAt=time.time())
+    _save(job)
     try:
         video = aiwake_live.run_episode(request, folder, deadline)
+    except TimeoutError as exc:
+        raise aiwake_live.PartialScript(
+            written["lines"], writer=written["writer"], live=written["live"], model=written["model"],
+        ) from exc
     except Exception:  # noqa: BLE001 — the script is the job; the reel is optional
         video = None
+    if aiwake_live.remaining_s(deadline) <= 0 and video is None:
+        raise aiwake_live.PartialScript(
+            written["lines"], writer=written["writer"], live=written["live"], model=written["model"],
+        )
     if video is not None and video.is_file():
         dest = folder / "episode.mp4"
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -161,18 +188,115 @@ def _build(job_id: str, task: dict[str, Any]) -> dict[str, Any]:
     script_path.parent.mkdir(parents=True, exist_ok=True)
     script_path.write_text(json.dumps(written["lines"], ensure_ascii=False), encoding="utf-8")
     objects.push_file(script_path)
+    return _script_result(
+        request, written["lines"], writer=written["writer"], live=written["live"],
+        model=written["model"], video_url=video_url, episode=episode,
+    )
+
+
+def _script_result(
+    request: dict[str, Any],
+    lines: list[dict[str, Any]],
+    *,
+    writer: str,
+    live: bool,
+    model: str,
+    video_url: str | None,
+    episode: str,
+) -> dict[str, Any]:
     return {
         "format": request["format"],
         "theme": request["theme"],
         "language": request["language"],
         "characters": request["characters"],
-        "script": written["lines"],
+        "script": lines,
         "videoUrl": video_url,
-        "writer": written["writer"],
-        "live": written["live"],
+        "writer": writer,
+        "live": live,
         "episode": episode,
-        "model": written["model"],
+        "model": model,
     }
+
+
+def _fail(job: dict[str, Any], task: dict[str, Any], exc: Exception) -> None:
+    from . import aiwake_live
+
+    request = task["body"]
+    job["heartbeatAt"] = time.time()
+    if isinstance(exc, aiwake_live.WriterNotConfigured):
+        job.update(
+            status="failed",
+            reason="writer_not_configured",
+            code="writer_not_configured",
+            error="writer_not_configured",
+            result={"writer": aiwake_live.writer_name(), "live": False, "script": []},
+        )
+        return
+    lines = []
+    writer = "deepseek"
+    live = True
+    model = _model()
+    if isinstance(exc, aiwake_live.PartialScript):
+        lines = exc.lines
+        writer = exc.writer
+        live = exc.live
+        model = exc.model
+    elif isinstance(job.get("result"), dict):
+        lines = list(job["result"].get("script") or [])
+        writer = str(job["result"].get("writer") or writer)
+        live = bool(job["result"].get("live"))
+        model = str(job["result"].get("model") or model)
+    timed_out = isinstance(exc, (aiwake_live.PartialScript, TimeoutError)) or "budget" in str(exc)
+    if timed_out and lines:
+        job.update(
+            status="partial",
+            reason="deadline",
+            code="deadline",
+            error="deadline",
+            progress=min(0.95, float(job.get("progress") or 0.5)),
+            result=_script_result(request, lines, writer=writer, live=live, model=model, video_url=None, episode="script"),
+        )
+        return
+    code = getattr(exc, "block", None) or ("deadline" if timed_out else type(exc).__name__)
+    job.update(
+        status="failed",
+        reason=str(code)[:80],
+        code=str(code)[:80],
+        error=(str(exc) or type(exc).__name__)[:300],
+    )
+    if lines:
+        job["result"] = _script_result(
+            request, lines, writer=writer, live=live, model=model, video_url=None, episode="script",
+        )
+
+
+def _model() -> str:
+    from .llm_providers import DEEPSEEK_MODEL
+
+    return (os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL).strip()
+
+
+def _cost(job_id: str) -> dict[str, Any]:
+    """Cents the ledger reserved and spent for this job. Unknown stays null."""
+    from .spend.guard import ref_hash
+
+    rows = ledger.rows_for_job(ref_hash(job_id) or "")
+    if not rows:
+        return {"reservedCents": None, "spentCents": None, "currency": None}
+    reserved = 0
+    spent = 0
+    saw = False
+    for row in rows:
+        cents = row.get("reserved_cents")
+        if cents is None:
+            continue
+        saw = True
+        reserved += int(cents)
+        if row.get("status") in {"succeeded", "uncertain"}:
+            spent += int(cents)
+    if not saw:
+        return {"reservedCents": None, "spentCents": None, "currency": None}
+    return {"reservedCents": reserved, "spentCents": spent, "currency": "USD"}
 
 
 def _memory() -> bool:
@@ -289,7 +413,12 @@ def _read(job_id: str, owner_id: str) -> tuple[dict[str, Any], dict[str, Any]] |
         return None
     job = json.loads(row[0])
     if row[2]:
-        job |= {"status": "failed", "error": row[2]}
+        kept = job.get("result") if isinstance(job.get("result"), dict) else None
+        script = list((kept or {}).get("script") or [])
+        if script:
+            job |= {"status": "partial", "reason": "deadline", "code": "deadline", "error": row[2]}
+        else:
+            job |= {"status": "failed", "reason": "deadline", "code": "deadline", "error": row[2]}
         _save(job)
     return job, json.loads(row[1])
 
