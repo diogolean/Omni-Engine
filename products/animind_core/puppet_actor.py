@@ -42,7 +42,7 @@ LEAD_S = 0.34  # the eyes leave first
 SLIDE_FRAMES = 6  # frames before the painting changes: features travel toward the turn
 SETTLE_FRAMES = 5  # frames after the change: the new view settles, with a small overshoot
 SLIDE_OF_FACE = 0.05  # of the face width
-TILT_DEG = 0.50
+TILT_DEG = 2.40  # a few degrees of head turn, kept off the outline walk
 EASE_S = 0.35  # brows, from one line's mood to the next
 MAX_RAISE = 0.34  # of the brow's own height
 BROW_CLEAR = 2  # canvas px kept between a brow and the eye opening
@@ -217,6 +217,9 @@ class ActorView:
                 self.parts[side] = (under, (x, y))
         if self.split_brows and "head" in self.parts:
             self._repair_brow_skin()
+        self.rest_brows = {
+            side: self.parts[side] for side in ("brow_left", "brow_right") if side in self.parts
+        }
 
         self._measure_box()
         head, (hx, hy) = self.parts["head"]
@@ -235,6 +238,7 @@ class ActorView:
         self.fit = (1.0, 0.0, 0.0)
         # Horizontal torso scale. Face fit matches the head; this matches the shoulders.
         self.body_sx = 1.0
+        self.mouth_anchor: tuple[float, float] | None = None
 
     def _measure_box(self) -> None:
         borne = [p for n, p in self.parts.items() if n not in BODY] + [*self.mouths.values(), *self.expressions.values()]
@@ -245,13 +249,15 @@ class ActorView:
         )
 
     def _repair_brow_skin(self) -> None:
-        """The filed head still carries the pale patch where the painted brow was erased."""
+        """Paint the original brow with forehead skin before the brows are animated."""
         head, (hx, hy) = self.parts["head"]
         boxes = []
+        stamps = []
         for side in ("brow_left", "brow_right"):
             image, (x, y) = self.parts[side]
             boxes.append((x - hx, y - hy, x - hx + image.width, y - hy + image.height))
-        self.parts["head"] = (brow_draw.repair_stain(head, boxes), (hx, hy))
+            stamps.append((image, (x - hx, y - hy)))
+        self.parts["head"] = (brow_draw.repair_stain(head, boxes, stamps), (hx, hy))
         for side in ("brow_left", "brow_right"):
             image, xy = self.parts[side]
             self.parts[side] = (brow_draw.drop_stain_skin(image), xy)
@@ -585,6 +591,33 @@ def _shape_mouths(
         store[code] = (shaped, (x, y))
 
 
+def _mouth_centre(sprite: Image.Image, xy: tuple[int, int]) -> tuple[float, float] | None:
+    ink = _ink_box(sprite)
+    if ink is None:
+        return None
+    return (xy[0] + (ink[0] + ink[2]) / 2.0, xy[1] + (ink[1] + ink[3]) / 2.0)
+
+
+def _lock_mouth_anchor(
+    store: dict[str, tuple[Image.Image, tuple[int, int]]],
+    anchor: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
+    """Seat every viseme on one centre of this view."""
+    if anchor is None:
+        rest = store.get("X")
+        if rest is None:
+            return None
+        anchor = _mouth_centre(*rest)
+        if anchor is None:
+            return None
+    for code, (sprite, (x, y)) in list(store.items()):
+        centre = _mouth_centre(sprite, (x, y))
+        if centre is None:
+            continue
+        store[code] = (sprite, (int(round(x + anchor[0] - centre[0])), int(round(y + anchor[1] - centre[1]))))
+    return anchor
+
+
 class Actor:
     """Every view of one puppet, brought to one eye line, one face size and one torso width."""
 
@@ -612,12 +645,16 @@ class Actor:
         front = self.views.get("front")
         if front is None:
             return
+        front.mouth_anchor = _lock_mouth_anchor(front.mouths)
+        _lock_mouth_anchor(front.expressions, front.mouth_anchor)
         for name in ("left", "right"):
             side = self.views.get(name)
             if side is None:
                 continue
             _shape_mouths(front, side, name, side.mouths, front.mouths)
             _shape_mouths(front, side, name, side.expressions, front.expressions)
+            side.mouth_anchor = _lock_mouth_anchor(side.mouths)
+            _lock_mouth_anchor(side.expressions, side.mouth_anchor)
             side._measure_box()
 
     @staticmethod
@@ -678,8 +715,8 @@ class Actor:
         x0, y0 = view.box[:2]
         crop = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], np.float64)
         face = view.face(pose)
-        if pose.turn or pose.follow:
-            grid = self._turn_grid(view, pose.turn, pose.follow, scale, origin, size)
+        if pose.turn or pose.follow or pose.tilt:
+            grid = self._turn_grid(view, pose.turn, pose.follow, scale, origin, size, pose.tilt)
             body = _remap(view.body, body_m, grid)
             head = _remap(face, head_m @ crop, grid)
         else:
@@ -687,9 +724,14 @@ class Actor:
             head = cv2.warpAffine(face, (place @ head_m @ crop)[:2], size, flags=cv2.INTER_LINEAR)
         mouth, (mx, my) = view.mouth(pose)
         ink = mouth.getchannel("A").point(lambda a: 255 if a > 128 else 0).getbbox() or (0, 0, *mouth.size)
+        anchor = getattr(view, "mouth_anchor", None)
+        if anchor is None:
+            anchor = (mx + (ink[0] + ink[2]) / 2.0, my + (ink[1] + ink[3]) / 2.0)
+        stage_anchor = place @ head_m @ np.array([anchor[0], anchor[1], 1.0])
         info = {
             "head": _box(place @ head_m, view.head_ink),
             "mouth": _box(place @ head_m, (mx + ink[0], my + ink[1], mx + ink[2], my + ink[3])),
+            "mouthAnchor": [round(float(stage_anchor[0]), 2), round(float(stage_anchor[1]), 2)],
             "pivot": [round(float(v), 3) for v in (place @ head_m @ np.array([*view.pivot, 1.0]))[:2]],
             "collar": [round(float(v), 3) for v in (place @ body_m @ np.array([*view.pivot, 1.0]))[:2]],
         }
@@ -704,7 +746,7 @@ class Actor:
         return Pose(
             view=pose.view, lids=pose.lids, gaze=pose.gaze, viseme=pose.viseme,
             expression=pose.expression, brows=pose.brows,
-            rot=pose.rot - pose.tilt, dx=pose.dx, dy=pose.dy, breath=pose.breath,
+            rot=pose.rot, dx=pose.dx, dy=pose.dy, breath=pose.breath,
             mouth=pose.mouth,
         )
 
@@ -775,6 +817,7 @@ class Actor:
 
     def _turn_grid(
         self, view: ActorView, turn: float, follow: float, scale: float, origin: tuple[float, float], size: tuple[int, int],
+        tilt: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Actor-space sample points with the features slid toward the turn and the outline held."""
         xs = (np.arange(size[0], dtype=np.float32) - origin[0]) / scale
@@ -797,7 +840,7 @@ class Actor:
         # Hair above the brows stays. The slide is full from the brows through the mouth, and gone at the chin.
         crown = np.clip((ys - (brow - 36.0)) / 36.0, 0.0, 1.0)
         crown = (crown * crown * (3.0 - 2.0 * crown))[:, None]
-        jaw = np.clip((chin - ys) / 48.0, 0.0, 1.0)
+        jaw = np.clip((chin - ys) / 80.0, 0.0, 1.0)
         jaw = (jaw * jaw * (3.0 - 2.0 * jaw))[:, None]
         hold = self._outline_hold(view, xs, ys)
         face = bulge(hx0, hx1)[None, :] * (1 - down) * jaw * crown * hold
@@ -809,9 +852,23 @@ class Actor:
         across = (xs - mid) / half
         sign = 1.0 if turn >= 0 else -1.0
         recede = np.clip(-sign * across, 0.0, 1.0)
-        squeeze = 0.08 * min(1.0, abs(turn) / max(1.0, SLIDE_OF_FACE * (hx1 - hx0)))
+        squeeze = 0.12 * min(1.0, abs(turn) / max(1.0, SLIDE_OF_FACE * (hx1 - hx0)))
         pull = squeeze * recede[None, :] * (xs - mid)[None, :] * face
-        return (xs[None, :] - shift + pull).astype(np.float32), np.broadcast_to(ys[:, None], shift.shape).astype(np.float32)
+        grid_x = xs[None, :] - shift + pull
+        grid_y = np.broadcast_to(ys[:, None], shift.shape).astype(np.float32)
+        if tilt:
+            # A few degrees of head turn, kept on the face so the outline walk stays inside the silhouette gate.
+            px = view.pivot[0] * fit[0] + fit[1]
+            py = view.pivot[1] * fit[0] + fit[2]
+            ang = np.deg2rad(-tilt)
+            cos_a, sin_a = float(np.cos(ang)), float(np.sin(ang))
+            dx = grid_x - px
+            dy = grid_y - py
+            turned_x = px + dx * cos_a - dy * sin_a
+            turned_y = py + dx * sin_a + dy * cos_a
+            grid_x = grid_x + face * (turned_x - grid_x)
+            grid_y = grid_y + face * (turned_y - grid_y)
+        return grid_x.astype(np.float32), grid_y.astype(np.float32)
 
     def _outline_hold(self, view: ActorView, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
         """1 inside the face, 0 on the hair and jaw outline, so a slide cannot move the silhouette."""
@@ -877,8 +934,9 @@ def _warp_outline(
     height, width = image.shape[:2]
     if chin is None or chin >= height:
         chin = height
-    sigma, band, mesh = 3.5, 56.0, 8
-    fade = np.clip((chin - np.arange(height, dtype=np.float32)) / 24.0, 0.0, 1.0)
+    sigma, band, mesh = 3.5, 64.0, 8
+    # Walk the collar with the head. A raw shoulder jump on the swap frame is what the edge gate measures.
+    fade = np.clip((chin + 36 - np.arange(height, dtype=np.float32)) / 48.0, 0.0, 1.0)
     src_l = src_l * (1.0 - fade) + _smooth_edge(src_l, sigma) * fade
     src_r = src_r * (1.0 - fade) + _smooth_edge(src_r, sigma) * fade
     dst_l = dst_l * (1.0 - fade) + _smooth_edge(dst_l, sigma) * fade
@@ -912,8 +970,18 @@ def _warp_outline(
 
 
 def _outline_blend(blend: float) -> float:
-    """Hold the midpoint outline across the frame that changes the painting."""
-    return 0.5 if abs(blend - 0.5) <= 0.04 else blend
+    """Hold the midpoint outline across the painting change, then ease the rest of the walk.
+
+    Leaving the hold in one step moved a shoulder edge by 9 px. The remaining travel
+    is spread over the rest of the morph so no frame jumps the silhouette gate.
+    """
+    delta = blend - 0.5
+    hold = 0.10
+    if abs(delta) <= hold:
+        return 0.5
+    span = 0.5 - hold
+    u = min(1.0, (abs(delta) - hold) / span)
+    return 0.5 + math.copysign(0.5 * u, delta)
 
 
 def _warp_to_blend(
@@ -976,6 +1044,17 @@ def view_plan(
             gap = max(0.0, start - script[i - 1]["endMs"] / 1000)
             plan.append((max(start - min(gap / 2, MORPH_S / 2), plan[-1][0] + 2 * MORPH_S), wanted))
     return plan or [(0.0, available_view("front", available))]
+
+
+def _swap_time(at: float) -> float:
+    """First 24 fps frame whose morph has reached the painting change."""
+    start = int(math.floor((at - 0.08) * 24.0))
+    for index in range(start, start + 10):
+        sample = index / 24.0
+        blend = look.ease((sample - (at - MORPH_S)) / (2.0 * MORPH_S))
+        if blend >= 0.5:
+            return sample
+    return at
 
 
 def _swell(t: float, start: float, length: float) -> float:
@@ -1099,7 +1178,7 @@ class Performance:
         slide, tilt = self._slide(t, view)
         return Pose(
             view=view, lids=self._lids(t), gaze=self._gaze(t, view), viseme=viseme,
-            expression=self._expression(t, view), brows=self._brows(t), rot=rot + tilt, dy=dy,
+            expression=self._expression(t, view), brows=self._brows(t), rot=rot, dy=dy,
             breath=0.0011 * math.sin(1.5 * t + 1.3 * self.idx), turn=slide, follow=self._follow(t, view),
             tilt=tilt, blend_from=blend_from, blend_to=blend_to, blend=blend,
         )
@@ -1111,21 +1190,26 @@ class Performance:
             return 0.0, 0.0
         at, old, new = turn
         ahead = 1.0 if self.actor.look_x(new) > self.actor.look_x(old) else -1.0
-        hx0, _y0, hx1, _y1 = self.actor.head_box(view)
-        peak = SLIDE_OF_FACE * max(1.0, hx1 - hx0)
+        widths = []
+        for name in (old, new, view):
+            hx0, _y0, hx1, _y1 = self.actor.head_box(name)
+            widths.append(hx1 - hx0)
+        peak = SLIDE_OF_FACE * max(1.0, max(widths))
         lead = SLIDE_FRAMES / 24.0
         settle = SETTLE_FRAMES / 24.0
-        dt = t - at
-        if -lead <= dt < 0.0:
-            k = look.ease((dt + lead) / lead)
+        swap_t = _swap_time(at)
+        dt = t - swap_t
+        hold = 1.0 / 24.0  # the painting changes on this frame
+        if -lead <= dt < hold:
+            k = 1.0 if dt >= 0.0 else look.ease((dt + lead) / lead)
             return ahead * peak * k, ahead * TILT_DEG * k
-        if 0.0 <= dt <= settle:
-            u = dt / settle
-            # Arrive still carried by the turn, cross rest, and settle.
+        if hold <= dt <= settle + hold:
+            u = (dt - hold) / settle
+            # Swap sits on the peak. Then the face overshoots and settles.
             if u < 0.4:
-                k = 0.45 * (1.0 - u / 0.4) - 0.16 * (u / 0.4)
+                k = 1.0 - 1.40 * (u / 0.4)
             else:
-                k = -0.16 * (1.0 - (u - 0.4) / 0.6)
+                k = -0.40 * (1.0 - (u - 0.4) / 0.6)
             return ahead * peak * k, ahead * TILT_DEG * k
         return 0.0, 0.0
 
@@ -1136,15 +1220,20 @@ class Performance:
             return 0.0
         at, old, new = turn
         ahead = 1.0 if self.actor.look_x(new) > self.actor.look_x(old) else -1.0
-        hx0, _y0, hx1, _y1 = self.actor.head_box(view)
-        peak = 0.0081 * max(1.0, hx1 - hx0)
+        widths = []
+        for name in (old, new, view):
+            hx0, _y0, hx1, _y1 = self.actor.head_box(name)
+            widths.append(hx1 - hx0)
+        peak = 0.0081 * max(1.0, max(widths))
         lead = SLIDE_FRAMES / 24.0
         settle = SETTLE_FRAMES / 24.0
-        dt = t - at
-        if dt < -lead or dt > settle:
+        swap_t = _swap_time(at)
+        dt = t - swap_t
+        hold = 1.0 / 24.0
+        if dt < -lead or dt > settle + hold:
             return 0.0
-        if dt < 0.0:
-            k = look.ease((dt + lead) / lead)
+        if dt < hold:
+            k = 1.0 if dt >= 0.0 else look.ease((dt + lead) / lead)
         else:
-            k = 1.0 - look.ease(dt / settle)
+            k = 1.0 - look.ease((dt - hold) / settle)
         return ahead * peak * k

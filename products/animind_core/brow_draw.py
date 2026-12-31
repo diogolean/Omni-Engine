@@ -317,44 +317,85 @@ def _forehead_skin(rgba: np.ndarray) -> np.ndarray:
     )
 
 
-def fill_forehead(plate: Image.Image, hole: np.ndarray) -> Image.Image:
-    """Fill a stain from the forehead skin above and below, so the patch keeps the shading."""
+def clone_forehead(plate: Image.Image, hole: np.ndarray) -> Image.Image:
+    """Clone forehead skin into a hole, keeping the grain of a real patch.
+
+    Each column copies a run of forehead texels from above the hole, tiled so the
+    cloned skin keeps the same luminance and the same edges as the forehead.
+    A short patch-match pass then picks the vertical offset whose rim agrees
+    with the skin around the hole. Averaging two colours is what left the pale
+    stain; a copied patch keeps the grain.
+    """
     out = np.asarray(plate.convert("RGBA")).copy()
     hole = hole.astype(bool)
     if not hole.any():
         return Image.fromarray(out)
-    rgb = out[..., :3].astype(np.float32)
-    skin = _forehead_skin(out) & ~hole
+    source = out.copy()
+    rgb = source[..., :3]
+    lum = source[..., :3].astype(np.float32).mean(axis=2)
+    warm = source[..., 0].astype(np.int16) > source[..., 2].astype(np.int16) + 6
+    # Include wrinkle strokes. Smooth skin alone tiles into a flat, edge-less patch.
+    skin = ((source[..., 3] > 128) & warm & (lum > 95) & (lum < 215)) & ~hole
     height, width = hole.shape
-    for y, x in zip(*np.nonzero(hole)):
-        up = dn = None
-        for dy in range(1, 36):
-            if up is None and y - dy >= 0 and skin[y - dy, x]:
-                up = (int(y - dy), dy)
-            if dn is None and y + dy < height and skin[y + dy, x]:
-                dn = (int(y + dy), dy)
-            if up and dn:
-                break
-        if up and dn:
-            colour = (rgb[up[0], x] * dn[1] + rgb[dn[0], x] * up[1]) / (up[1] + dn[1])
-        elif up:
-            colour = rgb[up[0], x]
-        elif dn:
-            colour = rgb[dn[0], x]
-        else:
-            found = None
-            for dx in range(1, 24):
-                if x - dx >= 0 and skin[y, x - dx]:
-                    found = rgb[y, x - dx]
-                    break
-                if x + dx < width and skin[y, x + dx]:
-                    found = rgb[y, x + dx]
-                    break
-            if found is None:
-                continue
-            colour = found
-        out[y, x, :3] = np.clip(np.rint(colour), 0, 255)
+    filled = np.zeros(hole.shape, bool)
+    # Column clone: tile the forehead band above each hole so the grain repeats.
+    for x in range(width):
+        ys = np.flatnonzero(hole[:, x])
+        if ys.size == 0:
+            continue
+        top = int(ys[0])
+        donor = [y for y in range(max(0, top - 36), top) if skin[y, x]]
+        if len(donor) < 3:
+            donor = [y for y in range(top - 1, -1, -1) if skin[y, x]][:24]
+            donor.reverse()
+        if not donor:
+            continue
+        for index, y in enumerate(ys.tolist()):
+            out[y, x, :3] = rgb[donor[index % len(donor)], x]
+            filled[y, x] = True
+    leftover = hole & ~filled
+    if leftover.any():
+        # Nearest forehead texel, still a copy rather than a blend.
+        inv = (~skin).astype(np.uint8)
+        _dist, labels = cv2.distanceTransformWithLabels(inv, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+        sy, sx = np.nonzero(skin)
+        if sy.size:
+            lut_y = np.zeros(int(labels.max()) + 1, np.int32)
+            lut_x = np.zeros(int(labels.max()) + 1, np.int32)
+            lut_y[labels[sy, sx]] = sy
+            lut_x[labels[sy, sx]] = sx
+            ly, lx = np.nonzero(leftover)
+            out[ly, lx, :3] = rgb[lut_y[labels[ly, lx]], lut_x[labels[ly, lx]]]
+            filled[leftover] = True
+    # Patch-match: keep the vertical offset whose donor rim agrees with the forehead.
+    best_err = np.full(hole.shape, 1e9, np.float32)
+    best = out[..., :3].copy()
+    rows = np.arange(height)[:, None]
+    cols = np.arange(width)[None, :]
+    live = source[..., :3].astype(np.int16)
+    for dy in (8, 12, 16, 20, 24, 28, 32):
+        src_y = rows - dy
+        valid = hole & (src_y >= 0)
+        src_y_clip = np.clip(src_y, 0, height - 1)
+        donor_ok = skin[src_y_clip, cols]
+        above_y = np.clip(rows - 1, 0, height - 1)
+        rim = np.abs(live[src_y_clip, cols] - live[above_y, cols]).mean(axis=2)
+        score = np.where(valid & donor_ok, rim, 1e9)
+        take = score < best_err
+        best_err[take] = score[take]
+        best[take] = source[src_y_clip, cols, :3][take]
+    matched = hole & (best_err < 1e8)
+    out[..., :3] = np.where(matched[..., None], best, out[..., :3])
+    rim = hole & ~cv2.erode(hole.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    if rim.any():
+        blur = cv2.GaussianBlur(out[..., :3], (3, 3), 0)
+        out[..., :3] = np.where(rim[..., None], blur, out[..., :3])
     return Image.fromarray(out)
+
+
+def fill_forehead(plate: Image.Image, hole: np.ndarray) -> Image.Image:
+    """Fill a stain by cloning forehead skin. Kept as the stain-repair entry."""
+    return clone_forehead(plate, hole)
 
 
 def stain_mask(plate: Image.Image, boxes: list[tuple[int, int, int, int]]) -> np.ndarray:
@@ -402,17 +443,88 @@ def stain_mask(plate: Image.Image, boxes: list[tuple[int, int, int, int]]) -> np
     return keep
 
 
-def repair_stain(plate: Image.Image, boxes: list[tuple[int, int, int, int]]) -> Image.Image:
-    """Repaint an erased-brow stain so it follows the skin shading around it."""
-    stain = stain_mask(plate, boxes)
-    if int(stain.sum()) < 12:
-        return plate.convert("RGBA")
+def brow_ghost_hole(
+    plate: Image.Image,
+    boxes: list[tuple[int, int, int, int]],
+    stamps: list[tuple[Image.Image, tuple[int, int]]] | None = None,
+) -> np.ndarray:
+    """Pixels of the original brow: leftover stroke, pale erase, and the rest-brow footprint."""
     rgba = np.asarray(plate.convert("RGBA"))
-    lum = rgba[..., :3].astype(np.float32).mean(axis=2)
-    sat = cv2.cvtColor(rgba[..., :3], cv2.COLOR_RGB2HSV)[..., 1]
-    hole = cv2.dilate(stain.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
-    hole &= (rgba[..., 3] > 128) & (lum > 130) & (sat >= 40)
-    return fill_forehead(plate, hole)
+    rgb = rgba[..., :3]
+    lum = rgb.astype(np.float32).mean(axis=2)
+    sat = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[..., 1]
+    opaque = rgba[..., 3] > 128
+    hole = stain_mask(plate, boxes)
+    height, width = lum.shape
+    skin = _forehead_skin(rgba) | _skin(rgba)
+    for x0, y0, x1, y1 in boxes:
+        xa, xb = max(0, int(x0) - 10), min(width, int(x1) + 10)
+        ya, yb = max(0, int(y0) - 8), min(height, int(y1) + 8)
+        if xb - xa < 4 or yb - ya < 4:
+            continue
+        above0, above1 = max(0, ya - 18), max(0, ya - 2)
+        band = skin[above0:above1, xa:xb] if above1 > above0 else np.zeros((0, 0), bool)
+        if band.size and int(band.sum()) >= 8:
+            ref = float(np.median(lum[above0:above1, xa:xb][band]))
+        else:
+            local = skin[ya:yb, xa:xb]
+            ref = float(np.median(lum[ya:yb, xa:xb][local])) if int(local.sum()) >= 8 else 170.0
+        region = np.zeros(lum.shape, bool)
+        region[ya:yb, xa:xb] = True
+        stroke = region & opaque & (lum < ref - 8.0) & (lum > 36.0)
+        pale = region & opaque & (lum > ref + 5.0) & (sat < 70)
+        hole |= stroke | pale
+    if stamps:
+        for image, (sx, sy) in stamps:
+            alpha = np.asarray(image.getchannel("A"))
+            ys, xs = np.nonzero(alpha > 24)
+            for y, x in zip(ys.tolist(), xs.tolist()):
+                py, px = sy + y, sx + x
+                if 0 <= py < height and 0 <= px < width and opaque[py, px]:
+                    hole[py, px] = True
+    hole = cv2.dilate(hole.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    hole &= opaque
+    # Eyes and hair stay. The hole is forehead skin only.
+    hole &= lum > 90
+    return hole
+
+
+def repair_stain(
+    plate: Image.Image,
+    boxes: list[tuple[int, int, int, int]],
+    stamps: list[tuple[Image.Image, tuple[int, int]]] | None = None,
+) -> Image.Image:
+    """Paint the original brow with cloned forehead skin before the brows are animated."""
+    hole = brow_ghost_hole(plate, boxes, stamps)
+    if int(hole.sum()) < 8:
+        stain = stain_mask(plate, boxes)
+        if int(stain.sum()) < 12:
+            return plate.convert("RGBA")
+        hole = cv2.dilate(stain.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    painted = clone_forehead(plate, hole)
+    for _ in range(4):
+        leftover = stain_mask(painted, boxes)
+        if int(leftover.sum()) == 0:
+            break
+        painted = clone_forehead(
+            painted, cv2.dilate(leftover.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool),
+        )
+    leftover = stain_mask(painted, boxes)
+    if leftover.any():
+        arr = np.asarray(painted.convert("RGBA")).copy()
+        skin = (_forehead_skin(arr) | _skin(arr)) & ~leftover
+        inv = (~skin).astype(np.uint8)
+        _dist, labels = cv2.distanceTransformWithLabels(inv, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+        sy, sx = np.nonzero(skin)
+        if sy.size:
+            lut_y = np.zeros(int(labels.max()) + 1, np.int32)
+            lut_x = np.zeros(int(labels.max()) + 1, np.int32)
+            lut_y[labels[sy, sx]] = sy
+            lut_x[labels[sy, sx]] = sx
+            ly, lx = np.nonzero(leftover)
+            arr[ly, lx, :3] = arr[lut_y[labels[ly, lx]], lut_x[labels[ly, lx]], :3]
+            painted = Image.fromarray(arr)
+    return painted
 
 
 def _warm(rgb: np.ndarray) -> np.ndarray:
@@ -424,10 +536,11 @@ def _warm(rgb: np.ndarray) -> np.ndarray:
 
 
 def clean_fringe(sprite: Image.Image) -> Image.Image:
-    """Drop cutout fringe and small crumbs that sit off the solid silhouette.
+    """Erode a dark halo, defringe the hair edge, and drop isolated dark specks.
 
-    A hair strand stays attached to the head. A detached dash, and a dark
-    low-alpha bridge that only looks joined below the solid edge, go.
+    A hair strand stays attached to the head. A detached dash, a dark halo, and
+    a lone dark pixel outside the silhouette go. The solid outline stays, so a
+    view turn keeps the silhouette the outline walk already holds.
     """
     arr = np.array(sprite.convert("RGBA"))
     alpha = arr[..., 3]
@@ -439,8 +552,10 @@ def clean_fringe(sprite: Image.Image) -> Image.Image:
     count, labels, stats, _ = cv2.connectedComponentsWithStats(solid.astype(np.uint8), 8)
     main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     body = labels == main
-    halo = cv2.dilate(body.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    kernel = np.ones((3, 3), np.uint8)
+    halo = cv2.dilate(body.astype(np.uint8), kernel).astype(bool)
     drop = (alpha > 0) & (alpha < 128) & (lum < 90) & ~warm & ~halo
+    drop |= (alpha > 0) & (alpha < 160) & (lum < 42) & ~warm & ~halo
     for index in range(1, count):
         if index == main:
             continue
@@ -448,9 +563,58 @@ def clean_fringe(sprite: Image.Image) -> Image.Image:
         blob = labels == index
         if area <= 64 and float(np.median(lum[blob])) < 150 and float(warm[blob].mean()) < 0.3:
             drop |= blob
+    dark = ((alpha > 0) & (lum < 55) & ~warm).astype(np.uint8)
+    dcount, dlabels, dstats, _ = cv2.connectedComponentsWithStats(dark, 8)
+    for index in range(1, dcount):
+        blob = dlabels == index
+        if int(dstats[index, cv2.CC_STAT_AREA]) <= 3 and not bool((blob & body).any()):
+            drop |= blob
     if drop.any():
-        arr[drop, 3] = 0
+        arr[drop] = 0
+        alpha = arr[..., 3]
+        solid = alpha >= 128
+        if int(solid.sum()) >= 32:
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(solid.astype(np.uint8), 8)
+            main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            body = labels == main
+    # Defringe: the semi-transparent rim takes the interior colour, and a dark halo loses alpha.
+    eroded = cv2.erode(body.astype(np.uint8), kernel).astype(bool)
+    fringe = (alpha > 0) & ~eroded
+    if fringe.any() and eroded.any():
+        inv = (~eroded).astype(np.uint8)
+        _dist, near = cv2.distanceTransformWithLabels(inv, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+        iy, ix = np.nonzero(eroded)
+        if iy.size:
+            lut_y = np.zeros(int(near.max()) + 1, np.int32)
+            lut_x = np.zeros(int(near.max()) + 1, np.int32)
+            lut_y[near[iy, ix]] = iy
+            lut_x[near[iy, ix]] = ix
+            ry, rx = np.nonzero(fringe)
+            arr[ry, rx, :3] = arr[lut_y[near[ry, rx]], lut_x[near[ry, rx]], :3]
+            dark_halo = (alpha[ry, rx] < 160) & (arr[ry, rx, :3].astype(np.float32).mean(axis=1) < 50) & ~_warm(arr[ry, rx, :3])
+            if dark_halo.any():
+                arr[ry[dark_halo], rx[dark_halo], 3] = 0
     return Image.fromarray(arr)
+
+
+def isolated_dark_specks(frame: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """Dark pixels that sit off the silhouette, including a one-pixel speck."""
+    drawn = np.asarray(frame)
+    plate = np.asarray(background)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    if plate.ndim == 3 and plate.shape[2] == 4:
+        plate = plate[..., :3]
+    mask = np.abs(drawn.astype(np.int16) - plate.astype(np.int16)).max(axis=2) > 16
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    if count <= 1:
+        return np.zeros(mask.shape, bool)
+    main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    body = labels == main
+    halo = cv2.dilate(body.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    lum = drawn.astype(np.float32).mean(axis=2)
+    warm = _warm(drawn)
+    return mask & ~halo & (lum < 55) & ~warm
 
 
 def fringe_blobs(frame: np.ndarray, background: np.ndarray) -> list[np.ndarray]:
