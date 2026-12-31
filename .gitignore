@@ -115,6 +115,9 @@ _tmp*/
 _cp_preview/
 _review/
 
+# Imported Animindly packs. The art stays out of git.
+products/animind_core/.tmp/animind-import/
+
 # OS noise
 .DS_Store
 Thumbs.db
