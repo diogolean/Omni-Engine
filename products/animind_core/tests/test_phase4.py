@@ -100,3 +100,10 @@ def test_thirty_second_debate_keeps_arc_in_five_beats():
     assert len(plan) == 5
     assert [beat.speaker for beat in plan] == [0, 1, 0, 1, 0]
     assert {beat.act for beat in plan} >= {"abertura", "confronto", "virada", "fechamento"}
+
+
+def test_forty_second_debate_keeps_alternating_speakers():
+    plan = script.plan_for("debate", 2, duration=40, words_per_s=2.6)
+    speakers = [beat.speaker for beat in plan]
+    assert speakers == [0, 1, 0, 1, 0]
+    assert all(speakers[i] != speakers[i - 1] for i in range(1, len(speakers)))

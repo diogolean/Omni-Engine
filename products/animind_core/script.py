@@ -1103,10 +1103,11 @@ def plan_for(template: str, n_chars: int, duration: int | float | None = None,
         if extra > 0:
             plan = [*plan[:-1], *[Beat("argumento", 0, "paraphrase", 16, 0.28, 2) for _ in range(extra)], plan[-1]]
     if template == "debate" and duration is not None:
-        if float(duration) <= 35.0:
+        if float(duration) <= 45.0:
             # Keep the complete four-act arc but drop two confrontation
             # exchanges. Film cards add about six seconds, so five voiced
-            # beats land a requested 30-second debate near its target.
+            # beats land a requested 30-45 second debate near its target.
+            # A later single-beat trim would leave the same speaker twice.
             del plan[2:4]
             del plan[3:5]
         # A 60-second debate needs more than the compact nine-beat default.
@@ -1607,6 +1608,42 @@ def _swap_answering_quote(lines: list[dict[str, Any]], index: int, sheets: list[
     return True
 
 
+def _swap_quote_without_own_name(lines: list[dict[str, Any]], index: int, sheets: list[dict[str, Any]],
+                                 names: list[str], topic: str) -> bool:
+    """Replace a quote that names its own speaker. The quote text itself cannot be edited."""
+    line = lines[index]
+    speaker = int(line.get("speaker") or 0)
+    if speaker >= len(sheets):
+        return False
+    name = names[speaker] if speaker < len(names) else ""
+    previous = lines[index - 1]["text"] if index else ""
+    current_id = str((line.get("quote") or {}).get("id") or "")
+    used = {
+        str((other.get("quote") or {}).get("id") or "")
+        for other in lines
+        if other is not line and other.get("kind") == "quote" and other.get("speaker") == speaker
+    }
+    candidates = [
+        quote for quote in _eligible(sheets[speaker], QUOTE_MAX_WORDS)
+        if quote["id"] != current_id and quote["id"] not in used
+        and not mentions_speaker(quote["text"], name, first=True)
+    ]
+    if not candidates:
+        return False
+    linking = [quote for quote in candidates if not previous or link(previous, quote["text"], quote=True, names=names)]
+    pool = linking or candidates
+    best = max(pool, key=lambda quote: chain_score(quote, topic, previous))
+    old_text = str(line.get("text") or "")
+    line["kind"] = "quote"
+    line["text"] = best["text"]
+    line["quote"] = cite(best)
+    line.pop("basis", None)
+    line["maxS"] = max(float(line.get("maxS") or 0), max_seconds(words(best["text"])))
+    if previous:
+        line["replyTo"] = {"line": index - 1, "idea": link(previous, best["text"], quote=True, names=names)}
+    return bool(old_text)
+
+
 def _regenerate_lines_that_named(lines: list[dict[str, Any]], index: int, old_text: str, new_text: str, lang: str,
                                  topic: str, names: list[str], *, allow_unavailable_gemini: bool) -> None:
     """A later line that used the discarded quote has to be written again against the quote that replaced it."""
@@ -1816,6 +1853,31 @@ def _repair_unanswered(lines: list[dict[str, Any]], problems: list[str], lang: s
                 lines, index, later, lang, topic, names, sheets,
                 allow_unavailable_gemini=allow_unavailable_gemini,
             ):
+                changed = True
+            continue
+        own = re.match(r"line (\d+): addresses its own speaker", problem)
+        if own:
+            index = int(own.group(1))
+            if not 0 <= index < len(lines):
+                continue
+            speaker = int(lines[index].get("speaker") or 0)
+            name = names[speaker] if speaker < len(names) else ""
+            if lines[index].get("kind") == "quote":
+                if sheets and _swap_quote_without_own_name(lines, index, sheets, names, topic):
+                    changed = True
+                else:
+                    needs_replan = True
+                continue
+            previous = lines[index - 1]["text"] if index else ""
+            nxt = lines[index + 1]["text"] if index + 1 < len(lines) else ""
+            rewritten = _rewrite_line(
+                index,
+                "this line addresses its own speaker. Do not say that speaker's own name.",
+                lines[index]["text"], lang, topic, names, allow_unavailable_gemini=allow_unavailable_gemini,
+                max_words=16, previous=previous, following=nxt,
+            )
+            if rewritten and not mentions_speaker(rewritten, name, first=True):
+                lines[index]["text"] = rewritten
                 changed = True
             continue
         match = _UNANSWERED.match(problem)
