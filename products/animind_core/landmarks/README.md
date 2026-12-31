@@ -25,10 +25,17 @@ passed in**, each point with a confidence:
 - nose tip, mouth corners, mouth centre (or the empty mouth area under a moustache)
 - chin, face axis, head width and head height
 
-The same pixels always give the same points. MediaPipe Face Landmarker runs
-on CPU. When the mesh misses, or the plate is a profile the mesh does not
-see, a line-and-colour fallback runs, with an OpenCV Haar cascade as a
-second open detector for the crop. No paid API is called.
+The same pixels always give the same points. MediaPipe Face Landmarker and,
+when it is installed, the anime 28-point detector both run on CPU. The
+winner is the refined candidate with the higher confidence that still
+passes the face geometry: eyes above the nose, mouth between nose and chin,
+brow just above the eye and inside the face. A blank charge eye is placed
+from the sclera outline. A profile the mesh does not see uses the
+silhouette. No paid API is called.
+
+`products/animind_core/tests/fixtures/landmarks/landmark_ground_truth.json`
+holds the hand-checked points. Each point must stay under 3% of the
+annotated face width.
 
 The Tasks model is cached at `outputs/animind/_tmp/face_landmarker.task`, or at
 `MEDIAPIPE_FACE_LANDMARKER_TASK`. It is never stored in git.

@@ -16,6 +16,8 @@ arabic-reshaper>=3.0.0,<4
 openpyxl>=3.1.0
 psutil>=5.9.0
 numpy>=1.26.0
-# Headless OpenCV so the parametric render tests run in CI. skia, moviepy,
-# and mediapipe stay in requirements.txt.
+# Headless OpenCV so the parametric render tests run in CI. skia and moviepy
+# stay in requirements.txt.
 opencv-python-headless>=4.10.0
+# Face Landmarker for the animind landmark accuracy gate. CPU only.
+mediapipe>=1.0.1

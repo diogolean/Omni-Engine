@@ -106,6 +106,21 @@ def _extract_head(archive: Path, member: str, dest: Path) -> Path | None:
 
 
 def _plate_paths() -> dict[str, tuple[Path, str]]:
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "landmarks"
+    views = {
+        "newton_front": "front",
+        "newton_left": "three_quarter_left",
+        "newton_right": "three_quarter_right",
+        "newton_profile": "profile",
+        "einstein_front": "front",
+        "einstein_left": "three_quarter_left",
+        "einstein_right": "three_quarter_right",
+        "charge_front": "front",
+        "charge_left": "three_quarter_left",
+        "charge_right": "three_quarter_right",
+    }
+    if all((fixtures / f"{name}.png").is_file() for name in views):
+        return {name: (fixtures / f"{name}.png", view) for name, view in views.items()}
     root = _handoff()
     if root is None:
         return {}
@@ -171,8 +186,10 @@ def test_public_domain_photos_and_overlays():
     pytest.importorskip("cv2")
     artifacts = _artifact_dir()
     artifacts.mkdir(parents=True, exist_ok=True)
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "landmarks"
     for name, (url, view) in PHOTOS.items():
-        path = _download(url, CACHE / "photos" / f"{name}.jpg")
+        local = fixtures / f"{name}.jpg"
+        path = local if local.is_file() else _download(url, CACHE / "photos" / f"{name}.jpg")
         image = Image.open(path).convert("RGBA")
         marks = detect(image, view)
         _assert_geometry(marks, view)

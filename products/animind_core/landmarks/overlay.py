@@ -28,6 +28,10 @@ def draw_overlay(image: ImageLike, marks: FaceLandmarks) -> Image.Image:
         draw.line(list(marks.left_brow.contour), fill=(255, 220, 40), width=2)
     if marks.right_brow.contour:
         draw.line(list(marks.right_brow.contour), fill=(255, 220, 40), width=2)
+    dot(marks.left_eye.center, (40, 180, 255), 4)
+    dot(marks.right_eye.center, (40, 180, 255), 4)
+    dot(marks.left_brow.center, (255, 220, 40), 3)
+    dot(marks.right_brow.center, (255, 220, 40), 3)
     dot(marks.left_eye.pupil, (255, 40, 40), 3)
     dot(marks.right_eye.pupil, (255, 40, 40), 3)
     dot(marks.nose_tip, (255, 80, 40), 4)
