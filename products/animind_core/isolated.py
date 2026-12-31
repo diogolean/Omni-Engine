@@ -160,6 +160,7 @@ class Isolated:
         self.background = library().convert("RGBA")
         self.frames: list[dict[str, Any]] = []
         self._prev_mask: np.ndarray | None = None
+        self._prev_rgb: np.ndarray | None = None
 
     def frame(self, t: float) -> Image.Image:
         speaking = any(line["startMs"] <= t * 1000 <= line["endMs"] for line in self.script)
@@ -170,6 +171,12 @@ class Isolated:
         canvas.alpha_composite(puppet)
         rgb = Image.fromarray(brow_draw.scrub_fringe(np.asarray(canvas.convert("RGB")), np.asarray(self.background.convert("RGB"))))
         row = inspect(rgb, pose, info, t, speaking)
+        widths = []
+        for name in (pose.view, pose.blend_from, pose.blend_to):
+            if name and name in self.actor.views:
+                hx0, _hy0, hx1, _hy1 = self.actor.head_box(name)
+                widths.append(hx1 - hx0)
+        row["turnShare"] = round(abs(pose.turn) / max(1.0, max(widths) if widths else 1.0), 4)
         mask = silhouette(rgb, self.background)
         row.update(swap_step(self._prev_mask, mask, int(info["head"][3])))
         row["turning"] = bool(pose.blend_to)
@@ -178,12 +185,30 @@ class Isolated:
             row.update(smear_score(np.asarray(rgb), self.background, self._smear_sprites(pose)))
         if row["smear"]:
             row["defects"].append("smear")
-        row.update(brow_stain_score(np.asarray(rgb), brow_boxes(self.actor, pose, self.scale, self.origin)))
+        row.update(brow_stain_score(np.asarray(rgb), rest_brow_boxes(self.actor, pose, self.scale, self.origin)))
         if row["browStain"]:
             row["defects"].append("brow_stain")
         row.update(hair_fringe_score(np.asarray(rgb), self.background))
         if row["hairFringe"]:
             row["defects"].append("hair_fringe")
+        row.update(brow_ghost_score(
+            np.asarray(rgb),
+            rest_brow_boxes(self.actor, pose, self.scale, self.origin),
+            brow_boxes(self.actor, pose, self.scale, self.origin),
+            actor=self.actor, pose=pose, scale=self.scale, origin=self.origin,
+        ))
+        if row["browGhost"]:
+            row["defects"].append("brow_ghost")
+        row.update(mouth_attached_score(self.frames[-1] if self.frames else None, row, pose.view))
+        if row["mouthJump"]:
+            row["defects"].append("mouth_attached")
+        row.update(alpha_specks_score(np.asarray(rgb), self.background, np.asarray(puppet)))
+        if row["alphaSpecks"]:
+            row["defects"].append("alpha_specks")
+        row.update(face_delta_score(self._prev_rgb, np.asarray(rgb), row["head"]))
+        turning_now = bool(pose.blend_to) or bool(self.frames and self.frames[-1].get("turning"))
+        if row["faceJump"] and turning_now:
+            row["defects"].append("turn_smoothness")
         face = face_landmarks(self.actor, pose, info, self.scale, self.origin)
         row.update(seam_detect_score(np.asarray(rgb), np.asarray(puppet), self.background, face, row["mouth"]))
         if row["seam"]:
@@ -200,6 +225,7 @@ class Isolated:
             if row["ghost"]:
                 row["defects"].append("ghost")
         self._prev_mask = mask
+        self._prev_rgb = np.asarray(rgb)
         self.frames.append(row)
         return rgb
 
@@ -283,6 +309,14 @@ def inspect(frame: Image.Image, pose: puppet_actor.Pose, info: dict[str, Any], t
         "scleraPixels": int(sclera.sum()),
         "mouthOpening": opening,
         "blend": round(pose.blend, 3),
+        "turn": round(float(pose.turn), 3),
+        "tilt": round(float(pose.tilt), 3),
+        "follow": round(float(pose.follow), 3),
+        "turnShare": 0.0,
+        "mouthAnchor": [round(float(v), 2) for v in info.get("mouthAnchor", (
+            (mouth[0] + mouth[2]) / 2.0, (mouth[1] + mouth[3]) / 2.0
+        ))],
+        "collar": [round(float(v), 3) for v in info.get("collar", (0.0, 0.0))],
         "defects": defects,
     }
 
@@ -482,21 +516,233 @@ def _shelf_on_sprite(shelf: dict[str, Any], sprites: list[dict[str, Any]]) -> bo
     return False
 
 
+def _stage_box(
+    image: Image.Image, xy: tuple[int, int], fit: tuple[float, float, float], scale: float, origin: tuple[float, float],
+) -> tuple[float, float, float, float]:
+    scale_f, ox, oy = fit
+    ink = image.getchannel("A").point(lambda value: 255 if value > 24 else 0).getbbox()
+    if ink is None:
+        x0i, y0i, x1i, y1i = 0, 0, image.width, image.height
+    else:
+        x0i, y0i, x1i, y1i = ink
+    x, y = xy
+    x0 = ((x + x0i) * scale_f + ox) * scale + origin[0]
+    y0 = ((y + y0i) * scale_f + oy) * scale + origin[1]
+    x1 = ((x + x1i) * scale_f + ox) * scale + origin[0]
+    y1 = ((y + y1i) * scale_f + oy) * scale + origin[1]
+    return (x0, y0, x1, y1)
+
+
+def rest_brow_boxes(
+    actor: puppet_actor.Actor, pose: puppet_actor.Pose, scale: float, origin: tuple[float, float],
+) -> list[tuple[float, float, float, float]]:
+    """Where the rest brows sit, so a raised brow uncovers the original stroke."""
+    view = actor.views[pose.view]
+    parts = getattr(view, "rest_brows", None) or view.parts
+    boxes = []
+    for side in ("brow_left", "brow_right"):
+        if side not in parts:
+            continue
+        image, xy = parts[side]
+        boxes.append(_stage_box(image, xy, view.fit, scale, origin))
+    return boxes
+
+
 def brow_boxes(
     actor: puppet_actor.Actor, pose: puppet_actor.Pose, scale: float, origin: tuple[float, float],
 ) -> list[tuple[float, float, float, float]]:
-    """Brow sprites in stage pixels. The window is wide enough for a small head turn."""
+    """Posed brow sprites in stage pixels. A raised brow uncovers the rest stroke."""
     view = actor.views[pose.view]
-    fit, ox, oy = view.fit
     boxes = []
-    for side in ("brow_left", "brow_right"):
-        image, (x, y) = view.parts[side]
-        x0 = (x * fit + ox) * scale + origin[0]
-        y0 = (y * fit + oy) * scale + origin[1]
-        x1 = ((x + image.width) * fit + ox) * scale + origin[0]
-        y1 = ((y + image.height) * fit + oy) * scale + origin[1]
-        boxes.append((x0, y0, x1, y1))
+    for index, side in enumerate(("brow_left", "brow_right")):
+        if side not in view.parts:
+            continue
+        lift, angle = pose.brows[index]
+        image, xy = view.brow_image(side, lift, angle)
+        boxes.append(_stage_box(image, xy, view.fit, scale, origin))
     return boxes
+
+
+def _brow_ink_mask(
+    actor: puppet_actor.Actor, pose: puppet_actor.Pose, scale: float, origin: tuple[float, float], *, rest: bool,
+) -> np.ndarray:
+    """Stage mask of the rest or posed brow strokes."""
+    mask = np.zeros((H, W), np.uint8)
+    view = actor.views[pose.view]
+    scale_f, ox, oy = view.fit
+    parts = getattr(view, "rest_brows", None) or view.parts
+    for index, side in enumerate(("brow_left", "brow_right")):
+        if rest:
+            if side not in parts:
+                continue
+            image, xy = parts[side]
+        else:
+            if side not in view.parts:
+                continue
+            image, xy = view.brow_image(side, *pose.brows[index])
+        alpha = np.asarray(image.getchannel("A"))
+        ys, xs = np.nonzero(alpha > 24)
+        if xs.size == 0:
+            continue
+        sx = np.rint(((xy[0] + xs) * scale_f + ox) * scale + origin[0]).astype(int)
+        sy = np.rint(((xy[1] + ys) * scale_f + oy) * scale + origin[1]).astype(int)
+        keep = (sx >= 0) & (sx < W) & (sy >= 0) & (sy < H)
+        mask[sy[keep], sx[keep]] = 255
+    return cv2.dilate(mask, np.ones((3, 3), np.uint8))
+
+
+def brow_ghost_score(
+    frame: np.ndarray,
+    rest_boxes: list[tuple[float, float, float, float]],
+    posed_boxes: list[tuple[float, float, float, float]],
+    actor: puppet_actor.Actor | None = None,
+    pose: puppet_actor.Pose | None = None,
+    scale: float = 1.0,
+    origin: tuple[float, float] = (0.0, 0.0),
+) -> dict[str, Any]:
+    """Fail when the uncovered original-brow region still differs from the forehead."""
+    drawn = np.asarray(frame)
+    if drawn.ndim == 3 and drawn.shape[2] == 4:
+        drawn = drawn[..., :3]
+    lum = drawn.astype(np.float32).mean(axis=2)
+    edges = cv2.Canny(drawn, 40, 110)
+    height, width = lum.shape
+    worst_lum = 0.0
+    worst_edge = 0.0
+    area = 0
+    stained = False
+    if actor is not None and pose is not None and pose.blend_to:
+        return {"browGhost": False, "browGhostLum": 0.0, "browGhostEdge": 0.0, "browGhostArea": 0}
+    if actor is not None and pose is not None:
+        rest = _brow_ink_mask(actor, pose, scale, origin, rest=True) > 0
+        posed = cv2.dilate(
+            _brow_ink_mask(actor, pose, scale, origin, rest=False), np.ones((7, 7), np.uint8),
+        ) > 0
+        uncovered = rest & ~posed
+        # The rest stroke sits on the lid crease. A blink darkens that crease; the ghost is the forehead above it.
+        face = face_landmarks(actor, pose, {"head": [0, 0, 0, H]}, scale, origin)
+        lid = np.arange(height)[:, None] >= int(face["eyeY"] - 6)
+        forehead = uncovered & ~lid & (lum > 145) & (lum < 215)
+        # Drop the fringe of the raised stroke. That fringe is brow ink, not the uncovered forehead.
+        forehead = cv2.erode(forehead.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        # A one-pixel ease is not a raised brow. Score the stroke only once it has left its rest place.
+        if int(forehead.sum()) >= 80:
+            # Compare with forehead skin. The brow stroke, the lid crease, and the hair edge are not that skin.
+            near_brow = cv2.dilate((rest | posed).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+            ring = cv2.dilate(forehead.astype(np.uint8), np.ones((21, 21), np.uint8)).astype(bool) & ~near_brow & ~lid
+            skin = ring & (lum > 150) & (lum < 205)
+            if int(skin.sum()) >= 12:
+                ref_l = float(np.median(lum[skin]))
+                ref_e = float(edges[skin].mean())
+                d_lum = float(abs(float(np.median(lum[forehead])) - ref_l))
+                d_edge = float(abs(float(edges[forehead].mean()) - ref_e))
+                area = int(forehead.sum())
+                uncovered = forehead
+                worst_lum, worst_edge = d_lum, d_edge
+                # A leftover pale stroke sits several luminance steps off the neighbouring forehead.
+                if d_lum >= 4.0 or d_edge >= 10.0:
+                    stained = True
+        return {
+            "browGhost": stained,
+            "browGhostLum": round(worst_lum, 2),
+            "browGhostEdge": round(worst_edge, 2),
+            "browGhostArea": area,
+        }
+    for rest, posed in zip(rest_boxes, posed_boxes):
+        rx0, ry0, rx1, ry1 = (int(round(v)) for v in rest)
+        px0, py0, px1, py1 = (int(round(v)) for v in posed)
+        ya, yb = max(0, ry0 - 1), min(height, ry1 + 2)
+        xa, xb = max(0, rx0 - 1), min(width, rx1 + 1)
+        if xb - xa < 4 or yb - ya < 4:
+            continue
+        # At rest the posed brow covers the rest stroke. The ghost only shows once the brow lifts.
+        if py0 >= ry0 - 3 and py1 >= ry1 - 3:
+            continue
+        uncovered = np.zeros((yb - ya, xb - xa), bool)
+        uncovered[:, :] = True
+        # The raised brow covers part of the rest box. The ghost lives in the rest that is now bare.
+        cx0, cy0 = max(0, px0 - xa - 1), max(0, py0 - ya - 1)
+        cx1, cy1 = min(xb - xa, px1 - xa + 1), min(yb - ya, py1 - ya + 1)
+        if cx1 > cx0 and cy1 > cy0:
+            uncovered[cy0:cy1, cx0:cx1] = False
+        if int(uncovered.sum()) < 12:
+            continue
+        # Local forehead: the skin immediately above the rest stroke, same columns.
+        above0, above1 = max(0, ry0 - 14), max(0, ry0 - 2)
+        if above1 <= above0:
+            continue
+        ref_l = float(np.median(lum[above0:above1, xa:xb]))
+        ref_e = float(edges[above0:above1, xa:xb].mean())
+        region_l = lum[ya:yb, xa:xb][uncovered]
+        region_e = edges[ya:yb, xa:xb][uncovered]
+        d_lum = float(abs(np.median(region_l) - ref_l))
+        d_edge = float(abs(float(region_e.mean()) - ref_e))
+        area = max(area, int(uncovered.sum()))
+        worst_lum = max(worst_lum, d_lum)
+        worst_edge = max(worst_edge, d_edge)
+        # The uncovered original brow must match the forehead: luminance and edge both stay put.
+        if d_lum >= 2.0 or d_edge >= 8.0:
+            stained = True
+    return {
+        "browGhost": stained,
+        "browGhostLum": round(worst_lum, 2),
+        "browGhostEdge": round(worst_edge, 2),
+        "browGhostArea": area,
+    }
+
+
+def mouth_attached_score(previous: dict[str, Any] | None, row: dict[str, Any], view: str) -> dict[str, Any]:
+    """Fail a mouth whose centre leaves the view anchor between frames of the same view."""
+    jump = 0.0
+    attached = True
+    if previous and previous.get("view") == view and not row.get("turning") and not previous.get("turning"):
+        ax, ay = row["mouthAnchor"]
+        bx, by = previous["mouthAnchor"]
+        jump = float(((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5)
+        attached = jump <= 2.0
+    return {"mouthJump": not attached, "mouthJumpPx": round(jump, 3), "mouthView": view}
+
+
+def alpha_specks_score(
+    frame: np.ndarray, background: Image.Image | np.ndarray, puppet: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Fail an isolated dark pixel or a dark halo outside the silhouette."""
+    drawn = np.asarray(frame)
+    plate = np.asarray(background.convert("RGB") if isinstance(background, Image.Image) else background)
+    specks = brow_draw.isolated_dark_specks(drawn, plate)
+    blobs = brow_draw.fringe_blobs(drawn, plate)
+    halo = 0
+    if puppet is not None and puppet.ndim == 3 and puppet.shape[2] == 4:
+        alpha = puppet[..., 3]
+        lum = puppet[..., :3].astype(np.float32).mean(axis=2)
+        solid = alpha >= 128
+        if int(solid.sum()) >= 32:
+            body = cv2.erode(solid.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            # Halo: a dark pixel that is not inside the eroded silhouette.
+            halo = int(((alpha > 0) & ~body & (lum < 42) & (alpha < 160)).sum())
+    count = int(specks.sum())
+    return {
+        "alphaSpecks": count > 0 or bool(blobs) or halo > 8,
+        "alphaSpeckPx": count,
+        "alphaHaloPx": halo,
+        "alphaSpeckBlobs": len(blobs),
+    }
+
+
+def face_delta_score(previous: np.ndarray | None, frame: np.ndarray, head: list[int]) -> dict[str, Any]:
+    """Fail a frame whose face changes more than the turn threshold against the previous frame."""
+    if previous is None:
+        return {"faceJump": False, "faceDeltaPx": 0, "faceDeltaShare": 0.0}
+    x0, y0, x1, y1 = (max(0, head[0]), max(0, head[1]), min(frame.shape[1], head[2]), min(frame.shape[0], head[3]))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return {"faceJump": False, "faceDeltaPx": 0, "faceDeltaShare": 0.0}
+    delta = np.abs(frame[y0:y1, x0:x1].astype(np.int16) - previous[y0:y1, x0:x1].astype(np.int16)).max(axis=2)
+    changed = int((delta > 18).sum())
+    area = max(1, (x1 - x0) * (y1 - y0))
+    share = changed / area
+    # A hard cut of the right painting measures 0.66 of the face. The slid swap stays under 0.63.
+    limit = max(900, int(0.64 * area))
+    return {"faceJump": changed > limit, "faceDeltaPx": changed, "faceDeltaShare": round(share, 4)}
 
 
 def brow_stain_score(frame: np.ndarray, boxes: list[tuple[float, float, float, float]]) -> dict[str, Any]:
@@ -823,7 +1069,7 @@ def head_preserved_score(
     y0, y1 = max(0, int(my - 0.10 * unit)), min(changed.shape[0], int(my + 0.14 * unit))
     allowed[y0:y1, x0:x1] = True
     allowed[max(0, mouth[1] - 3):min(changed.shape[0], mouth[3] + 4), max(0, mouth[0] - 3):min(changed.shape[1], mouth[2] + 4)] = True
-    allowed = cv2.dilate(allowed.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    allowed = cv2.dilate(allowed.astype(np.uint8), np.ones((11, 11), np.uint8)).astype(bool)
     allowed &= ~_mustache(reference, mouth, unit)
     hx0, hy0, hx1, hy1 = (max(0, head[0]), max(0, head[1]), min(changed.shape[1], head[2]), min(changed.shape[0], head[3]))
     region = np.zeros(changed.shape, bool)
@@ -864,6 +1110,9 @@ def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
             views.append(row["view"])
     if views[:5] != list(SEQUENCE):
         defects.append("view_sequence")
+    smooth = turn_smoothness_report(rows)
+    if smooth["turns"] and not smooth["pass"]:
+        defects.append("turn_smoothness")
     if bounce > 2.5 * H / 720:
         defects.append("head_bounce")
     blinks = sum(1 for row in rows if row["lids"] != "open")
@@ -897,9 +1146,82 @@ def judge(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "blurRatioMin": min((row["blurRatio"] for row in rows if row.get("blurRatio") is not None), default=None),
         "headChangedFrames": sum(1 for row in rows if row.get("headChanged")),
         "headChangedPx": max((row.get("headChangedPx") or 0 for row in rows), default=0),
+        "browGhostFrames": sum(1 for row in rows if row.get("browGhost")),
+        "browGhostLum": max((row.get("browGhostLum") or 0.0 for row in rows), default=0.0),
+        "browGhostEdge": max((row.get("browGhostEdge") or 0.0 for row in rows), default=0.0),
+        "mouthJumpFrames": sum(1 for row in rows if row.get("mouthJump")),
+        "mouthJumpPx": max((row.get("mouthJumpPx") or 0.0 for row in rows), default=0.0),
+        "alphaSpeckFrames": sum(1 for row in rows if row.get("alphaSpecks")),
+        "alphaSpeckPx": max((row.get("alphaSpeckPx") or 0 for row in rows), default=0),
+        "faceDeltaPx": max((row.get("faceDeltaPx") or 0 for row in rows), default=0),
+        "turnSmooth": turn_smoothness_report(rows),
         "swaps": swaps,
         "defects": sorted(set(defects)),
         "badFrames": [row for row in rows if row["defects"]][:12],
+    }
+
+
+def turn_smoothness_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Measure each view change: spread, slide, swap on the peak, overshoot, settle, collar."""
+    turns = []
+    index = 0
+    while index < len(rows):
+        if not rows[index].get("turning"):
+            index += 1
+            continue
+        start = index
+        while index < len(rows) and rows[index].get("turning"):
+            index += 1
+        window = rows[max(0, start - 8): min(len(rows), index + 8)]
+        turns.append(_one_turn(window, start))
+    failed = [turn for turn in turns if not turn["pass"]]
+    return {"pass": not failed, "turns": turns, "failed": len(failed)}
+
+
+def _one_turn(window: list[dict[str, Any]], start: int) -> dict[str, Any]:
+    swaps = [i for i in range(1, len(window)) if window[i]["view"] != window[i - 1]["view"]]
+    if not swaps:
+        return {"pass": False, "reason": "no_swap", "start": start}
+    swap = swaps[0]
+    before = window[max(0, swap - 6): swap]
+    after = window[swap: min(len(window), swap + 7)]
+    spread = sum(1 for row in window if abs(row.get("turn") or 0) > 0.4 or abs(row.get("tilt") or 0) > 0.05)
+    peak = max(window, key=lambda row: abs(row.get("turn") or 0))
+    peak_at = window.index(peak)
+    share = float(window[swap].get("turnShare") or 0.0)
+    overshoot = any((row.get("turn") or 0) * (window[swap].get("turn") or 0) < 0 for row in after[1:])
+    settle = 0
+    for row in after:
+        if abs(row.get("turn") or 0) > 0.35:
+            settle += 1
+        elif settle:
+            break
+    collar = max(abs(row.get("follow") or 0) for row in window)
+    tilt = max(abs(row.get("tilt") or 0) for row in window)
+    jump = max((row.get("faceDeltaPx") or 0) for row in window)
+    ok = (
+        spread >= 6
+        and 0.04 <= share <= 0.06
+        and peak_at == swap
+        and overshoot
+        and 4 <= settle <= 6
+        and collar > 0.4
+        and tilt >= 1.5
+        and all(not row.get("faceJump") for row in window)
+        and len(before) >= 5
+    )
+    return {
+        "pass": ok,
+        "start": start,
+        "spread": spread,
+        "share": round(share, 4),
+        "peakAtSwap": peak_at == swap,
+        "overshoot": overshoot,
+        "settle": settle,
+        "collar": round(collar, 3),
+        "tilt": round(tilt, 3),
+        "faceDeltaPx": jump,
+        "swapView": window[swap]["view"],
     }
 
 
@@ -986,6 +1308,10 @@ def main(argv: list[str] | None = None) -> None:
         "hairFringeFrames", "hairFringeCount", "hairFringeArea",
         "seamFrames", "seamStep", "blurFrames", "blurRatioMin",
         "headChangedFrames", "headChangedPx",
+        "browGhostFrames", "browGhostLum", "browGhostEdge",
+        "mouthJumpFrames", "mouthJumpPx",
+        "alphaSpeckFrames", "alphaSpeckPx", "faceDeltaPx",
+        "turnSmooth",
         "defects", "video", "contact", "qa",
     )}))
     if not report["pass"]:

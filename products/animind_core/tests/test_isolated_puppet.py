@@ -474,16 +474,24 @@ def test_a_turn_slides_the_face_then_settles():
         {"speaker": 0, "text": "b", "startMs": 2700, "endMs": 4200, "view": "left", "emotion": "neutral"},
     ]
     performance = puppet_actor.Performance(actor, script, 0)
-    at, _old, _new = performance.turns[0]
-    swap = int(round(at * isolated.FPS))
-    peak = performance.pose((swap - 1) / isolated.FPS, "X")
+    at, _old, new = performance.turns[0]
+    swap = next(
+        index for index in range(int(at * isolated.FPS) - 2, int(at * isolated.FPS) + 4)
+        if performance.pose(index / isolated.FPS, "X").view == new
+        and performance.pose((index - 1) / isolated.FPS, "X").view != new
+    )
+    peak = performance.pose(swap / isolated.FPS, "X")
     hx0, _y0, hx1, _y1 = actor.head_box(peak.view)
     share = abs(peak.turn) / max(1.0, hx1 - hx0)
     assert 0.04 <= share <= 0.06, share
     earlier = abs(performance.pose((swap - 6) / isolated.FPS, "X").turn)
     assert earlier < abs(peak.turn)
+    before = abs(performance.pose((swap - 1) / isolated.FPS, "X").turn)
+    assert before <= abs(peak.turn) + 1e-6
     settled = performance.pose((swap + 6) / isolated.FPS, "X")
     assert abs(settled.turn) < 0.15 * abs(peak.turn)
+    overshoot = performance.pose((swap + 3) / isolated.FPS, "X")
+    assert overshoot.turn * peak.turn < 0
     follows = [performance.pose(index / isolated.FPS, "X").follow for index in range(swap - 7, swap + 7)]
     steps = [abs(b - a) for a, b in zip(follows, follows[1:])]
     assert max(steps) <= 4.0, steps
@@ -622,6 +630,68 @@ def test_a_changed_moustache_fails_head_preserved():
     failed = isolated.head_preserved_score(changed, bare, face, mouth, head)
     assert failed["headChanged"], failed
     assert failed["headChangedPx"] > 0
+
+
+def test_a_pale_uncovered_brow_fails_the_ghost_gate():
+    """A pale patch where a raised brow left the rest stroke fails. Matching forehead skin passes."""
+    frame = np.zeros((isolated.H, isolated.W, 3), np.uint8)
+    frame[:] = (32, 58, 46)
+    frame[360:430, 840:1060] = (196, 158, 128)
+    rest = [(860.0, 390.0, 930.0, 418.0), (970.0, 390.0, 1040.0, 418.0)]
+    posed = [(860.0, 372.0, 930.0, 400.0), (970.0, 372.0, 1040.0, 400.0)]
+    clean = isolated.brow_ghost_score(frame, rest, posed)
+    assert not clean["browGhost"], clean
+    stained = frame.copy()
+    stained[404:418, 860:930] = (214, 186, 168)
+    failed = isolated.brow_ghost_score(stained, rest, posed)
+    assert failed["browGhost"], failed
+
+
+def test_a_mouth_that_leaves_the_anchor_fails_mouth_attached():
+    """The mouth centre stays on the view anchor within two pixels."""
+    held = {"view": "left", "turning": False, "mouthAnchor": [870.0, 584.0]}
+    same = {"view": "left", "turning": False, "mouthAnchor": [870.8, 584.4]}
+    jumped = {"view": "left", "turning": False, "mouthAnchor": [870.0, 590.0]}
+    assert not isolated.mouth_attached_score(held, same, "left")["mouthJump"]
+    assert isolated.mouth_attached_score(held, jumped, "left")["mouthJump"]
+
+
+def test_an_isolated_dark_speck_fails_alpha_specks():
+    """A lone dark pixel off the silhouette fails. The clean plate passes."""
+    plate = np.zeros((isolated.H, isolated.W, 3), np.uint8)
+    plate[:] = (32, 58, 46)
+    frame = plate.copy()
+    frame[360:700, 700:1100] = (176, 176, 170)
+    puppet = np.zeros((isolated.H, isolated.W, 4), np.uint8)
+    puppet[360:700, 700:1100] = (176, 176, 170, 255)
+    clean = isolated.alpha_specks_score(frame, plate, puppet)
+    assert not clean["alphaSpecks"], clean
+    dirty = frame.copy()
+    dirty[340, 1112] = (18, 18, 16)
+    failed = isolated.alpha_specks_score(dirty, plate, puppet)
+    assert failed["alphaSpecks"], failed
+    assert failed["alphaSpeckPx"] >= 1
+
+
+def test_a_hard_view_cut_fails_turn_smoothness():
+    """A slideshow swap with no slide, tilt, or settle fails the turn gate."""
+    rows = []
+    for index in range(20):
+        turning = 6 <= index <= 12
+        view = "left" if index >= 9 else "front"
+        rows.append({
+            "view": view,
+            "turning": turning,
+            "turn": 0.0,
+            "tilt": 0.0,
+            "follow": 0.0,
+            "turnShare": 0.0,
+            "faceJump": index == 9,
+            "faceDeltaPx": 4000 if index == 9 else 20,
+        })
+    report = isolated.turn_smoothness_report(rows)
+    assert report["turns"]
+    assert not report["pass"], report
 
 
 @pytest.mark.skipif(not (PACK / "views" / "left" / "view.json").is_file(), reason="validated pack is not on this machine")
