@@ -105,7 +105,12 @@ def test_newton_passes_after_offline_repair(tmp_path):
     filed_pack = pack_mod.load(NEWTON)
     placed = pack_mod.load(tmp_path / "repaired")
     for name, view in filed_pack.views.items():
-        assert np.array_equal(view.head_canvas, placed.views[name].head_canvas)
+        after = placed.views[name]
+        if gates.seam_detect(view).passed and gates.blur_patch(view).passed:
+            assert np.array_equal(view.head_canvas, after.head_canvas)
+        else:
+            assert gates.seam_detect(after).passed
+            assert gates.blur_patch(after).passed
     assert "smug_smile" not in placed.views["profile"].expressions
     assert "stressed_grimace" not in placed.views["profile"].expressions
     named = tmp_path / "isaac_newton"
@@ -468,7 +473,9 @@ def test_after_generation_repairs_beside_the_pack(tmp_path):
     assert written.is_file()
     assert not (pack_dir / "matrix").exists()
     assert report["views"]["front"]["mouthAnchor"]["seat"]
-    assert report["views"]["three_quarter_left"]["mouthScale"] == 1.0
+    assert report["views"]["three_quarter_left"]["mouthScale"] == 1.15
+    assert report["views"]["three_quarter_right"]["mouthScale"] == 1.15
+    assert report["views"]["front"]["mouthScale"] == 1.0
     assert report["views"]["profile"]["mouthOffset"] == [0.0, 0.0]
     assert settle.generation_failures(None) == ["matrix_missing"]
     assert settle.generation_failures({"ready": False, "failedGates": ["completeness"]}) == ["matrix_completeness"]
@@ -700,3 +707,81 @@ def test_sprite_aliasing_fails_a_hard_edge_and_passes_after_resample(tmp_path):
     softened = repair.antialias_mouth(view)
     assert softened is not None
     assert gates.sprite_aliasing(softened).passed
+
+
+def test_brow_present_fails_when_a_brow_layer_is_missing(tmp_path):
+    view = _front(tmp_path)
+    assert gates.brow_present(view).passed or view.layer("brow_left") is None
+    from dataclasses import replace
+
+    bare = replace(view, layers={key: sprite for key, sprite in view.layers.items() if not key.startswith("brow")})
+    failed = gates.brow_present(bare)
+    assert not failed.passed
+    assert "brow_left" in failed.note
+
+
+def test_pupil_inside_fails_an_iris_outside_the_socket(tmp_path):
+    view = _front(tmp_path)
+    iris = view.layer("iris")
+    if iris is None:
+        pytest.skip("synthetic pack has no iris")
+    moved = repair.changed(view, layers={"iris": type(iris)(iris.image, iris.x + 80, iris.y)})
+    failed = gates.pupil_inside(moved)
+    assert not failed.passed
+    assert "socket" in failed.note
+
+
+def test_expression_files_follow_the_mouth_table_not_folder_order(tmp_path):
+    import json
+
+    from PIL import Image
+
+    pack_dir = _write_pack(tmp_path / "named", head=True, open_eye=True)
+    view_dir = pack_dir / "views" / "front"
+    colours = {}
+    for index, name in enumerate(contract.EXPRESSION_ORDER):
+        colour = (20 + index * 20, 40, 80, 255)
+        colours[name] = colour
+        Image.new("RGBA", (12, 6), colour).save(view_dir / contract.expression_file(name))
+    document = json.loads((view_dir / "view.json").read_text(encoding="utf-8"))
+    document["expressions"] = {}
+    (view_dir / "view.json").write_text(json.dumps(document), encoding="utf-8")
+    loaded = pack.load_view(view_dir, "front")
+    assert loaded is not None
+    for name, colour in colours.items():
+        assert loaded.expressions[name].image.getpixel((0, 0)) == colour
+
+
+def test_emotion_semantic_fails_a_smile_labeled_sad(tmp_path):
+    from PIL import Image, ImageDraw
+
+    from products.animind_core.matrix.pack import Sprite
+
+    view = _front(tmp_path)
+    canvas = Image.new("RGBA", (80, 40), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    # Corners above the centre: a smile, stored under the sad name.
+    draw.arc((8, 4, 72, 28), 20, 160, fill=(40, 20, 16, 255), width=3)
+    swapped = repair.changed(view, expressions={**view.expressions, "sad": Sprite(canvas, 80, 160)})
+    failed = gates.emotion_semantic(swapped)
+    assert not failed.passed
+    assert "expression:sad" in failed.marks
+    fixed = repair.match_emotions(swapped)
+    assert fixed is not None
+    assert gates.shape_fault("sad", gates.mouth_shape(fixed.expressions["sad"]), "front") == ""
+
+
+def test_seam_detect_does_not_move_the_mouth_seat(tmp_path):
+    view = _front(tmp_path)
+    before_mask = gates.mustache_mask(view).copy()
+    gates.seam_detect(view)
+    assert np.array_equal(before_mask, gates.mustache_mask(view))
+    if not NEWTON.is_dir():
+        return
+    front = pack.load(NEWTON).views["front"]
+    before = gates.face_landmarks(front)
+    gates.seam_detect(front)
+    after = gates.face_landmarks(front)
+    assert before is not None and after is not None
+    assert before["seatY"] == after["seatY"]
+    assert before["seatX"] == after["seatX"]

@@ -107,10 +107,16 @@ def _nose_chin(view: View) -> tuple[tuple[float, float], tuple[float, float]] | 
     shade = band & (light < float(np.median(light[band])) - 8)
     count, _labels, stats, centres = cv2.connectedComponentsWithStats(shade.astype(np.uint8), 8)
     nose = None
+    # A beard shadow can be larger than the nose. On a front or a three-quarter
+    # the nose stays near the eye midpoint. A profile nose sticks out, so that
+    # view keeps the plain area score.
+    reach = None if view.name == "profile" else 0.22 * unit
     for index in range(1, count):
         if stats[index][4] < 20:
             continue
         cx, cy = centres[index]
+        if reach is not None and abs(float(cx) - face.eye_mid) > reach:
+            continue
         score = float(stats[index][4]) - 2.0 * abs(float(cx) - face.eye_mid)
         if nose is None or score > nose[0]:
             nose = (score, float(cx), float(cy))
@@ -211,9 +217,22 @@ def _dark_mustache(view: View) -> np.ndarray:
     hair = np.zeros(head.shape[:2], bool)
     hair[y0:y1, x0:x1] = (head[y0:y1, x0:x1, 3] >= 250) & (light[y0:y1, x0:x1] < tone - 28)
     hair = cv2.morphologyEx(hair.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 9), np.uint8)).astype(bool)
+    width = max(face_width(view), 1.0)
+    found = _wide_dark(hair, face, unit, width)
+    if found is not None:
+        return found
+    # A beard joins the moustache, so the blob is taller than a moustache.
+    # The upper band still holds the moustache, and a bare mouth sits lower.
+    upper = hair.copy()
+    upper[int(face.eye_line + 0.64 * unit):] = False
+    found = _wide_dark(upper, face, unit, width)
+    return empty if found is None else found
+
+
+def _wide_dark(hair: np.ndarray, face, unit: float, width: float) -> np.ndarray | None:
+    """The wide dark mass that covers the eye midpoint. A thin mouth line is too short."""
     count, labels, stats, _centres = cv2.connectedComponentsWithStats(hair.astype(np.uint8), 8)
     best = None
-    width = max(face_width(view), 1.0)
     for index in range(1, count):
         if stats[index][4] < 0.012 * unit * unit:
             continue
@@ -225,7 +244,7 @@ def _dark_mustache(view: View) -> np.ndarray:
             continue
         if best is None or stats[index][4] > stats[best][4]:
             best = index
-    return empty if best is None else labels == best
+    return None if best is None else labels == best
 
 
 def mustache_edge(view: View) -> float | None:
@@ -845,6 +864,10 @@ def _mouth_zone(view: View) -> tuple[np.ndarray, tuple[int, int, int, int]] | No
     yy, xx = np.mgrid[y0:y1, x0:x1]
     zone = ((xx - mx) / half) ** 2 + ((yy - (y0 + y1) / 2) / ((y1 - y0) / 2)) ** 2 <= 1
     zone &= view.head_canvas[y0:y1, x0:x1, 3] >= 250
+    # On a three-quarter the jaw contour can enter the seated mouth zone. It is not a painted mouth.
+    if view.name in ("left", "right"):
+        interior = cv2.erode(skin_mask(view).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+        zone &= interior[y0:y1, x0:x1]
     # A moustache painted on the head is not a mouth line. The layer, when present, is the same hair.
     hair = mustache_mask(view)[y0:y1, x0:x1]
     moustache = view.layer("mustache")
@@ -1265,7 +1288,10 @@ def skin(pack: Pack) -> list[Check]:
     return checks
 
 
-PER_VIEW = (completeness, anchors, mouth_anchor, mouth_inside, mouth_halo, mouth_lip, single_mouth, mouth_open, mouth_range, erased_mouth, brows, eyes, cutout)
+PER_VIEW = (
+    completeness, anchors, mouth_anchor, mouth_inside, mouth_halo, mouth_lip, single_mouth,
+    mouth_open, mouth_range, erased_mouth, brows, eyes, cutout,
+)
 
 
 def _same_pixels(left: Sprite | None, right: Sprite | None) -> bool:
@@ -1364,6 +1390,72 @@ def _mouth_mask(view: View) -> np.ndarray:
     return mask
 
 
+def _click_mask(view: View) -> np.ndarray:
+    """Eyes and brows that the one-click cut is allowed to move. The rest of the head stays."""
+    mask = np.zeros((view.size[1], view.size[0]), bool)
+    for name in ("eye_socket", "eyes", "brow_left", "brow_right", "eyes_half", "eyes_closed"):
+        layer = view.layer(name)
+        if layer is None:
+            continue
+        drawn = layer.mask(view.size, 16)
+        mask |= cv2.dilate(drawn.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+    return mask
+
+
+def eye_symmetry(view: View) -> Check:
+    """Front eyes match in height and sit on one line. A turned view keeps both eyes."""
+    face = view.face
+    if face is None or len(face.eyes) < 2:
+        if view.name == "profile":
+            return Check("eye_symmetry", view.name, True, None, None, "profile keeps one eye")
+        return Check("eye_symmetry", view.name, False, None, None, "two eyes missing")
+    left, right = face.eyes[0], face.eyes[1]
+    left_h, right_h = max(1, left[3] - left[1]), max(1, right[3] - right[1])
+    ratio = min(left_h, right_h) / max(left_h, right_h)
+    dy = abs(((left[1] + left[3]) / 2) - ((right[1] + right[3]) / 2))
+    limit = 0.06 * face.height
+    notes = []
+    if view.name == "front" and ratio < 0.72:
+        notes.append(f"eye heights differ ({ratio:.2f})")
+    if dy > limit:
+        notes.append(f"eye line differs by {dy:.0f}px")
+    return Check("eye_symmetry", view.name, not notes, [_round(ratio), _round(dy)], _round(limit), "; ".join(notes))
+
+
+def pupil_inside(view: View) -> Check:
+    """Each iris stays inside its socket."""
+    iris, socket = view.layer("iris"), view.layer("eye_socket") or view.layer("eyes")
+    if iris is None or socket is None:
+        return Check("pupil_inside", view.name, False, None, None, "no iris or socket")
+    pupil = iris.mask(view.size)
+    opening = socket.mask(view.size)
+    if not pupil.any():
+        return Check("pupil_inside", view.name, False, 0, 0, "iris is empty")
+    outside = float((pupil & ~cv2.dilate(opening.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)).sum()) / int(pupil.sum())
+    return Check(
+        "pupil_inside", view.name, outside <= 0.08, _round(outside), 0.08,
+        "" if outside <= 0.08 else f"iris leaves the socket ({outside:.2f})",
+    )
+
+
+def brow_present(view: View) -> Check:
+    """Both brows are drawn, or the one profile brow."""
+    wanted = ("brow_right",) if view.name == "profile" else contract.BROW_LAYERS
+    missing_brows = []
+    for name in wanted:
+        layer = view.layer(name)
+        if layer is None or not layer.mask(view.size, 40).any():
+            missing_brows.append(name)
+    if view.name == "profile" and missing_brows and any(
+        view.layer(name) is not None and view.layer(name).mask(view.size, 40).any() for name in contract.BROW_LAYERS
+    ):
+        missing_brows = []
+    return Check(
+        "brow_present", view.name, not missing_brows, len(wanted) - len(missing_brows), len(wanted),
+        "" if not missing_brows else "missing " + ", ".join(missing_brows),
+    )
+
+
 def head_preserved(view: View, original: View | None) -> Check:
     """Outside a small mouth mask, the head stays the original pixels. A changed moustache fails."""
     if original is None:
@@ -1372,7 +1464,37 @@ def head_preserved(view: View, original: View | None) -> Check:
     if before.shape != after.shape:
         return Check("head_preserved", view.name, False, None, 0, "head size changed")
     changed = np.any(before != after, axis=2)
-    outside = changed & ~_mouth_mask(view)
+    allowed = _mouth_mask(view)
+    if (view.document or {}).get("clickCut"):
+        allowed |= _click_mask(view)
+    # A pasted plate is restored across the face skin. Hair stays. A blurred mouth stays in the mouth box.
+    if original.face is not None and not seam_detect(original).passed:
+        face = original.face
+        skin = skin_mask(original) | skin_mask(view)
+        allowed |= cv2.dilate(skin.astype(np.uint8), np.ones((21, 21), np.uint8)).astype(bool)
+        jaw = np.zeros(before.shape[:2], bool)
+        jaw[
+            max(0, int(face.chin - 0.08 * face.height)):min(jaw.shape[0], int(face.chin + 0.30 * face.height)),
+            max(0, int(face.eye_mid - 0.46 * face.height)):min(jaw.shape[1], int(face.eye_mid + 0.46 * face.height)),
+        ] = True
+        allowed |= jaw
+        # The jaw feather sits just under the chin, on the edge of the head.
+        allowed[
+            max(0, int(face.chin - 0.20 * face.height)):min(allowed.shape[0], int(face.chin + 0.34 * face.height)),
+            max(0, int(face.eye_mid - 1.35 * face.height)):min(allowed.shape[1], int(face.eye_mid + 1.35 * face.height)),
+        ] = True
+    # Grain and a leftover-line erase stay around the mouth, including under a moustache.
+    for source in (view, original):
+        face = None if source is None else source.face
+        if face is None or face.mouth is None:
+            continue
+        mx, my = face.mouth
+        unit = face.height
+        allowed[
+            max(0, int(my - 0.22 * unit)):min(allowed.shape[0], int(my + 0.24 * unit)),
+            max(0, int(mx - 0.32 * unit)):min(allowed.shape[1], int(mx + 0.32 * unit)),
+        ] = True
+    outside = changed & ~allowed
     count = int(outside.sum())
     return Check(
         "head_preserved", view.name, count == 0, count, 0,
@@ -1388,6 +1510,15 @@ def inpaint_artifact(view: View, original: View | None) -> Check:
     if before.shape != after.shape:
         return Check("inpaint_artifact", view.name, False, None, None, "head size changed")
     changed = np.any(before != after, axis=2)
+    # Restoring the source plate copies the drawing. Its own strokes are not an inpaint smear.
+    # Once the seams and the mouth blur are gone, only the mouth touch-up is scored.
+    if (
+        original.face is not None
+        and (not seam_detect(original).passed or not blur_patch(original).passed)
+        and seam_detect(view).passed
+        and blur_patch(view).passed
+    ):
+        changed &= _mouth_mask(view) | _mouth_mask(original)
     if int(changed.sum()) < 30:
         return Check("inpaint_artifact", view.name, True, 0, LIMITS.inpaint_stripe, "")
     def _marks(image: np.ndarray) -> tuple[float, float]:
@@ -1417,7 +1548,8 @@ def inpaint_artifact(view: View, original: View | None) -> Check:
     stripe, seam = _marks(after)
     _was_stripe, was_seam = _marks(before)
     notes = []
-    if stripe > LIMITS.inpaint_stripe:
+    # A few dozen cleaned pixels follow the lip shade. A smear covers a wider patch.
+    if stripe > LIMITS.inpaint_stripe and int(changed.sum()) >= 200:
         notes.append(f"directional stripes {stripe:.2f}")
     # A removed crease leaves the lip shade, whose own edge can sit above the
     # limit. That seam fails only when the edit did not weaken the original edge.
@@ -1495,6 +1627,248 @@ def double_mouth(view: View) -> Check:
     )
 
 
+def seam_detect(view: View) -> Check:
+    """Straight colour or luminance steps along face rows and columns.
+
+    A pasted plate, a cut brow, or a hard layer edge leaves a long step. A drawn
+    wrinkle is short and does not run straight across the face.
+    """
+    face = view.face
+    if face is None:
+        return Check("seam_detect", view.name, False, None, None, "no face")
+    head = view.head_canvas
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    # The face outline is a real edge. Only opaque interior skin can hide a pasted seam.
+    opaque = head[..., 3] >= 250
+    skin = cv2.erode((skin_mask(view) & opaque).astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    # A moustache edge and a mouth line are drawn strokes, not a pasted plate.
+    # Copy: the cached mask must stay the moustache, or the seat walks down the face.
+    ignore = mustache_mask(view).copy()
+    found = _mouth_zone(view)
+    if found is not None:
+        zone, (zx0, zy0, zx1, zy1) = found
+        ignore[zy0:zy1, zx0:zx1] |= zone
+    ignore = cv2.dilate(ignore.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    edge = mustache_edge(view)
+    unit = face.height
+    if edge is not None:
+        ignore[max(0, int(edge - 6)):min(ignore.shape[0], int(edge + 0.10 * unit))] = True
+    skin &= ~ignore
+    skin_dist = cv2.distanceTransform(skin.astype(np.uint8), cv2.DIST_L2, 5)
+    y0 = max(4, int(face.eye_line - 0.42 * unit))
+    # The chin shade is a drawn contour. A pasted cut is caught by the alpha drop below.
+    y1 = min(light.shape[0] - 4, int(face.chin - 0.10 * unit))
+    x0 = max(4, int(face.eye_mid - 0.42 * unit))
+    x1 = min(light.shape[1] - 4, int(face.eye_mid + 0.42 * unit))
+    # A vertical paste edge sits inside the face. The cheek shadow and the hair sit farther out.
+    col0 = max(x0, int(face.eye_mid - 0.32 * unit))
+    col1 = min(x1, int(face.eye_mid + 0.32 * unit))
+    span = max(16, int(LIMITS.seam_span * unit))
+    worst = 0.0
+    hits = []
+    gap = 4
+    for y in range(y0, y1):
+        step = np.abs(light[y + gap, x0:x1] - light[y - gap, x0:x1])
+        live = skin[y, x0:x1] & opaque[y - gap, x0:x1] & opaque[y + gap, x0:x1]
+        live &= _flat_sides(light, y, x0, x1, gap, axis=0)
+        flagged = live & (step >= LIMITS.seam_step)
+        run = _long_run(flagged)
+        # A shade changes on part of the row. A pasted edge steps across the live skin.
+        wide = int(live.sum()) >= span and int(flagged.sum()) >= 0.55 * int(live.sum())
+        if run >= span and wide and float(np.median(step[live])) >= LIMITS.seam_step:
+            worst = max(worst, float(np.median(step[live])))
+            hits.append(f"row {y}")
+    for x in range(col0, col1):
+        step = np.abs(light[y0:y1, x + gap] - light[y0:y1, x - gap])
+        live = skin[y0:y1, x] & opaque[y0:y1, x - gap] & opaque[y0:y1, x + gap]
+        live &= _flat_sides(light, x, y0, y1, gap, axis=1)
+        # Hair and the cheek shadow sit on the skin edge. A pasted border is inside the face.
+        live &= skin_dist[y0:y1, x] >= 0.14 * unit
+        flagged = live & (step >= LIMITS.seam_step)
+        run = _long_run(flagged)
+        wide = int(live.sum()) >= span and int(flagged.sum()) >= 0.55 * int(live.sum())
+        if run >= span and wide and float(np.median(step[live])) >= LIMITS.seam_step:
+            worst = max(worst, float(np.median(step[live])))
+            hits.append(f"col {x}")
+    # A head cut on a straight horizontal line leaves a long alpha drop across the chin.
+    # A drawn jaw curves, so its drop covers only a short run on any one row.
+    alpha = head[..., 3]
+    chin0 = max(1, int(face.chin - 0.12 * unit))
+    chin1 = min(alpha.shape[0] - 1, int(face.chin + 0.08 * unit))
+    chin_span = max(span, int(0.28 * unit))
+    for y in range(chin0, chin1):
+        drop = (alpha[y - 1, x0:x1] >= 200) & (alpha[y, x0:x1] < 40)
+        run = _long_run(drop)
+        if run >= chin_span:
+            hits.append(f"chin row {y}")
+            worst = max(worst, float(run))
+    note = "" if not hits else "straight seam on " + ", ".join(hits[:6])
+    return Check("seam_detect", view.name, not hits, _round(worst), LIMITS.seam_step, note)
+
+
+def _flat_sides(light: np.ndarray, fixed: int, a0: int, a1: int, gap: int, axis: int) -> np.ndarray:
+    """True where both sides of a step are flat skin. A nose shade is a slope, not a seam."""
+    if axis == 0:
+        before = light[fixed - gap - 2:fixed - gap, a0:a1]
+        after = light[fixed + gap:fixed + gap + 2, a0:a1]
+        if before.shape[0] < 2 or after.shape[0] < 2:
+            return np.zeros(a1 - a0, bool)
+        return (before.std(axis=0) < 8.0) & (after.std(axis=0) < 8.0)
+    before = light[a0:a1, fixed - gap - 2:fixed - gap]
+    after = light[a0:a1, fixed + gap:fixed + gap + 2]
+    if before.shape[1] < 2 or after.shape[1] < 2:
+        return np.zeros(a1 - a0, bool)
+    return (before.std(axis=1) < 8.0) & (after.std(axis=1) < 8.0)
+
+
+def _long_run(flags: np.ndarray) -> int:
+    """Longest run. A gap of up to 3 pixels still belongs to the same straight seam."""
+    best = run = gap = 0
+    for flag in flags.tolist():
+        if flag:
+            run += gap + 1
+            gap = 0
+            best = max(best, run)
+        elif run:
+            gap += 1
+            if gap > 3:
+                run = gap = 0
+        else:
+            gap = 0
+    return best
+
+
+def blur_patch(view: View) -> Check:
+    """Mouth skin stays as sharp as the cheek beside it. A blurred fill fails."""
+    face = view.face
+    if face is None or face.mouth is None:
+        return Check("blur_patch", view.name, False, None, None, "no mouth")
+    head = view.head_canvas
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    lap = cv2.Laplacian(light, cv2.CV_32F)
+    unit = face.height
+    mx, my = face.mouth
+    skin = skin_mask(view) & (head[..., 3] >= 250)
+    mouth = np.zeros(light.shape, bool)
+    mouth[max(0, int(my - 0.08 * unit)):int(my + 0.10 * unit), max(0, int(mx - 0.16 * unit)):int(mx + 0.16 * unit)] = True
+    mouth &= skin
+    cheek = np.zeros(light.shape, bool)
+    cheek[max(0, int(my - 0.06 * unit)):int(my + 0.12 * unit), max(0, int(mx - 0.38 * unit)):int(mx - 0.20 * unit)] = True
+    cheek[max(0, int(my - 0.06 * unit)):int(my + 0.12 * unit), max(0, int(mx + 0.20 * unit)):int(mx + 0.38 * unit)] = True
+    cheek &= skin
+    # Drawn cheek lines are sharper than skin. Compare the skin, not the ink.
+    lab = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0]
+    if mouth.any():
+        mouth &= lab >= float(np.median(lab[mouth])) - 16
+    if cheek.any():
+        cheek &= lab >= float(np.median(lab[cheek])) - 16
+    if int(mouth.sum()) < 30 or int(cheek.sum()) < 30:
+        return Check("blur_patch", view.name, True, None, LIMITS.blur_ratio, "mouth skin too small to score")
+    sharp_m = float(lap[mouth].var())
+    sharp_c = float(lap[cheek].var())
+    ratio = sharp_m / max(sharp_c, 1e-3)
+    return Check(
+        "blur_patch", view.name, ratio >= LIMITS.blur_ratio, _round(ratio), LIMITS.blur_ratio,
+        "" if ratio >= LIMITS.blur_ratio else f"mouth skin is blurred ({ratio:.2f} of the cheek)",
+    )
+
+
+def mouth_shape(sprite: Sprite | None) -> dict[str, float] | None:
+    """Curve, opening and teeth of one mouth sprite.
+
+    Curve is positive when the corners sit below the centre (a frown) and
+    negative when they sit above the centre (a smile). The unit is mouth widths.
+    """
+    if sprite is None or not sprite.drawn:
+        return None
+    image = np.asarray(sprite.image.convert("RGBA"))
+    ink = image[..., 3] >= 16
+    if int(ink.sum()) < 6:
+        return None
+    ys, xs = np.nonzero(ink)
+    x0, x1 = int(xs.min()), int(xs.max())
+    width = max(1, x1 - x0)
+    def centre_y(frac: float) -> float | None:
+        x = int(round(x0 + frac * width))
+        column = ink[:, max(0, x - 1):min(ink.shape[1], x + 2)]
+        found = np.nonzero(column)[0]
+        return None if found.size == 0 else float(found.mean())
+    left, mid, right = centre_y(0.08), centre_y(0.50), centre_y(0.92)
+    if left is None or mid is None or right is None:
+        return None
+    rgb = image[..., :3].astype(np.int16)
+    teeth = float((ink & (rgb.min(axis=2) > 150)).sum() / max(1, int(ink.sum())))
+    return {
+        "curve": ((left + right) / 2.0 - mid) / width,
+        "tilt": (right - left) / width,
+        "opening": (int(ys.max()) - int(ys.min()) + 1) / width,
+        "teeth": teeth,
+        "width": float(width),
+    }
+
+
+def shape_fault(name: str, shape: dict[str, float] | None, view: str = "front") -> str:
+    """Why this mouth does not match the contract table. Empty when it matches."""
+    spec = contract.MOUTH_SHAPES.get(name)
+    if spec is None:
+        return "expression is not in the mouth table"
+    if shape is None:
+        # A profile stroke can be too thin to read corners. A missing sprite still fails above.
+        return "" if view == "profile" else "mouth shape cannot be measured"
+    curve, opening, teeth = shape["curve"], shape["opening"], shape["teeth"]
+    tilt = float(shape.get("tilt") or 0.0)
+    # A profile mouth is a short side line. Corners and teeth often do not show.
+    profile = view == "profile"
+    notes = []
+    if not profile and spec.curve == "down" and curve < 0.035:
+        notes.append("corners are not below the centre")
+    elif not profile and spec.curve == "up" and curve > -0.030:
+        notes.append("corners are not above the centre")
+    elif not profile and spec.curve == "flat" and (abs(curve) > 0.045 or abs(tilt) > 0.040):
+        notes.append("line is not straight")
+    elif not profile and spec.curve == "crooked" and (abs(tilt) < 0.035 or abs(curve) > 0.080):
+        notes.append("line is not a slight tilt")
+    elif profile and spec.curve == "down" and curve < -0.060:
+        notes.append("corners are not below the centre")
+    elif profile and spec.curve == "up" and curve > 0.060:
+        notes.append("corners are not above the centre")
+    if spec.opening == "closed" and opening > 0.42 and not profile:
+        notes.append("mouth is open")
+    elif spec.opening == "open" and opening < 0.28:
+        notes.append("mouth is not open")
+    elif spec.opening == "round" and opening < 0.70:
+        notes.append("mouth is not an open O")
+    if not profile and spec.teeth == "none" and teeth > 0.06:
+        notes.append("teeth show")
+    elif not profile and spec.teeth in {"show", "clenched"} and teeth < 0.06:
+        notes.append("teeth are missing")
+    if spec.teeth == "clenched" and curve < -0.070:
+        notes.append("clenched mouth reads as a smile")
+    return "; ".join(notes)
+
+
+def emotion_semantic(view: View) -> Check:
+    """Each expression mouth matches the contract table: curve, opening and teeth."""
+    notes = []
+    marks = []
+    checked = 0
+    for name in contract.EXPRESSION_ORDER:
+        sprite = view.expressions.get(name)
+        if sprite is None or not sprite.drawn:
+            continue
+        checked += 1
+        fault = shape_fault(name, mouth_shape(sprite), view.name)
+        if fault:
+            marks.append(f"expression:{name}")
+            notes.append(f"{name}: {fault}")
+    if checked == 0:
+        return Check("emotion_semantic", view.name, False, 0, len(contract.EXPRESSION_ORDER), "no expression mouths")
+    return Check(
+        "emotion_semantic", view.name, not notes, checked, len(contract.EXPRESSION_ORDER),
+        "" if not notes else "; ".join(notes), marks,
+    )
+
+
 def sprite_aliasing(view: View) -> Check:
     """A mouth edge keeps partial alpha. A hard jump from clear to opaque fails."""
     worst = 0.0
@@ -1540,8 +1914,12 @@ def run(pack: Pack, reference: Pack | None = None, source: Pack | None = None) -
             checks.append(completeness(view))
             continue
         checks += [gate(view) for gate in PER_VIEW]
+        checks += [eye_symmetry(view), pupil_inside(view), brow_present(view)]
         checks.append(double_mouth(view))
         checks.append(sprite_aliasing(view))
+        checks.append(seam_detect(view))
+        checks.append(blur_patch(view))
+        checks.append(emotion_semantic(view))
         if source is not None and view.name in source.views:
             checks.append(head_preserved(view, source.views[view.name]))
             checks.append(inpaint_artifact(view, source.views[view.name]))

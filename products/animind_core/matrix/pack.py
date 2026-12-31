@@ -164,10 +164,40 @@ def load_view(folder: Path, name: str, *, eyes_track: bool = True) -> View | Non
 
     canvas = doc.get("canvas") or {}
     layers = group({row.get("name"): row for row in doc.get("layers") or [] if isinstance(row, dict)})
+    expressions = _expressions(folder, doc.get("expressions") or {})
     return View(
         name, (int(canvas.get("w", 1080)), int(canvas.get("h", 1920))), layers,
-        group(doc.get("visemes") or {}), group(doc.get("expressions") or {}), str(folder), eyes_track, doc,
+        group(doc.get("visemes") or {}), expressions, str(folder), eyes_track, doc,
     )
+
+
+def _expressions(folder: Path, rows: Any) -> dict[str, Sprite]:
+    """Load expression mouths by the contract name. Folder order is ignored."""
+    found: dict[str, Sprite] = {}
+    items = rows.items() if isinstance(rows, dict) else (
+        (str(row.get("name") or ""), row) for row in rows if isinstance(row, dict)
+    )
+    for raw, row in items:
+        key = str(raw or "").strip().lower()
+        canon = key if key in contract.MOUTH_SHAPES else contract.ALIASES.get(key)
+        if canon is None or not isinstance(row, dict) or not row.get("url"):
+            continue
+        relative = str(row["url"]).replace("\\", "/").split("?", 1)[0]
+        marker = f"/views/{folder.name}/"
+        relative = relative.split(marker, 1)[1] if marker in relative else relative
+        if relative.startswith("/") or ".." in relative.split("/"):
+            continue
+        image = _open(folder / relative)
+        if image is not None:
+            found[canon] = Sprite(image, int(row.get("x", 0)), int(row.get("y", 0)))
+    for name in contract.EXPRESSION_ORDER:
+        if name in found:
+            continue
+        path = folder / contract.expression_file(name)
+        image = _open(path)
+        if image is not None:
+            found[name] = Sprite(image, 0, 0)
+    return found
 
 
 def _trimmed(image: Image.Image, x: int = 0, y: int = 0) -> Sprite:

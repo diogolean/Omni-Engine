@@ -25,6 +25,17 @@ def test_script_emotions_resolve_to_the_emotion_sheet():
     assert contract.expression("tense").mouth == "stressed_grimace"
     assert contract.expression("triste").mouth == "sad"
     assert contract.expression("sad").left.inner_drop < 0
+    assert contract.MOUTH_SHAPES["sad"].curve == "down"
+    assert contract.MOUTH_SHAPES["happy"].curve == "up"
+    assert contract.MOUTH_SHAPES["smug_smile"].curve == "up"
+    assert contract.MOUTH_SHAPES["surprised"].opening == "round"
+    assert contract.MOUTH_SHAPES["angry"].teeth == "clenched"
+    assert contract.MOUTH_SHAPES["stressed_grimace"].teeth == "clenched"
+    assert contract.MOUTH_SHAPES["thoughtful"].curve == "crooked"
+    assert contract.MOUTH_SHAPES["neutral"].curve == "flat"
+    assert contract.expression_file("smile") == "expressions/smug_smile.png"
+    assert contract.expression_file("triste") == "expressions/sad.png"
+    assert contract.document()["mouthShapes"]["sad"]["curve"] == "down"
 
 
 def test_profile_is_a_required_view():

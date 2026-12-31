@@ -91,6 +91,7 @@ def _record(found: pack.Pack, checks: list[gates.Check], steps: dict[str, list[s
         "name": found.name,
         "eyesTrack": found.eyes_track,
         "ready": not failed,
+        "status": "ready" if not failed else "review_required",
         "failed": [check.to_dict() for check in failed],
         "failedGates": sorted({check.gate for check in failed}),
         "checks": [check.to_dict() for check in checks],
@@ -109,6 +110,7 @@ def settle(
     write: bool = True,
     reference: Path | None = None,
     tune: dict | None = None,
+    source: Path | None = None,
 ) -> dict[str, Any]:
     """Score ``folder``. With ``do_repair``, write the repaired pack under ``out`` and score that."""
     folder = Path(folder)
@@ -119,14 +121,14 @@ def settle(
         if _inside(target, folder):
             raise ValueError("a repair writes a new folder, not the source pack")
     found = pack.load(folder, eyes_track=eyes_track)
-    source = found if do_repair else None
+    compared = pack.load(source) if source is not None else (found if do_repair else None)
     steps: dict[str, list[str]] = {}
     if do_repair:
         found, steps = repair.repair(found, tune)
         if out is not None and write:
             for name, view in found.views.items():
                 repair.save_view(view, Path(out) / "views" / name)
-    checks = gates.run(found, None if reference is None else pack.load(reference), source)
+    checks = gates.run(found, None if reference is None else pack.load(reference), compared)
     record = _record(found, checks, steps, tune)
     problems = contract.problems(record)
     if problems:

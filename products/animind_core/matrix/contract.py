@@ -98,6 +98,43 @@ BROW_POSES: dict[str, Brow] = {
     "frown": Brow(-0.02, 13.0),
 }
 
+@dataclass(frozen=True)
+class MouthShape:
+    """Expected mouth of one expression. Curve is corners against the centre.
+
+    ``down`` means the corners sit below the centre (a frown). ``up`` means they
+    sit above the centre (a smile). ``flat`` is a straight line. ``crooked`` is a
+    slight tilt, not a smile and not a frown.
+    """
+
+    curve: str
+    opening: str
+    teeth: str
+
+
+# One table for every character. File names map through this table, never by file order.
+MOUTH_SHAPES: dict[str, MouthShape] = {
+    "neutral": MouthShape("flat", "closed", "none"),
+    "happy": MouthShape("up", "open", "show"),
+    "smug_smile": MouthShape("up", "any", "any"),
+    "ironic": MouthShape("up", "any", "any"),
+    "angry": MouthShape("any", "any", "clenched"),
+    "stressed_grimace": MouthShape("any", "any", "clenched"),
+    "sad": MouthShape("down", "closed", "none"),
+    "surprised": MouthShape("any", "round", "none"),
+    "thoughtful": MouthShape("crooked", "closed", "none"),
+}
+
+
+def expression_file(name: str) -> str:
+    """Sprite file for a contract expression. The table decides the name, not the folder order."""
+    key = str(name or "").strip().lower()
+    canon = key if key in MOUTH_SHAPES else ALIASES.get(key, "")
+    if canon not in MOUTH_SHAPES:
+        raise KeyError(name)
+    return f"expressions/{canon}.png"
+
+
 # Names the script writer and older callers use.
 ALIASES = {
     "neutro": "neutral", "alegre": "happy", "sorriso": "smug_smile", "smile": "smug_smile",
@@ -192,6 +229,12 @@ class Limits:
     inpaint_seam: float = 48.0
     # Share of a mouth contour that jumps from clear to opaque with no partial alpha.
     sprite_alias: float = 0.35
+    # Straight luminance step along a face row or column. A pasted plate edge fails above this.
+    seam_step: float = 12.0
+    # Share of the face height a straight step must cover before it counts as a seam.
+    seam_span: float = 0.18
+    # Mouth-skin sharpness over cheek sharpness. A blurred fill falls below this.
+    blur_ratio: float = 0.42
     ghost_ink: float = 0.012
     ghost_smear: float = 0.08
     brow_raise: float = 0.09
@@ -219,6 +262,7 @@ GATES = (
     "completeness", "views_complete", "anchors", "mouth_anchor", "mouth_inside", "mouth_halo", "mouth_lip", "mouth_style", "jaw_edge", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
     "brows", "eyes", "true_front", "scale", "skin", "cutout", "side_mouths", "body",
     "inpaint_artifact", "head_preserved", "double_mouth", "sprite_aliasing",
+    "seam_detect", "blur_patch", "emotion_semantic",
 )
 
 
@@ -246,6 +290,7 @@ def document() -> dict[str, Any]:
         "columns": columns(),
         "expressions": {name: {**asdict(recipe), "lids": recipe.lids} for name, recipe in EXPRESSIONS.items()},
         "expressionOrder": list(EXPRESSION_ORDER),
+        "mouthShapes": {name: asdict(shape) for name, shape in MOUTH_SHAPES.items()},
         "aliases": dict(ALIASES),
         "limits": asdict(LIMITS),
         "gates": list(GATES),

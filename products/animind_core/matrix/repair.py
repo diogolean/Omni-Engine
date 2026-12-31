@@ -31,6 +31,12 @@ def changed(view: View, *, layers: dict[str, Sprite] | None = None, visemes: dic
 def _head(view: View, canvas: np.ndarray) -> Sprite:
     old = view.layer("head")
     box = (old.x, old.y, old.x + old.image.width, old.y + old.image.height)
+    drawn = np.nonzero(canvas[..., 3] >= 8)
+    if drawn[0].size:
+        box = (
+            min(box[0], int(drawn[1].min())), min(box[1], int(drawn[0].min())),
+            max(box[2], int(drawn[1].max()) + 1), max(box[3], int(drawn[0].max()) + 1),
+        )
     x0, y0, x1, y1 = max(0, box[0]), max(0, box[1]), min(view.size[0], box[2]), min(view.size[1], box[3])
     return Sprite(Image.fromarray(canvas[y0:y1, x0:x1].copy(), "RGBA"), x0, y0)
 
@@ -153,7 +159,9 @@ def checked_scale(scale: float) -> float:
 def tune_of(tune: dict | None, view: str) -> tuple[float, tuple[float, float]]:
     """``mouth_scale`` and ``mouth_offset`` for one pack view. Offset is a percent of face width."""
     row = (tune or {}).get(view) or (tune or {}).get(contract.web_view(view)) or {}
-    scale = checked_scale(row.get("scale", 1.0))
+    # Three-quarter mouths read small at the front scale. 1.15 is the machine default.
+    fallback = 1.15 if view in ("left", "right") else 1.0
+    scale = checked_scale(row.get("scale", fallback))
     offset = row.get("offset", (0.0, 0.0))
     return scale, (float(offset[0]), float(offset[1]))
 
@@ -434,6 +442,197 @@ def clean_mouth(view: View) -> View | None:
     if hole.sum() < 20:
         return None
     return changed(view, layers={"head": _head(view, fill_skin(view.head_canvas, hole))})
+
+
+def _plate_file(view: View, mirror: bool = False) -> Path | None:
+    """The whole source plate for this view, when the pack still has it."""
+    folder = Path(view.source)
+    roots = [folder, folder.parent, folder.parent.parent]
+    names = ("source_original.png", "_plate.png")
+    for root in roots:
+        for name in names:
+            path = root / name
+            if path.is_file():
+                return path
+    if mirror:
+        return None
+    return None
+
+
+def _align_plate(head: np.ndarray, plate: np.ndarray, face) -> tuple[np.ndarray, float] | None:
+    """Scale and place the plate so its nose sits on the head. Returns the canvas and the score."""
+    tmpl_y0 = int(face.eye_line + 0.08 * face.height)
+    tmpl_y1 = int(face.eye_line + 0.42 * face.height)
+    tmpl_x0 = int(face.eye_mid - 0.18 * face.height)
+    tmpl_x1 = int(face.eye_mid + 0.18 * face.height)
+    tmpl_y0, tmpl_x0 = max(0, tmpl_y0), max(0, tmpl_x0)
+    tmpl = head[tmpl_y0:tmpl_y1, tmpl_x0:tmpl_x1, :3]
+    if tmpl.size == 0 or min(tmpl.shape[:2]) < 12:
+        return None
+    best = None
+    for scale in np.linspace(0.74, 1.20, 24):
+        width = int(round(plate.shape[1] * scale))
+        height = int(round(plate.shape[0] * scale))
+        if width < tmpl.shape[1] or height < tmpl.shape[0]:
+            continue
+        scaled = cv2.resize(plate, (width, height), interpolation=cv2.INTER_AREA)
+        score = cv2.matchTemplate(scaled, tmpl, cv2.TM_CCOEFF_NORMED)
+        _, value, _, loc = cv2.minMaxLoc(score)
+        if best is None or value > best[0]:
+            best = (float(value), float(scale), int(loc[0]), int(loc[1]))
+    if best is None or best[0] < 0.90:
+        return None
+    _, scale, _, _ = best
+    fine = None
+    for scale in np.linspace(scale - 0.02, scale + 0.02, 17):
+        width = int(round(plate.shape[1] * scale))
+        height = int(round(plate.shape[0] * scale))
+        scaled = cv2.resize(plate, (width, height), interpolation=cv2.INTER_AREA)
+        if scaled.shape[0] < tmpl.shape[0] or scaled.shape[1] < tmpl.shape[1]:
+            continue
+        score = cv2.matchTemplate(scaled, tmpl, cv2.TM_CCOEFF_NORMED)
+        _, value, _, loc = cv2.minMaxLoc(score)
+        if fine is None or value > fine[0]:
+            fine = (float(value), float(scale), int(loc[0]), int(loc[1]), width, height)
+    if fine is None or fine[0] < 0.90:
+        return None
+    value, scale, lx, ly, width, height = fine
+    ox, oy = tmpl_x0 - lx, tmpl_y0 - ly
+    scaled = cv2.resize(plate, (width, height), interpolation=cv2.INTER_LANCZOS4)
+    canvas = np.zeros((*head.shape[:2], 3), np.uint8)
+    y0, x0 = max(0, oy), max(0, ox)
+    y1, x1 = min(head.shape[0], oy + height), min(head.shape[1], ox + width)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    canvas[y0:y1, x0:x1] = scaled[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
+    return canvas, value
+
+
+def _plate_character(plate: np.ndarray) -> np.ndarray:
+    """Pixels of the placed plate that belong to the drawing, including dark ink."""
+    covered = plate.astype(np.int16).sum(2) > 0
+    dark = plate.astype(np.int16).sum(2) <= 28
+    walk = (dark | ~covered).astype(np.uint8)
+    _count, labels = cv2.connectedComponents(walk, 4)
+    border = set(labels[0, :]) | set(labels[-1, :]) | set(labels[:, 0]) | set(labels[:, -1])
+    background = np.isin(labels, list(border))
+    return covered & ~background
+
+
+def restore_plate(view: View) -> View | None:
+    """Replace a seamed or blurred face with the aligned source plate.
+
+    The head cut and the brow patch are collage edges. The plate is one drawing,
+    so the face comes back without those straight borders.
+    """
+    face = view.face
+    if face is None:
+        return None
+    # A blurred mouth is regrained in place. Pasting the plate on a view that
+    # already has no seam cuts a new jaw edge on the three-quarter.
+    if gates.seam_detect(view).passed:
+        return None
+    path = _plate_file(view)
+    if path is None:
+        return None
+    plate = np.asarray(Image.open(path).convert("RGB"))
+    head = view.head_canvas
+    candidates = [plate]
+    if view.name == "right":
+        candidates.append(plate[:, ::-1].copy())
+    best = None
+    for candidate in candidates:
+        aligned = _align_plate(head, candidate, face)
+        if aligned is None:
+            continue
+        if best is None or aligned[1] > best[1]:
+            best = aligned
+    if best is None:
+        return None
+    canvas_rgb, _score = best
+    character = _plate_character(canvas_rgb)
+    out = head.copy()
+    # Hair stays the original pixels. The seam is on the face skin and the jaw.
+    skin = cv2.dilate(gates.skin_mask(view).astype(np.uint8), np.ones((11, 11), np.uint8)).astype(bool)
+    inside = (head[..., 3] >= 8) & character & skin
+    out[..., :3][inside] = canvas_rgb[inside]
+    # The old head stopped on a straight chin cut. The plate keeps the jaw curve.
+    rgb = canvas_rgb.astype(np.int16)
+    collar = (rgb.min(2) > 170) & ((rgb.max(2) - rgb.min(2)) < 40)
+    y0 = max(0, int(face.chin - 0.08 * face.height))
+    y1 = min(head.shape[0], int(face.chin + 0.28 * face.height))
+    x0 = max(0, int(face.eye_mid - 0.42 * face.height))
+    x1 = min(head.shape[1], int(face.eye_mid + 0.42 * face.height))
+    jaw = np.zeros(head.shape[:2], bool)
+    jaw[y0:y1, x0:x1] = character[y0:y1, x0:x1] & ~collar[y0:y1, x0:x1]
+    # Keep the jaw under the face, not a new block of neck.
+    jaw[: int(face.chin - 0.02 * face.height)] = False
+    # Stop at the first collar row so the jaw keeps the plate curve.
+    for y in range(y0, y1):
+        if int(collar[y, x0:x1].sum()) > 0.45 * (x1 - x0):
+            jaw[y:] = False
+            break
+    out[..., :3][jaw] = canvas_rgb[jaw]
+    out[..., 3][jaw] = np.maximum(out[..., 3][jaw], 255)
+    # Soften the jaw edge. Straight alpha, feathered, so the collar does not show a cut.
+    alpha = out[..., 3].astype(np.float32)
+    soft = cv2.GaussianBlur(alpha, (0, 0), 0.8)
+    lower = np.zeros(alpha.shape, bool)
+    lower[max(0, int(face.chin - 0.10 * face.height)):] = True
+    edge = lower & (alpha >= 40) & ~cv2.erode((alpha >= 40).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    out[..., 3][edge] = np.clip(soft[edge], 0, 255).astype(np.uint8)
+    out = grain_mouth(view, out)
+    return changed(view, layers={"head": _head(view, out)})
+
+
+def grain_mouth(view: View, image: np.ndarray) -> np.ndarray:
+    """Put cheek grain back on the mouth skin. The mouth keeps its own shading."""
+    face = view.face
+    if face is None or face.mouth is None:
+        return image
+    if gates.blur_patch(changed(view, layers={"head": _head(view, image)})).passed:
+        return image
+    unit = face.height
+    mx, my = face.mouth
+    skin = (image[..., 3] >= 250) & gates.skin_mask(changed(view, layers={"head": _head(view, image)}))
+    mouth = np.zeros(image.shape[:2], bool)
+    mouth[max(0, int(my - 0.09 * unit)):int(my + 0.11 * unit), max(0, int(mx - 0.17 * unit)):int(mx + 0.17 * unit)] = True
+    mouth &= skin
+    light = cv2.cvtColor(image[..., :3], cv2.COLOR_RGB2LAB)[..., 0]
+    if mouth.any():
+        mouth &= light >= float(np.median(light[mouth])) - 16
+    cheek = np.zeros(image.shape[:2], bool)
+    cheek[max(0, int(my - 0.08 * unit)):int(my + 0.12 * unit), max(0, int(mx - 0.40 * unit)):int(mx - 0.20 * unit)] = True
+    cheek[max(0, int(my - 0.08 * unit)):int(my + 0.12 * unit), max(0, int(mx + 0.20 * unit)):int(mx + 0.40 * unit)] = True
+    cheek &= skin
+    if cheek.any():
+        cheek &= light >= float(np.median(light[cheek])) - 16
+    if int(mouth.sum()) < 20 or int(cheek.sum()) < 20:
+        return image
+    rgb = image[..., :3].astype(np.float32)
+    detail = rgb - cv2.GaussianBlur(rgb, (0, 0), 1.2)
+    # A cheek line is a large residual. The mouth gets the skin grain, not the line.
+    limit = float(np.percentile(np.abs(detail[cheek]).mean(axis=1), 92))
+    cheek &= np.abs(detail).mean(axis=2) <= max(limit, 1.0)
+    if int(cheek.sum()) < 20:
+        return image
+    mouth_ys, mouth_xs = np.nonzero(mouth)
+    cheek_ys, cheek_xs = np.nonzero(cheek)
+    pick = (np.arange(len(mouth_ys)) * 17) % len(cheek_ys)
+    grain = detail[cheek_ys[pick], cheek_xs[pick]]
+    grain -= grain.mean(axis=0)
+    feather = cv2.GaussianBlur(mouth.astype(np.float32), (0, 0), 3.2)[..., None]
+    best = image
+    for gain in (0.7, 0.9, 1.1, 1.3, 1.6, 1.9, 2.3, 2.8):
+        mixed = rgb.copy()
+        mixed[mouth_ys, mouth_xs] = rgb[mouth_ys, mouth_xs] + gain * grain
+        painted = rgb * (1.0 - feather) + mixed * feather
+        trial = image.copy()
+        trial[..., :3] = np.clip(painted, 0, 255).astype(np.uint8)
+        best = trial
+        if gates.blur_patch(changed(view, layers={"head": _head(view, trial)})).passed:
+            return trial
+    return best
 
 
 def fill_skin(image: np.ndarray, hole: np.ndarray) -> np.ndarray:
@@ -838,8 +1037,8 @@ def fit_mouth(view: View) -> View | None:
         if sprite.box[3] - sprite.box[1] <= 3:
             return sprite
         centre = ((sprite.box[0] + sprite.box[2]) / 2, (sprite.box[1] + sprite.box[3]) / 2)
-        best = sprite
-        for step in range(19, 9, -1):
+        # A shrink past three quarters stops reading as the drawn mouth.
+        for step in range(19, 14, -1):
             scale = step / 20
             small = _scaled(sprite, scale, scale)
             placed = Sprite(small.image, round(centre[0] - small.image.width / 2), round(centre[1] - small.image.height / 2))
@@ -850,10 +1049,9 @@ def fit_mouth(view: View) -> View | None:
                     placed.x + round(centre[0] - (placed.box[0] + placed.box[2]) / 2),
                     placed.y + round(centre[1] - (placed.box[1] + placed.box[3]) / 2),
                 )
-            best = placed
             if inside(placed):
                 return placed
-        return best
+        return sprite
 
     visemes = {name: fitted(sprite) for name, sprite in view.visemes.items()}
     expressions = {name: fitted(sprite) for name, sprite in view.expressions.items()}
@@ -1122,14 +1320,245 @@ def repair_view(view: View, rounds: int = 3) -> tuple[View, list[str]]:
     return view, done
 
 
+def _shift_columns(sprite: Sprite, line: np.ndarray, fill: np.ndarray, x0: int) -> Sprite:
+    """Move each ink column onto ``line``. The stroke is resampled, so the edge stays smooth."""
+    image = np.asarray(sprite.image.convert("RGBA"))
+    height, width = image.shape[:2]
+    map_x = np.tile(np.arange(width, dtype=np.float32), (height, 1))
+    map_y = np.tile(np.arange(height, dtype=np.float32)[:, None], (1, width))
+    for index, x in enumerate(range(x0, min(width, x0 + len(line)))):
+        # A positive shift moves the stroke down. The sample comes from above that row.
+        map_y[:, x] = np.arange(height, dtype=np.float32) - float(line[index] - fill[index])
+    warped = cv2.remap(image, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    return Sprite(Image.fromarray(warped, "RGBA"), sprite.x, sprite.y)
+
+
+def _column_centres(sprite: Sprite) -> tuple[np.ndarray, int] | None:
+    image = np.asarray(sprite.image.convert("RGBA"))
+    ink = image[..., 3] >= 16
+    ys, xs = np.nonzero(ink)
+    if xs.size == 0:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max())
+    centres = []
+    for x in range(x0, x1 + 1):
+        column = np.nonzero(ink[:, x])[0]
+        centres.append(float(column.mean()) if column.size else np.nan)
+    centres = np.asarray(centres, np.float32)
+    known = np.isfinite(centres)
+    if int(known.sum()) < 4:
+        return None
+    fill = np.interp(np.arange(len(centres)), np.flatnonzero(known), centres[known])
+    return fill, x0
+
+
+def _straight_line(sprite: Sprite) -> Sprite:
+    """Level the stroke onto one row. The original ink stays; the line does not become a bar."""
+    found = _column_centres(sprite)
+    if found is None:
+        return sprite
+    fill, x0 = found
+    line = np.full(len(fill), float(np.median(fill)), np.float32)
+    return _shift_columns(sprite, line, fill, x0)
+
+
+def _tilt_line(sprite: Sprite, amount: float = 0.055) -> Sprite:
+    """Tip the stroke so one end sits above the other. A smile is not a tilt."""
+    found = _column_centres(sprite)
+    if found is None:
+        return sprite
+    fill, x0 = found
+    mid = float(np.median(fill))
+    # Image y grows downward. The screen-right end sits lower, a slight crooked line.
+    line = mid + np.linspace(-0.5, 0.5, len(fill)) * amount * max(1, len(fill) - 1)
+    return _shift_columns(sprite, line, fill, x0)
+
+
+def _shift_curve(sprite: Sprite, target: float) -> Sprite:
+    """Move each column so the mouth curve lands on ``target``. The stroke stays."""
+    shape = gates.mouth_shape(sprite)
+    if shape is None or sprite.box is None:
+        return sprite
+    image = np.asarray(sprite.image.convert("RGBA"))
+    ink = image[..., 3] >= 16
+    ys, xs = np.nonzero(ink)
+    if xs.size == 0:
+        return sprite
+    x0, x1 = int(xs.min()), int(xs.max())
+    width = max(1, x1 - x0)
+    centres = []
+    for x in range(x0, x1 + 1):
+        column = np.nonzero(ink[:, x])[0]
+        centres.append(float(column.mean()) if column.size else np.nan)
+    centres = np.asarray(centres, np.float32)
+    known = np.isfinite(centres)
+    if int(known.sum()) < 4:
+        return sprite
+    fill = np.interp(np.arange(len(centres)), np.flatnonzero(known), centres[known])
+    mid = float(fill[len(fill) // 2])
+    # Curve is (corner - centre) / width. Ends sit target widths away from the middle.
+    ends = mid + target * width
+    line = mid + (ends - mid) * np.abs(np.linspace(-1.0, 1.0, len(fill)))
+    return _shift_columns(sprite, line, fill, x0)
+
+
+def _emotion_assignment(names: list[str], measured: dict, view: str) -> dict[str, str]:
+    """Match each expression to a mouth that fits the table. A mouth that already fits stays."""
+    assigned: dict[str, str] = {}
+    used: set[str] = set()
+    for name in names:
+        if not gates.shape_fault(name, measured[name], view):
+            assigned[name] = name
+            used.add(name)
+    open_names = [name for name in names if name not in assigned]
+    open_sources = [source for source in names if source not in used]
+    owner: dict[str, str] = {}
+
+    def place(name: str, seen: set[str]) -> bool:
+        for source in open_sources:
+            if source in seen or gates.shape_fault(name, measured[source], view):
+                continue
+            seen.add(source)
+            held = owner.get(source)
+            if held is None or place(held, seen):
+                owner[source] = name
+                return True
+        return False
+
+    for name in open_names:
+        place(name, set())
+    for source, name in owner.items():
+        assigned[name] = source
+        used.add(source)
+    leftover_names = [name for name in names if name not in assigned]
+    leftover_sources = [source for source in names if source not in used]
+    for name, source in zip(leftover_names, leftover_sources):
+        assigned[name] = source
+    return assigned
+
+
+def match_emotions(view: View) -> View | None:
+    """Give each expression the mouth whose shape matches the contract table."""
+    names = [name for name in contract.EXPRESSION_ORDER if name in view.expressions and view.expressions[name].drawn]
+    if not names:
+        return None
+    measured = {name: gates.mouth_shape(view.expressions[name]) for name in names}
+    assigned = _emotion_assignment(names, measured, view.name)
+    expressions = dict(view.expressions)
+    notes = []
+    for name, source in assigned.items():
+        if source != name:
+            expressions[name] = view.expressions[source]
+            notes.append(f"{name} took the {source} mouth")
+    # A frown with no donor is the smile turned over. A straight rest is the same line, flattened.
+    for name in names:
+        sprite = expressions[name]
+        fault = gates.shape_fault(name, gates.mouth_shape(sprite), view.name)
+        if not fault:
+            continue
+        spec = contract.MOUTH_SHAPES[name]
+        if spec.curve == "down":
+            flipped = _scaled(sprite, 1.0, 1.0, 0.0, True)
+            if not gates.shape_fault(name, gates.mouth_shape(flipped), view.name):
+                expressions[name] = flipped
+                notes.append(f"{name} turned over so the corners drop")
+                continue
+            bent = _shift_curve(sprite, 0.06)
+            if not gates.shape_fault(name, gates.mouth_shape(bent), view.name):
+                expressions[name] = bent
+                notes.append(f"{name} bent so the corners drop")
+                continue
+        if spec.curve == "up":
+            bent = _shift_curve(sprite, -0.06)
+            if not gates.shape_fault(name, gates.mouth_shape(bent), view.name):
+                expressions[name] = bent
+                notes.append(f"{name} bent so the corners rise")
+                continue
+        if spec.curve == "flat":
+            flat = _straight_line(sprite)
+            if not gates.shape_fault(name, gates.mouth_shape(flat), view.name):
+                expressions[name] = flat
+                notes.append(f"{name} straightened")
+                continue
+        if spec.curve == "crooked":
+            tilted = _tilt_line(sprite)
+            if not gates.shape_fault(name, gates.mouth_shape(tilted), view.name):
+                expressions[name] = tilted
+                notes.append(f"{name} eased to a slight tilt")
+    if not notes:
+        return None
+    document = copy.deepcopy(view.document)
+    document["emotionFixes"] = notes
+    return changed(view, expressions=expressions, document=document)
+
+
+def correct_emotions(view: View) -> View | None:
+    """Bend a mouth that no longer matches its label. Do not swap labels again."""
+    expressions = dict(view.expressions)
+    notes = []
+    for name in contract.EXPRESSION_ORDER:
+        sprite = expressions.get(name)
+        if sprite is None or not sprite.drawn:
+            continue
+        if not gates.shape_fault(name, gates.mouth_shape(sprite), view.name):
+            continue
+        spec = contract.MOUTH_SHAPES[name]
+        fixed = None
+        note = ""
+        if spec.curve == "down":
+            flipped = _scaled(sprite, 1.0, 1.0, 0.0, True)
+            if not gates.shape_fault(name, gates.mouth_shape(flipped), view.name):
+                fixed, note = flipped, f"{name} turned over so the corners drop"
+            else:
+                bent = _shift_curve(sprite, 0.06)
+                if not gates.shape_fault(name, gates.mouth_shape(bent), view.name):
+                    fixed, note = bent, f"{name} bent so the corners drop"
+        elif spec.curve == "up":
+            bent = _shift_curve(sprite, -0.06)
+            if not gates.shape_fault(name, gates.mouth_shape(bent), view.name):
+                fixed, note = bent, f"{name} bent so the corners rise"
+        elif spec.curve == "flat":
+            flat = _straight_line(sprite)
+            if not gates.shape_fault(name, gates.mouth_shape(flat), view.name):
+                fixed, note = flat, f"{name} straightened"
+        elif spec.curve == "crooked":
+            tilted = _tilt_line(sprite)
+            if not gates.shape_fault(name, gates.mouth_shape(tilted), view.name):
+                fixed, note = tilted, f"{name} eased to a slight tilt"
+        if fixed is not None:
+            expressions[name] = fixed
+            notes.append(note)
+    if not notes:
+        return None
+    document = copy.deepcopy(view.document)
+    document["emotionFixes"] = list(document.get("emotionFixes") or []) + notes
+    return changed(view, expressions=expressions, document=document)
+
+
 def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[str]]]:
     """Every free fix, then the fixes that compare views. The source pack is not touched."""
     done: dict[str, list[str]] = {}
     views: dict[str, View] = {}
     for name, view in pack.views.items():
+        restored = restore_plate(view)
+        if restored is not None:
+            view = restored
+            done.setdefault(name, []).append("restore_plate")
+        # Match the filed drawings before a turn or a seat changes the curve.
+        matched = match_emotions(view)
+        if matched is not None:
+            view = matched
+            done.setdefault(name, []).extend(matched.document.get("emotionFixes") or ["match_emotions"])
         views[name], steps = repair_view(view)
         if steps:
-            done[name] = steps
+            done.setdefault(name, []).extend(steps)
+        corrected = correct_emotions(views[name])
+        if corrected is not None:
+            views[name] = corrected
+            done.setdefault(name, []).extend(
+                [note for note in (corrected.document.get("emotionFixes") or []) if note not in done.get(name, [])]
+                or ["correct_emotions"]
+            )
     for name, twin in (("right", "left"), ("left", "right")):
         if name not in views and twin in views:
             views[name] = mirror(views[twin], name)
@@ -1150,8 +1579,28 @@ def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[s
             done.setdefault(name, []).append("place_mouth")
         hidden = hide_original_mouth(view)
         if hidden is not None:
-            views[name] = hidden
+            views[name] = view = hidden
             done.setdefault(name, []).append("hide_original_mouth")
+        seated = seat_mouth(view, offset)
+        if seated is not None:
+            views[name] = view = seated
+            done.setdefault(name, []).append("seat_mouth")
+        slid = inside_face(view)
+        if slid is not None:
+            views[name] = view = slid
+            done.setdefault(name, []).append("inside_face")
+        if view.face is not None and not gates.blur_patch(view).passed:
+            grained = grain_mouth(view, view.head_canvas.copy())
+            if not np.array_equal(grained, view.head_canvas):
+                views[name] = view = changed(view, layers={"head": _head(view, grained)})
+                done.setdefault(name, []).append("grain_mouth")
+        corrected = correct_emotions(view)
+        if corrected is not None:
+            views[name] = corrected
+            done.setdefault(name, []).extend(
+                [note for note in (corrected.document.get("emotionFixes") or []) if note not in done.get(name, [])]
+                or ["correct_emotions"]
+            )
     return Pack(pack.folder, pack.name, pack.eyes_track, views, pack.layout), done
 
 
