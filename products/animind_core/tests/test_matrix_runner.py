@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from products.animind_core.matrix import contract, settle
+from products.animind_core.matrix import contract, gates, pack, repair, settle
 
 
 def handoff_dir() -> Path:
@@ -646,3 +646,57 @@ def test_missing_open_eye_fails_the_eyes_gate(tmp_path):
     assert not record["ready"]
     assert "eyes" in record["failedGates"]
     assert any("no white, iris or socket" in item["note"] for item in record["failed"])
+
+
+def _front(tmp_path):
+    pack_dir = _write_pack(tmp_path / "gates", head=True, open_eye=True)
+    return pack.load(pack_dir).views["front"]
+
+
+def test_head_preserved_fails_a_change_outside_the_mouth(tmp_path):
+    view = _front(tmp_path)
+    head = view.head_canvas.copy()
+    head[50, 120] = (10, 10, 10, 255)
+    changed = repair.changed(view, layers={"head": repair._head(view, head)})
+    assert gates.head_preserved(view, view).passed
+    failed = gates.head_preserved(changed, view)
+    assert not failed.passed
+    assert failed.value >= 1
+
+
+def test_inpaint_artifact_fails_stripes_and_passes_an_untouched_head(tmp_path):
+    view = _front(tmp_path)
+    assert gates.inpaint_artifact(view, view).passed
+    head = view.head_canvas.copy()
+    face = view.face
+    mx, my = int(face.mouth[0]), int(face.mouth[1])
+    for x in range(mx - 24, mx + 24, 3):
+        head[my - 8:my + 10, x] = (40, 30, 28, 255)
+    striped = repair.changed(view, layers={"head": repair._head(view, head)})
+    failed = gates.inpaint_artifact(striped, view)
+    assert not failed.passed
+    assert "stripes" in failed.note or "seam" in failed.note
+
+
+def test_double_mouth_fails_a_second_painted_line(tmp_path):
+    view = _front(tmp_path)
+    assert gates.double_mouth(view).passed
+    head = view.head_canvas.copy()
+    face = view.face
+    mx, my = int(face.mouth[0]), int(face.mouth[1])
+    head[my - 6:my - 3, mx - 16:mx + 16] = (30, 18, 16, 255)
+    head[my + 8:my + 11, mx - 16:mx + 16] = (30, 18, 16, 255)
+    lined = repair.changed(view, layers={"head": repair._head(view, head)})
+    failed = gates.double_mouth(lined)
+    assert not failed.passed
+    assert failed.value >= 2
+
+
+def test_sprite_aliasing_fails_a_hard_edge_and_passes_after_resample(tmp_path):
+    view = _front(tmp_path)
+    failed = gates.sprite_aliasing(view)
+    assert not failed.passed
+    assert "hard mouth edge" in failed.note
+    softened = repair.antialias_mouth(view)
+    assert softened is not None
+    assert gates.sprite_aliasing(softened).passed

@@ -116,6 +116,17 @@ class Compositor:
         moustache = self.view.layer("mustache")
         if moustache:
             self._put(canvas, moustache.image, moustache.x, moustache.y)
+        else:
+            # A moustache painted on the head stays in front of the mouth.
+            from . import gates  # noqa: PLC0415
+
+            cover = gates.mustache_mask(self.view)
+            if cover.any():
+                head = self.view.head_canvas
+                x0, y0, x1, y1 = self.box
+                patch = np.zeros((y1 - y0, x1 - x0, 4), np.uint8)
+                patch[cover[y0:y1, x0:x1]] = head[y0:y1, x0:x1][cover[y0:y1, x0:x1]]
+                self._put(canvas, Image.fromarray(patch, "RGBA"), x0, y0)
         return canvas
 
 

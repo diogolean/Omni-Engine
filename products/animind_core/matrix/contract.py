@@ -186,6 +186,12 @@ class Limits:
     mouth_lip: float = 0.04
     # Kept for the contract document. A thin mouth fails mouth_lip when the stroke breaks apart.
     mouth_jagged: float = 0.55
+    # Changed head pixels whose gradient stays in one direction. A stretched inpaint fails above this.
+    inpaint_stripe: float = 0.82
+    # Mean gradient on one changed row or column. A hard horizontal or vertical seam fails above this.
+    inpaint_seam: float = 48.0
+    # Share of a mouth contour that jumps from clear to opaque with no partial alpha.
+    sprite_alias: float = 0.35
     ghost_ink: float = 0.012
     ghost_smear: float = 0.08
     brow_raise: float = 0.09
@@ -212,6 +218,7 @@ LIMITS = Limits()
 GATES = (
     "completeness", "views_complete", "anchors", "mouth_anchor", "mouth_inside", "mouth_halo", "mouth_lip", "mouth_style", "jaw_edge", "single_mouth", "mouth_open", "mouth_range", "erased_mouth",
     "brows", "eyes", "true_front", "scale", "skin", "cutout", "side_mouths", "body",
+    "inpaint_artifact", "head_preserved", "double_mouth", "sprite_aliasing",
 )
 
 

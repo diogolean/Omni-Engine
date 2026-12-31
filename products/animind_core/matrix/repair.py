@@ -80,7 +80,17 @@ def _resample(image: Image.Image, size: tuple[int, int] | None = None, turn: flo
         shrink = size[0] < work.width or size[1] < work.height
         work = work.resize(size, Image.Resampling.BOX if shrink else Image.Resampling.LANCZOS)
     if turn:
-        work = work.rotate(turn, Image.Resampling.BICUBIC, expand=True)
+        # PIL rotate has no Lanczos. Warp the premultiplied pixels instead.
+        array = np.asarray(work)
+        height, width = array.shape[:2]
+        matrix = cv2.getRotationMatrix2D((width / 2, height / 2), turn, 1.0)
+        cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+        out_w = int(height * sin + width * cos) + 1
+        out_h = int(height * cos + width * sin) + 1
+        matrix[0, 2] += out_w / 2 - width / 2
+        matrix[1, 2] += out_h / 2 - height / 2
+        turned = cv2.warpAffine(array, matrix, (out_w, out_h), flags=cv2.INTER_LANCZOS4, borderValue=(0, 0, 0, 0))
+        work = Image.fromarray(turned, "RGBA")
     return _unpremultiply(work)
 
 
@@ -380,7 +390,9 @@ def split_moustache(view: View) -> View | None:
 
 
 def clean_mouth(view: View) -> View | None:
-    """Copy neighbouring skin over a painted mouth. A head that is already mouthless stays untouched."""
+    """Fill a painted mouth with nearby skin. A moustache that covers the mouth stays untouched."""
+    if gates.mustache_covers_mouth(view):
+        return None
     if gates.erased_mouth(view).passed:
         return None
     found = gates._mouth_zone(view)
@@ -418,25 +430,143 @@ def clean_mouth(view: View) -> View | None:
         hole |= stroke & solid.astype(bool)
     if hole.sum() < 20:
         return None
-    return changed(view, layers={"head": _head(view, copy_skin(view.head_canvas, hole))})
+    hole &= ~gates.mustache_mask(view)
+    if hole.sum() < 20:
+        return None
+    return changed(view, layers={"head": _head(view, fill_skin(view.head_canvas, hole))})
 
 
-def copy_skin(image: np.ndarray, hole: np.ndarray) -> np.ndarray:
-    """Fill ``hole`` with the nearest skin of this same head. Hue and shading stay local."""
+def fill_skin(image: np.ndarray, hole: np.ndarray) -> np.ndarray:
+    """Fill a thin line from the skin just above and just below it, same column."""
     out = image.copy()
     known = (image[..., 3] >= 250) & ~hole
-    if not known.any() or not hole.any():
-        return out
-    source = np.where(known, 0, 1).astype(np.uint8)
-    _dist, labels = cv2.distanceTransformWithLabels(source, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
-    ys, xs = np.nonzero(known)
-    label_at = labels[known]
-    lookup = np.zeros(int(labels.max()) + 1, np.int32)
-    lookup[label_at] = np.arange(len(label_at))
-    hy, hx = np.nonzero(hole)
-    src = lookup[labels[hy, hx]]
-    out[hy, hx] = image[ys[src], xs[src]]
+    height, width = hole.shape
+    for x in range(width):
+        ys = np.nonzero(hole[:, x])[0]
+        if ys.size == 0:
+            continue
+        start = prev = int(ys[0])
+        runs = []
+        for y in ys[1:]:
+            y = int(y)
+            if y > prev + 1:
+                runs.append((start, prev))
+                start = y
+            prev = y
+        runs.append((start, prev))
+        for top, bottom in runs:
+            above, below = top - 1, bottom + 1
+            if above < 0 or below >= height or not known[above, x] or not known[below, x]:
+                continue
+            span = below - above
+            for y in range(top, bottom + 1):
+                t = (y - above) / span
+                out[y, x] = np.clip((1.0 - t) * image[above, x] + t * image[below, x], 0, 255)
     return out
+
+
+def _clear_mouth_line(view: View) -> View | None:
+    """Erase a painted mouth line left on the skin under a moustache. The moustache stays.
+
+    The line is the local dip under the lip shade, not every dark pixel. The fill
+    follows the skin above and below that dip, in the same column.
+    """
+    face = view.face
+    edge = gates.mustache_edge(view)
+    if face is None or face.mouth is None or edge is None:
+        return None
+    unit = face.height
+    mx, my = face.mouth
+    head = view.head_canvas
+    # OpenCV L is 0-255. The lip shade under a moustache sits well below a lit cheek.
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    skin = gates.skin_mask(view)
+    cover = cv2.dilate(gates.mustache_mask(view).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    y0, y1 = max(4, int(edge) + 8), min(head.shape[0] - 5, int(my + 0.12 * unit))
+    x0, x1 = max(0, int(mx - 0.16 * unit)), min(head.shape[1], int(mx + 0.16 * unit))
+    stroke = np.zeros(head.shape[:2], bool)
+    for y in range(y0, y1):
+        vis = skin[y, x0:x1] & ~cover[y, x0:x1] & (head[y, x0:x1, 3] >= 250)
+        if int(vis.sum()) < 8:
+            continue
+        row = light[y, x0:x1]
+        above = light[y - 4, x0:x1]
+        below = light[y + 4, x0:x1]
+        dark = vis & (row < 150) & (row < above - 18) & (row < below - 8)
+        if int(dark.sum()) >= 8:
+            stroke[y, x0:x1] = dark
+    stroke &= skin & ~cover & gates._mouth_mask(view)
+    if int(stroke.sum()) < 12:
+        return None
+    return changed(view, layers={"head": _head(view, fill_skin(head, stroke))})
+
+
+def hide_original_mouth(view: View) -> View | None:
+    """Erase a mouth line left on the head when the seated sprite does not cover it."""
+    face = view.face
+    if face is None or face.mouth is None:
+        return None
+    if gates.mustache_covers_mouth(view):
+        # Only erase a second line. A single seated mouth stays on the original head.
+        if gates.double_mouth(view).passed:
+            return None
+        return _clear_mouth_line(view)
+    unit = face.height
+    mx, my = face.mouth
+    y0, y1 = max(0, int(my - 0.14 * unit)), min(view.size[1], int(my + 0.14 * unit))
+    x0, x1 = max(0, int(mx - 0.26 * unit)), min(view.size[0], int(mx + 0.26 * unit))
+    head = view.head_canvas
+    light = paint.lab(head[..., :3])[..., 0]
+    skin = gates.skin_mask(view)
+    tone = float(np.median(light[skin])) if skin.any() else 70.0
+    stroke = np.zeros(head.shape[:2], bool)
+    stroke[y0:y1, x0:x1] = skin[y0:y1, x0:x1] & (light[y0:y1, x0:x1] < 0.62 * tone)
+    stroke &= ~gates.mustache_mask(view)
+    covered = np.zeros(head.shape[:2], bool)
+    for _mark, _key, sprite in gates._mouths(view):
+        covered |= sprite.mask(view.size, 40)
+    covered = cv2.dilate(covered.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    leftover = stroke & ~covered
+    leftover = cv2.dilate(leftover.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    leftover &= skin & ~gates.mustache_mask(view)
+    if int(leftover.sum()) < 8:
+        return None
+    return changed(view, layers={"head": _head(view, fill_skin(head, leftover))})
+
+
+def _hard_edge(sprite: Sprite) -> bool:
+    alpha = sprite.array[..., 3]
+    opaque = alpha >= 240
+    clear = alpha <= 20
+    touch = np.zeros_like(clear)
+    touch[1:] |= clear[:-1]
+    touch[:-1] |= clear[1:]
+    touch[:, 1:] |= clear[:, :-1]
+    touch[:, :-1] |= clear[:, 1:]
+    hard = int((opaque & touch).sum())
+    soft = int(((alpha > 20) & (alpha < 240)).sum())
+    return hard / max(1, hard + soft) > LIMITS.sprite_alias
+
+
+def antialias_mouth(view: View) -> View | None:
+    """Soften a hard mouth edge with premultiplied Lanczos. A mouth that already has alpha stays."""
+    def soften(sprite: Sprite) -> Sprite:
+        if not sprite.drawn or sprite.box is None or not _hard_edge(sprite):
+            return sprite
+        # A thin profile line turns into a stair if it is resampled.
+        if sprite.box[3] - sprite.box[1] <= 3:
+            return sprite
+        wide, tall = sprite.image.size
+        big = _resample(sprite.image, (max(1, wide * 2), max(1, tall * 2)))
+        small = _resample(big, (wide, tall))
+        return Sprite(small, sprite.x, sprite.y)
+
+    visemes = {name: soften(sprite) for name, sprite in view.visemes.items()}
+    expressions = {name: soften(sprite) for name, sprite in view.expressions.items()}
+    moved = any(visemes[name] is not view.visemes[name] for name in visemes) or any(
+        expressions[name] is not view.expressions[name] for name in expressions
+    )
+    return changed(view, visemes=visemes, expressions=expressions) if moved else None
 
 
 # ------------------------------------------------------------------ eyes and brows
@@ -676,6 +806,7 @@ def place_mouth(view: View, scale: float = 1.0, offset: tuple[float, float] = (0
         lambda item: seat_mouth(item, offset),
         fit_mouth,
         same_mouth_canvas,
+        antialias_mouth,
     ):
         trial = step(view)
         if trial is not None:
@@ -1015,8 +1146,12 @@ def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[s
         scale, offset = tune_of(tune, name)
         placed = place_mouth(view, scale, offset)
         if placed is not view:
-            views[name] = placed
+            views[name] = view = placed
             done.setdefault(name, []).append("place_mouth")
+        hidden = hide_original_mouth(view)
+        if hidden is not None:
+            views[name] = hidden
+            done.setdefault(name, []).append("hide_original_mouth")
     return Pack(pack.folder, pack.name, pack.eyes_track, views, pack.layout), done
 
 

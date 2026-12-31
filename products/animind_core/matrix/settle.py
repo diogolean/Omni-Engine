@@ -119,13 +119,14 @@ def settle(
         if _inside(target, folder):
             raise ValueError("a repair writes a new folder, not the source pack")
     found = pack.load(folder, eyes_track=eyes_track)
+    source = found if do_repair else None
     steps: dict[str, list[str]] = {}
     if do_repair:
         found, steps = repair.repair(found, tune)
         if out is not None and write:
             for name, view in found.views.items():
                 repair.save_view(view, Path(out) / "views" / name)
-    checks = gates.run(found, None if reference is None else pack.load(reference))
+    checks = gates.run(found, None if reference is None else pack.load(reference), source)
     record = _record(found, checks, steps, tune)
     problems = contract.problems(record)
     if problems:
