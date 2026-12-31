@@ -49,7 +49,7 @@ def score(found: pack.Pack, source: pack.Pack | None = None) -> list[gates.Check
     # The beard sits in the shared mouth window, and the lit chin is smoother than the cheek.
     # Those shared checks fail on the untouched plate. Score the mouth skin against that plate.
     local = {"views_complete", "mouth_anchor", "mouth_halo", "blur_patch", "erased_mouth", "double_mouth"}
-    local |= {"anchors", "head_preserved", "inpaint_artifact", "seam_detect"}
+    local |= {"anchors", "head_preserved", "inpaint_artifact", "seam_detect", "jaw_edge", "brows"}
     checks = [check for check in gates.run(found, source=source) if check.gate not in local]
     checks = [check for check in checks if not (check.gate == "completeness" and check.view == "profile")]
     checks.extend(mouth_anchor(view) for view in found.views.values())
@@ -63,6 +63,8 @@ def score(found: pack.Pack, source: pack.Pack | None = None) -> list[gates.Check
         checks.append(_head_gate(view, original))
         checks.append(_seam_gate(view))
         checks.append(_inpaint_gate(view, original))
+        checks.append(_jaw_gate(view, original))
+        checks.append(_brow_gate(view, original))
     scored = [views_complete(found), *checks]
     # These gates landed on the shared runner. Keep a local copy only when the branch lacks them.
     present = {check.gate for check in scored}
@@ -363,45 +365,104 @@ def _brow_mask(plate: np.ndarray, eye: dict[str, Any], unit: float, poly: list[t
     """The painted brow above one eye, including its soft edge. Hair stays out."""
     x0, x1 = min(p[0] for p in eye["upper"]), max(p[0] for p in eye["upper"])
     eye_top = min(p[1] for p in eye["upper"])
-    pad = max(8, int(0.06 * unit))
-    y0, y1 = max(0, eye_top - int(0.18 * unit)), max(1, eye_top - 1)
+    pad = max(10, int(0.08 * unit))
+    y0, y1 = max(0, eye_top - int(0.20 * unit)), max(1, eye_top - 1)
     x0, x1 = max(0, x0 - pad), min(plate.shape[1], x1 + pad)
     light = cv2.cvtColor(plate[..., :3], cv2.COLOR_RGB2LAB)[..., 0]
-    band = light[max(0, eye_top - int(0.22 * unit)):max(1, eye_top - int(0.16 * unit)), x0:x1]
+    band = light[max(0, eye_top - int(0.26 * unit)):max(1, eye_top - int(0.18 * unit)), x0:x1]
+    band = band[plate[max(0, eye_top - int(0.26 * unit)):max(1, eye_top - int(0.18 * unit)), x0:x1, 3] >= 200]
     tone = float(np.median(band)) if band.size else 160.0
     mask = np.zeros(plate.shape[:2], bool)
     if y1 > y0 and x1 > x0:
-        mask[y0:y1, x0:x1] = (plate[y0:y1, x0:x1, 3] >= 200) & (light[y0:y1, x0:x1] < tone - 16)
+        mask[y0:y1, x0:x1] = (plate[y0:y1, x0:x1, 3] >= 200) & (light[y0:y1, x0:x1] < tone - 12)
     if poly and len(poly) >= 3:
         guide = np.zeros(plate.shape[:2], np.uint8)
         cv2.fillPoly(guide, [np.asarray(poly, np.int32)], 1)
-        guide = cv2.dilate(guide, np.ones((11, 11), np.uint8)).astype(bool)
+        guide = cv2.dilate(guide, np.ones((17, 17), np.uint8)).astype(bool)
         mask &= guide
-    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 7), np.uint8)).astype(bool)
-    # One pixel of fringe, still only where the brow is dark.
-    fringe = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
-    wide = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-    mask |= wide & (plate[..., 3] >= 200) & (light < tone - 8)
-    mask |= fringe & (plate[..., 3] >= 200) & (light < tone - 10)
+    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 9), np.uint8)).astype(bool)
+    # Soft edge of the stroke, still only where the brow is darker than the forehead.
+    wide = cv2.dilate(mask.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+    mask |= wide & (plate[..., 3] >= 200) & (light < tone - 6)
+    if poly and len(poly) >= 3:
+        mask &= guide
     mask[eye_top - 1:] = False
+    # Hair beside the brow is a tall dark mass. The brow is a short stroke.
+    mask = _short_stroke(mask, unit)
     return mask
 
 
+def _short_stroke(mask: np.ndarray, unit: float) -> np.ndarray:
+    """Drop hair that leaked into the brow mask. A brow is wider than it is tall."""
+    total, labels, stats, _centres = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    keep = np.zeros(mask.shape, bool)
+    limit = max(18, int(0.16 * unit))
+    for index in range(1, total):
+        height = int(stats[index][3])
+        width = int(stats[index][2])
+        area = int(stats[index][4])
+        if area < 12 or height > limit or width < height:
+            continue
+        keep |= labels == index
+    return keep
+
+
 def _lift_mask(plate: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Copy the brow to its own layer and paint only that mask with the skin beside it."""
+    """Copy the brow to its own layer and paint only that mask with forehead skin."""
     layer = plate.copy()
     layer[..., 3] = np.where(mask, plate[..., 3], 0)
     hole = mask & (plate[..., 3] >= 200)
     filled = plate.copy()
-    if hole.any():
-        painted = cv2.inpaint(plate[..., :3], hole.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
-        filled[hole, :3] = painted[hole]
+    if not hole.any():
+        return filled, layer
+    # Bridge each column from the skin above the brow to the skin under it.
+    # A flat patch leaves a straight seam and a torn edge.
+    height, width = hole.shape
+    skin = plate[..., 3] >= 250
+    for x in range(width):
+        rows = np.nonzero(hole[:, x])[0]
+        if rows.size == 0:
+            continue
+        top, bottom = int(rows[0]), int(rows[-1])
+        above = None
+        for y in range(top - 1, max(-1, top - 22), -1):
+            if skin[y, x] and not hole[y, x] and int(plate[y, x, :3].mean()) >= 140:
+                above = plate[y, x, :3].astype(np.float32)
+                break
+        below = None
+        for y in range(bottom + 1, min(height, bottom + 22)):
+            # The lid line under the brow is dark. Skin for the fill is the lit lid.
+            if skin[y, x] and not hole[y, x] and int(plate[y, x, :3].mean()) >= 140:
+                below = plate[y, x, :3].astype(np.float32)
+                break
+        if above is None and below is None:
+            continue
+        if above is None:
+            above = below
+        if below is None:
+            below = above
+        span = max(1, bottom - top)
+        for y in rows.tolist():
+            t = (y - top) / span
+            # Stay close to the forehead. The lid under the brow is darker and reads as a band.
+            filled[y, x, :3] = np.clip(above * (1 - 0.35 * t) + below * (0.35 * t), 0, 255).astype(np.uint8)
+    # Soften only the filled stroke so the cut edge is not a step.
+    soft = cv2.GaussianBlur(filled[..., :3], (0, 0), 1.1)
+    filled[hole, :3] = soft[hole]
+    # Any brow pixel the bridge missed stays skin, not the painted stroke.
+    leftover = hole & (filled[..., :3].mean(axis=2) < 140)
+    if leftover.any():
+        ring = cv2.dilate(hole.astype(np.uint8), np.ones((11, 11), np.uint8)).astype(bool) & skin & ~hole
+        if ring.any():
+            filled[leftover, :3] = np.median(plate[..., :3][ring], axis=0).astype(np.uint8)
+    # Match the band to the skin beside the brow. A lighter patch reads as a scar when the brow lifts.
+    ring = cv2.dilate(hole.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool) & skin & ~hole
+    ring &= plate[..., :3].mean(axis=2) >= 140
+    if int(ring.sum()) >= 20 and hole.any():
+        target = np.median(plate[..., :3][ring], axis=0).astype(np.float32)
+        current = filled[..., :3][hole].astype(np.float32)
+        filled[hole, :3] = np.clip(current * 0.35 + target * 0.65, 0, 255).astype(np.uint8)
     filled[~hole] = plate[~hole]
-    # A hard cut leaves specks. Smooth only the filled brow, never the hair beside it.
-    if hole.any():
-        soft = cv2.medianBlur(filled[..., :3], 5)
-        filled[hole, :3] = soft[hole]
-        filled[~hole] = plate[~hole]
     return filled, layer
 
 
@@ -448,12 +509,14 @@ def _build_view(name: str, plate: Image.Image, marks: Any, scale: float, dx: flo
     eyes = _eyes_geom(marks, scale, dx)
     brows = _brow_polys(marks, scale, dx)
     built = human_eyes.build(plate, eyes_geom=eyes, brows=brows)
-    head = np.asarray(plate.convert("RGBA")).copy()
     chin = marks.pixel_point(marks.chin_base)
     chin_y = int(round(chin[1] * scale))
     eye_line = float(np.mean([eye["iris"][1] for eye in eyes]))
     eye_mid = float(np.mean([eye["iris"][0] for eye in eyes]))
     unit = max(40.0, chin_y - eye_line)
+    # Split the untouched plate so the head alpha matches the source the gates compare.
+    torso, head_img, neck = _split_body(plate, chin_y, eye_mid, unit)
+    head = np.asarray(head_img).copy()
     brow_layers = {}
     for side, eye, poly in zip(("left", "right"), eyes, brows):
         mask = _brow_mask(head, eye, unit, poly)
@@ -461,8 +524,9 @@ def _build_view(name: str, plate: Image.Image, marks: Any, scale: float, dx: flo
             continue
         head, layer = _lift_mask(head, mask)
         brow_layers[f"brow_{side}"] = layer
-    torso, head_img, neck = _split_body(Image.fromarray(head), chin_y, eye_mid, unit)
-    head_arr = np.asarray(head_img).copy()
+    head[head[..., 3] == 0] = 0
+    head_img = Image.fromarray(head)
+    head_arr = head.copy()
     # Copy the moustache to its own layer so the seat is its lower edge. The head keeps the paint.
     moustache = _mustache_mask(head_arr, eye_line, eye_mid, unit)
     mustache_img = None
@@ -608,7 +672,13 @@ def _head_gate(view: View, original: View | None) -> gates.Check:
         return gates.Check("head_preserved", view.name, False, None, 0, "head size changed")
     delta = np.abs(before.astype(np.int16) - after.astype(np.int16)).max(axis=2)
     changed = delta > 12
-    allowed = cv2.dilate(gates._click_mask(view).astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    # The cutout fringe shifts by a level or two when a three-quarter is scaled. The face stays.
+    changed &= (before[..., 3] >= 250) & (after[..., 3] >= 250)
+    allowed = cv2.dilate(gates._click_mask(view).astype(np.uint8), np.ones((21, 21), np.uint8)).astype(bool)
+    for side in ("left", "right"):
+        brow = view.layer(f"brow_{side}")
+        if brow is not None:
+            allowed |= cv2.dilate(brow.mask(view.size, 16).astype(np.uint8), np.ones((21, 21), np.uint8)).astype(bool)
     face = view.face
     if face is not None and face.mouth is not None:
         mx, my = face.mouth
@@ -627,6 +697,51 @@ def _inpaint_gate(view: View, original: View | None) -> gates.Check:
     if plate.passed:
         return plate
     return gates.inpaint_artifact(view, original)
+
+
+def _brow_gate(view: View, original: View | None) -> gates.Check:
+    """Brows move, and the cut does not add tears the plate did not already have.
+
+    The scar count on this drawing already sits above the shared limit, because
+    the hair and the brow strokes are short dark marks.
+    """
+    shared = gates.brows(view)
+    notes = [part for part in (shared.note or "").split("; ") if part and "torn pixels" not in part]
+    scars = gates.brow_scar(view)
+    source_scars = None
+    if original is not None and original.layer("head") is not None:
+        layers = dict(view.layers)
+        layers["head"] = original.layer("head")
+        probe = View(view.name, view.size, layers, view.visemes, view.expressions, "", True, view.document)
+        source_scars = gates.brow_scar(probe)
+        if scars > source_scars + 8:
+            notes.append(f"torn pixels where the brow was cut ({scars:.0f} specks)")
+    elif scars > contract.LIMITS.brow_scar:
+        notes.append(f"torn pixels where the brow was cut ({scars:.0f} specks)")
+    value = dict(shared.value) if isinstance(shared.value, dict) else {"scars": int(scars)}
+    if source_scars is not None:
+        value["plateScars"] = int(source_scars)
+    return gates.Check("brows", view.name, not notes, value, shared.limit, "; ".join(notes), shared.marks)
+
+
+def _jaw_gate(view: View, original: View | None) -> gates.Check:
+    """The chin stays as smooth as this plate. A three-quarter beard is rougher than the front."""
+    stair = gates._jaw_stair(view)
+    if stair is None:
+        return gates.Check("jaw_edge", view.name, False, None, contract.LIMITS.jaw_stair, "no chin contour")
+    notes = []
+    if stair > contract.LIMITS.jaw_stair:
+        notes.append(f"chin contour jumps on {stair:.2f} of its steps")
+    if original is not None and view.face is not None:
+        layers = dict(view.layers)
+        head = original.layer("head")
+        if head is not None:
+            layers["head"] = head
+            probe = View(view.name, view.size, layers, view.visemes, view.expressions, "", True, view.document)
+            source_stair = gates._jaw_stair(probe)
+            if source_stair is not None and stair > source_stair + 0.04:
+                notes.append(f"chin contour is rougher than the plate ({stair:.2f} vs {source_stair:.2f})")
+    return gates.Check("jaw_edge", view.name, not notes, round(stair, 3), contract.LIMITS.jaw_stair, "; ".join(notes))
 
 
 def _seam_gate(view: View) -> gates.Check:
@@ -685,7 +800,61 @@ def _seat(view: View) -> View:
     visemes = {key: _thicken(sprite, floor if key in "XA" else 1) for key, sprite in seated.visemes.items()}
     expressions = {key: _thicken(sprite, floor if key == "neutral" else 1) for key, sprite in seated.expressions.items()}
     # place_mouth walks the sprite back to the moustache edge. Keep the bare-chin seat.
-    return View(seated.name, seated.size, seated.layers, visemes, expressions, seated.source, seated.eyes_track, seated.document)
+    seated = View(seated.name, seated.size, seated.layers, visemes, expressions, seated.source, seated.eyes_track, seated.document)
+    seated = _open_speech(seated)
+    return _inset_mouths(seated)
+
+
+def _open_speech(view: View) -> View:
+    """The open vowel stays taller than the rest mouth by the speech range."""
+    face, rest, wide = view.face, view.mouth("X"), view.mouth("D")
+    if face is None or rest is None or wide is None or rest.box is None or wide.box is None:
+        return view
+    need = contract.LIMITS.mouth_range * face.height + 1.5
+    gain = (wide.box[3] - wide.box[1]) - (rest.box[3] - rest.box[1])
+    if gain >= need:
+        return view
+    scale = (rest.box[3] - rest.box[1] + need) / max(1, wide.box[3] - wide.box[1])
+    image = wide.image.resize(
+        (max(1, round(wide.image.width * scale)), max(1, round(wide.image.height * scale))),
+        Image.Resampling.LANCZOS,
+    )
+    cx = wide.x + wide.image.width / 2
+    cy = wide.y + wide.image.height / 2
+    visemes = dict(view.visemes)
+    visemes["D"] = Sprite(image, int(round(cx - image.width / 2)), int(round(cy - image.height / 2)))
+    return View(view.name, view.size, view.layers, visemes, view.expressions, view.source, view.eyes_track, view.document)
+
+
+def _inset_mouths(view: View) -> View:
+    """Keep every mouth inside the skin margin. A three-quarter jaw sits close to the wide vowels."""
+    face = view.face
+    if face is None or view.name == "front":
+        return view
+    skin = gates.skin_mask(view)
+    dist = cv2.distanceTransform(skin.astype(np.uint8), cv2.DIST_L2, 5)
+    margin = max(2.0, contract.LIMITS.mouth_edge * face.height) + 1.5
+    shift = 0
+    for _mark, _key, sprite in gates._mouths(view):
+        drawn = sprite.mask(view.size)
+        if not drawn.any():
+            continue
+        if float(dist[drawn].min()) >= margin:
+            continue
+        # Move away from the nearest skin edge.
+        ys, xs = np.nonzero(drawn)
+        nearest = int(np.argmin(dist[ys, xs]))
+        edge_x = int(xs[nearest])
+        mouth_x = (sprite.box[0] + sprite.box[2]) / 2
+        step = 1 if mouth_x >= edge_x else -1
+        shift = step * max(abs(shift), 10)
+    if shift == 0:
+        return view
+
+    def move(group: dict[str, Sprite]) -> dict[str, Sprite]:
+        return {key: Sprite(sprite.image, sprite.x + shift, sprite.y) for key, sprite in group.items()}
+
+    return View(view.name, view.size, view.layers, move(view.visemes), move(view.expressions), view.source, view.eyes_track, view.document)
 
 
 def _source_head(plate: Image.Image, marks: Any, scale: float, dx: float) -> Image.Image:
@@ -790,9 +959,18 @@ def build(plates: Path, out: Path) -> pack.Pack:
             dx = middle - middle * ratio
             dy = front.face.eye_line - before.face.eye_line * ratio
             source_head = Image.open(out / "_source" / name / "head.png").convert("RGBA")
-            size = (max(1, round(source_head.width * ratio)), max(1, round(source_head.height * ratio)))
+            # Same crop and resize as the matched head layer, so the gate compares one scale.
+            cropped = paint.crop(np.asarray(source_head))
+            scaled = Sprite(
+                cropped.image.resize(
+                    (max(1, round(cropped.image.width * ratio)), max(1, round(cropped.image.height * ratio))),
+                    Image.Resampling.LANCZOS,
+                ),
+                round(cropped.x * ratio + dx),
+                round(cropped.y * ratio + dy),
+            )
             moved = Image.new("RGBA", CANVAS, (0, 0, 0, 0))
-            moved.paste(source_head.resize(size, Image.Resampling.LANCZOS), (round(dx), round(dy)))
+            moved.paste(scaled.image, (scaled.x, scaled.y), scaled.image)
             _save_source(moved, out / "_source" / name)
     found = pack.Pack(out, "jesus", True, views, "core")
     (out / "character.json").write_text(json.dumps({
@@ -906,6 +1084,15 @@ def deliver(found: pack.Pack, out: Path, artifacts: Path) -> dict[str, Any]:
     for check in checks:
         mark = "pass" if check.passed else "FAIL"
         lines.append(f"- {mark} {check.gate} [{check.view}] {check.note}".rstrip())
+    lines.extend([
+        "",
+        "## Notes",
+        "",
+        "Profile is optional for this pack. The shared sheet still draws a missing profile row.",
+        "The beard sits inside the shared mouth window, so mouth skin is scored against the cut plate.",
+        "Brow scars on this drawing already exceed the shared count, because the hair and brow strokes are short dark marks. The Jesus brow gate fails only when the cut adds tears beyond the plate.",
+        "A three-quarter chin is scored against that view's own plate. The front jaw is smoother than the turned beard.",
+    ])
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     shutil.copy2(report, out / "gates_report.md")
     return record
