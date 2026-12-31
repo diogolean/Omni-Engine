@@ -108,6 +108,13 @@ def get(job_id: str, owner_id: str | None) -> dict[str, Any] | None:
     job, task = found
     if job["status"] == "queued" and serverless.enabled():
         _offer(job_id, task["baseUrl"])
+    if job.get("status") == "running" and _heartbeat_stale(job):
+        kept = job.get("result") if isinstance(job.get("result"), dict) else None
+        script = list((kept or {}).get("script") or [])
+        job.update(status="failed", reason="worker_lost", code="worker_lost", error="worker_lost")
+        if script:
+            job["result"] = kept
+        _save(job)
     public = _public(job)
     public["cost"] = _cost(job_id)
     return public
@@ -164,8 +171,13 @@ def _build(job_id: str, task: dict[str, Any], job: dict[str, Any]) -> dict[str, 
     folder = settings.data_dir() / "users" / task["owner"] / "aiwake" / job_id
     job.update(stage="episode", heartbeatAt=time.time())
     _save(job)
+
+    def beat() -> None:
+        job["heartbeatAt"] = time.time()
+        _save(job)
+
     try:
-        video = aiwake_live.run_episode(request, folder, deadline)
+        video = aiwake_live.run_episode(request, folder, deadline, on_heartbeat=beat)
     except TimeoutError as exc:
         raise aiwake_live.PartialScript(
             written["lines"], writer=written["writer"], live=written["live"], model=written["model"],
@@ -276,27 +288,41 @@ def _model() -> str:
     return (os.getenv("DEEPSEEK_MODEL") or DEEPSEEK_MODEL).strip()
 
 
+HEARTBEAT_STALE_S = 60.0
+
+
+def _heartbeat_stale(job: dict[str, Any]) -> bool:
+    beat = job.get("heartbeatAt")
+    if not isinstance(beat, (int, float)):
+        return False
+    return time.time() - float(beat) > HEARTBEAT_STALE_S
+
+
 def _cost(job_id: str) -> dict[str, Any]:
-    """Cents the ledger reserved and spent for this job. Unknown stays null."""
+    """Real ledger cost. reported_micro wins, estimated_micro is the fallback. Nothing called is 0."""
     from .spend.guard import ref_hash
+    from .spend.prices import micro_to_cents
 
     rows = ledger.rows_for_job(ref_hash(job_id) or "")
     if not rows:
-        return {"reservedCents": None, "spentCents": None, "currency": None}
-    reserved = 0
-    spent = 0
+        return {"costCents": 0, "currency": "USD", "source": None}
+    total = 0
+    source = None
     saw = False
     for row in rows:
-        cents = row.get("reserved_cents")
-        if cents is None:
+        reported = row.get("reported_micro")
+        estimated = row.get("estimated_micro")
+        micro = reported if reported is not None else estimated
+        if micro is None:
             continue
         saw = True
-        reserved += int(cents)
-        if row.get("status") in {"succeeded", "uncertain"}:
-            spent += int(cents)
+        total += int(micro)
+        source = "reported" if reported is not None else (source or "estimated")
+        if reported is not None:
+            source = "reported"
     if not saw:
-        return {"reservedCents": None, "spentCents": None, "currency": None}
-    return {"reservedCents": reserved, "spentCents": spent, "currency": "USD"}
+        return {"costCents": None, "currency": None, "source": None}
+    return {"costCents": micro_to_cents(total), "currency": "USD", "source": source}
 
 
 def _memory() -> bool:
