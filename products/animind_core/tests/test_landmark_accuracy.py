@@ -45,6 +45,8 @@ def test_landmark_error_stays_under_three_percent_of_face_width():
     for name, record in truth.items():
         image = Image.open(FIXTURES / record["file"]).convert("RGBA")
         marks = detect(image, record["view"])
+        if record["view"] != "profile" and marks.backend == "line_color_fallback":
+            failures.append(f"{name}: Face Landmarker did not run, backend={marks.backend}")
         predicted = _predicted(marks)
         face_width = float(record["face_width"])
         for key in POINTS:

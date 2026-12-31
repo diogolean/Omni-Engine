@@ -50,7 +50,8 @@ def ensure_face_landmarker_model() -> Path | None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".task.part")
-        urllib.request.urlretrieve(_FACE_LANDMARKER_URL, tmp)  # noqa: S310 — pinned Google model URL
+        with urllib.request.urlopen(_FACE_LANDMARKER_URL, timeout=60) as response:  # noqa: S310 — pinned Google model URL
+            tmp.write_bytes(response.read())
         tmp.replace(path)
     except (OSError, urllib.error.URLError, TimeoutError, ValueError):
         return None
@@ -64,7 +65,7 @@ def _landmarker_handle():
     try:
         from mediapipe.tasks.python import vision  # noqa: PLC0415
         from mediapipe.tasks.python.core import base_options as base_options_lib  # noqa: PLC0415
-    except ImportError:
+    except (ImportError, OSError):
         return None
     if not hasattr(vision, "FaceLandmarker"):
         return None

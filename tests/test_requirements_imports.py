@@ -59,6 +59,7 @@ _OPTIONAL = frozenset(
         "imageio",
         "httpx",
         "winocr",
+        "anime_face_detector",
     }
 )
 
