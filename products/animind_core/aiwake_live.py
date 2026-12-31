@@ -8,6 +8,7 @@ fixture sample.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -28,6 +29,10 @@ SAVE_MARGIN_S = 12.0
 WORKER_BUDGET_S = HOST_BUDGET_S - SAVE_MARGIN_S
 CALL_FLOOR_S = 2.0
 PIPELINE_FLOOR_S = 20.0
+PIPELINE_TURNS = 4
+SPEECH_BUDGET_S = 8.0
+REEL_S = 12.0
+RENDER_OVERHEAD_S = 8.0
 TURNS = 6
 _ROLES = (SpeakerRole.ORCHESTRATOR, SpeakerRole.TARGET)
 _LOOSE = RoomConstraints(
@@ -65,6 +70,11 @@ class PartialScript(RuntimeError):
 
 def remaining_s(deadline: float) -> float:
     return deadline - time.monotonic()
+
+
+def video_minimum_s() -> float:
+    """Seconds a short reel needs: four pipeline speeches, the 12s cut, and render."""
+    return PIPELINE_TURNS * SPEECH_BUDGET_S + REEL_S + RENDER_OVERHEAD_S
 
 
 def live_writer() -> bool:
@@ -217,8 +227,13 @@ def write_script(
     }
 
 
-def run_episode(request: dict[str, Any], output_dir: Path, deadline: float) -> Path | None:
-    """Ask Aiwake for a short reel. Remaining worker time is the pipeline timeout."""
+def run_episode(
+    request: dict[str, Any],
+    output_dir: Path,
+    deadline: float,
+    on_heartbeat: Callable[[], None] | None = None,
+) -> Path | None:
+    """Ask Aiwake for a short reel. The factory seats receive the remaining deadline."""
     left = remaining_s(deadline)
     if left < PIPELINE_FLOOR_S:
         return None
@@ -227,22 +242,44 @@ def run_episode(request: dict[str, Any], output_dir: Path, deadline: float) -> P
     if not live_writer():
         raise WriterNotConfigured()
     output_dir.mkdir(parents=True, exist_ok=True)
-    result = run_pipeline(
-        topic=request["theme"],
-        turns=4,
-        mode="fixed",
-        settings=_pipeline_settings(),
-        offline=False,
-        with_audio=False,
-        with_video=left >= 40,
-        fresh_memory=True,
-        output_dir=output_dir,
-        quiet=True,
-        record_script=False,
-        duration_override=min(12.0, left),
-        timeout_s=left,
-    )
-    video = result.video_path
+    want_video = left >= video_minimum_s()
+    box: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            box["result"] = run_pipeline(
+                topic=request["theme"],
+                turns=PIPELINE_TURNS,
+                mode="fixed",
+                settings=_pipeline_settings(),
+                offline=False,
+                with_audio=False,
+                with_video=want_video,
+                fresh_memory=True,
+                output_dir=output_dir,
+                quiet=True,
+                record_script=False,
+                duration_override=min(REEL_S, left),
+                timeout_s=left,
+                deadline=deadline,
+                video_min_s=video_minimum_s(),
+            )
+        except Exception as exc:  # noqa: BLE001 — the waiter turns this into a job failure
+            box["error"] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        left_now = remaining_s(deadline)
+        if left_now <= 0:
+            raise TimeoutError("aiwake pipeline budget")
+        if on_heartbeat is not None:
+            on_heartbeat()
+        thread.join(timeout=min(5.0, max(0.1, left_now)))
+    if "error" in box:
+        raise box["error"]
+    result = box.get("result")
+    video = None if result is None else result.video_path
     if video is None or not Path(video).is_file():
         return None
     return Path(video)

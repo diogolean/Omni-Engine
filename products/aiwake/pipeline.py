@@ -391,6 +391,8 @@ def run_pipeline(
     episode_plan: object | None = None,
     shorts_count: int | None = None,
     timeout_s: float | None = None,
+    deadline: float | None = None,
+    video_min_s: float | None = None,
 ) -> PipelineResult:
     """Run a debate and (optionally) produce the video.
 
@@ -428,6 +430,8 @@ def run_pipeline(
         right_puppet: Optional target puppet ID override.
         duration_override: Optional verification-render cap in seconds.
         timeout_s: Seconds left in the caller's budget. None means no extra cap.
+        deadline: Monotonic instant when the caller must stop. Passed to each seat.
+        video_min_s: Seconds that must remain before a reel may start.
 
     Returns:
         A :class:`PipelineResult`. Partial runs still return their transcript
@@ -476,7 +480,10 @@ def run_pipeline(
             update={"debate": cfg.debate.model_copy(update=debate_update)}
         )
     pipeline_t0 = time.perf_counter()
-    pipeline_deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+    if deadline is not None:
+        pipeline_deadline = deadline
+    else:
+        pipeline_deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
     if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
         raise TimeoutError("aiwake pipeline budget")
     # Seat overrides first: force_offline() reads the resolved routing, so
@@ -621,6 +628,7 @@ def run_pipeline(
             if long_form and voice_observer is not None
             else None
         ),
+        deadline=pipeline_deadline,
     )
     video_path: Path | None = None
     thumbnail_path: Path | None = None
@@ -665,6 +673,13 @@ def run_pipeline(
             )
 
         if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline:
+            with_video = False
+        if (
+            with_video
+            and video_min_s is not None
+            and pipeline_deadline is not None
+            and pipeline_deadline - time.monotonic() < video_min_s
+        ):
             with_video = False
         if with_video and result.transcript.utterances:
             if dynamic_animation:
@@ -752,6 +767,9 @@ def run_pipeline(
                     )
                 except Exception as exc:  # noqa: BLE001 — a failed render must not lose the transcript
                     _LOG.error("render failed: %s", exc)
+
+        if pipeline_deadline is not None and time.monotonic() >= pipeline_deadline and video_path is None:
+            raise TimeoutError("aiwake pipeline budget")
 
         if video_path is not None:
             result.transcript.metadata["video_path"] = str(video_path)
