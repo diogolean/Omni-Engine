@@ -68,4 +68,5 @@ imageio-ffmpeg>=0.5.1
 #   imageio         Ken Burns fallback after ffmpeg and opencv
 #   httpx           TTS wire log; elevenlabs brings it when that SDK is installed
 #   winocr          Windows-only avatar OCR
+#   anime_face_detector  optional 28-point cartoon landmarks; MediaPipe stays the photo path
 #   botocore        installed with boto3; imported as botocore.config / botocore.exceptions

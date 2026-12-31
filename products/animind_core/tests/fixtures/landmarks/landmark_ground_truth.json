@@ -1,0 +1,428 @@
+{
+  "photo_front": {
+    "view": "front",
+    "kind": "photo",
+    "face_width": 430,
+    "left_eye": [
+      456,
+      492
+    ],
+    "right_eye": [
+      640,
+      496
+    ],
+    "left_brow": [
+      456,
+      452
+    ],
+    "right_brow": [
+      642,
+      460
+    ],
+    "nose": [
+      588,
+      640
+    ],
+    "mouth": [
+      572,
+      728
+    ],
+    "chin": [
+      560,
+      856
+    ],
+    "file": "front.jpg"
+  },
+  "photo_three_quarter": {
+    "view": "three_quarter_left",
+    "kind": "photo",
+    "face_width": 360,
+    "left_eye": [
+      304,
+      398
+    ],
+    "right_eye": [
+      448,
+      368
+    ],
+    "left_brow": [
+      292,
+      368
+    ],
+    "right_brow": [
+      450,
+      338
+    ],
+    "nose": [
+      338,
+      508
+    ],
+    "mouth": [
+      378,
+      582
+    ],
+    "chin": [
+      412,
+      698
+    ],
+    "file": "three_quarter.jpg"
+  },
+  "photo_profile": {
+    "view": "profile",
+    "kind": "photo",
+    "face_width": 250,
+    "right_eye": [
+      632,
+      462
+    ],
+    "right_brow": [
+      628,
+      442
+    ],
+    "nose": [
+      679,
+      524
+    ],
+    "mouth": [
+      668,
+      578
+    ],
+    "chin": [
+      688,
+      648
+    ],
+    "file": "profile.jpg"
+  },
+  "newton_front": {
+    "view": "front",
+    "kind": "cartoon",
+    "face_width": 318,
+    "left_eye": [
+      150,
+      252
+    ],
+    "right_eye": [
+      282,
+      252
+    ],
+    "left_brow": [
+      158,
+      230
+    ],
+    "right_brow": [
+      292,
+      230
+    ],
+    "nose": [
+      214,
+      352
+    ],
+    "mouth": [
+      214,
+      400
+    ],
+    "chin": [
+      214,
+      470
+    ],
+    "file": "newton_front.png"
+  },
+  "newton_left": {
+    "view": "three_quarter_left",
+    "kind": "cartoon",
+    "face_width": 300,
+    "left_eye": [
+      86,
+      264
+    ],
+    "right_eye": [
+      210,
+      264
+    ],
+    "left_brow": [
+      82,
+      242
+    ],
+    "right_brow": [
+      200,
+      244
+    ],
+    "nose": [
+      135,
+      360
+    ],
+    "mouth": [
+      138,
+      390
+    ],
+    "chin": [
+      157,
+      516
+    ],
+    "file": "newton_left.png"
+  },
+  "newton_right": {
+    "view": "three_quarter_right",
+    "kind": "cartoon",
+    "face_width": 300,
+    "left_eye": [
+      286,
+      264
+    ],
+    "right_eye": [
+      408,
+      264
+    ],
+    "left_brow": [
+      292,
+      244
+    ],
+    "right_brow": [
+      412,
+      242
+    ],
+    "nose": [
+      358,
+      360
+    ],
+    "mouth": [
+      356,
+      390
+    ],
+    "chin": [
+      337,
+      516
+    ],
+    "file": "newton_right.png"
+  },
+  "newton_profile": {
+    "view": "profile",
+    "kind": "cartoon",
+    "face_width": 280,
+    "left_eye": [
+      138,
+      407
+    ],
+    "left_brow": [
+      150,
+      388
+    ],
+    "nose": [
+      2,
+      536
+    ],
+    "mouth": [
+      63,
+      568
+    ],
+    "chin": [
+      62,
+      628
+    ],
+    "file": "newton_profile.png"
+  },
+  "einstein_front": {
+    "view": "front",
+    "kind": "cartoon",
+    "face_width": 310,
+    "left_eye": [
+      168,
+      314
+    ],
+    "right_eye": [
+      292,
+      312
+    ],
+    "left_brow": [
+      166,
+      304
+    ],
+    "right_brow": [
+      294,
+      303
+    ],
+    "nose": [
+      232,
+      406
+    ],
+    "mouth": [
+      232,
+      498
+    ],
+    "chin": [
+      232,
+      550
+    ],
+    "file": "einstein_front.png"
+  },
+  "einstein_left": {
+    "view": "three_quarter_left",
+    "kind": "cartoon",
+    "face_width": 300,
+    "left_eye": [
+      124,
+      344
+    ],
+    "right_eye": [
+      240,
+      352
+    ],
+    "left_brow": [
+      118,
+      322
+    ],
+    "right_brow": [
+      242,
+      328
+    ],
+    "nose": [
+      148,
+      428
+    ],
+    "mouth": [
+      168,
+      512
+    ],
+    "chin": [
+      176,
+      586
+    ],
+    "file": "einstein_left.png"
+  },
+  "einstein_right": {
+    "view": "three_quarter_right",
+    "kind": "cartoon",
+    "face_width": 300,
+    "left_eye": [
+      322,
+      346
+    ],
+    "right_eye": [
+      440,
+      352
+    ],
+    "left_brow": [
+      318,
+      324
+    ],
+    "right_brow": [
+      446,
+      328
+    ],
+    "nose": [
+      408,
+      432
+    ],
+    "mouth": [
+      392,
+      514
+    ],
+    "chin": [
+      382,
+      586
+    ],
+    "file": "einstein_right.png"
+  },
+  "charge_front": {
+    "view": "front",
+    "kind": "charge",
+    "face_width": 470,
+    "left_eye": [
+      399,
+      521
+    ],
+    "right_eye": [
+      607,
+      521
+    ],
+    "left_brow": [
+      400,
+      478
+    ],
+    "right_brow": [
+      608,
+      478
+    ],
+    "nose": [
+      504,
+      656
+    ],
+    "mouth": [
+      504,
+      792
+    ],
+    "chin": [
+      504,
+      868
+    ],
+    "file": "charge_front.png"
+  },
+  "charge_left": {
+    "view": "three_quarter_left",
+    "kind": "charge",
+    "face_width": 430,
+    "left_eye": [
+      315,
+      519
+    ],
+    "right_eye": [
+      490,
+      505
+    ],
+    "left_brow": [
+      314,
+      478
+    ],
+    "right_brow": [
+      492,
+      484
+    ],
+    "nose": [
+      378,
+      632
+    ],
+    "mouth": [
+      404,
+      768
+    ],
+    "chin": [
+      416,
+      852
+    ],
+    "file": "charge_left.png"
+  },
+  "charge_right": {
+    "view": "three_quarter_right",
+    "kind": "charge",
+    "face_width": 430,
+    "left_eye": [
+      533,
+      505
+    ],
+    "right_eye": [
+      708,
+      519
+    ],
+    "left_brow": [
+      526,
+      484
+    ],
+    "right_brow": [
+      710,
+      478
+    ],
+    "nose": [
+      646,
+      632
+    ],
+    "mouth": [
+      620,
+      768
+    ],
+    "chin": [
+      608,
+      852
+    ],
+    "file": "charge_right.png"
+  }
+}
