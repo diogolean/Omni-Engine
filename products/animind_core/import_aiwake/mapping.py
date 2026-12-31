@@ -59,3 +59,14 @@ FLAT_FACING = {
 }
 
 UNMAPPED_MOUTHS = ("mouth_O.png",)
+
+# Missing resting mouths reuse the closest sprite that already exists.
+# ``teeth`` means viseme D. The copy is an alias, never new art.
+EXPRESSION_ALIASES = {
+    "ironic": ("smug_smile",),
+    "stressed_grimace": ("angry", "teeth"),
+    "thoughtful": ("neutral",),
+}
+
+ROBOT_PROFILE = "robot_capsule"
+ROBOT_VIEWS = ("front", "left", "right")

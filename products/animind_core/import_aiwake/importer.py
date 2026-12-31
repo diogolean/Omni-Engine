@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -73,11 +74,20 @@ def import_puppet(
         "eyesTrack": False,
         "source": "aiwake",
         "aiwakeId": character,
+        "mouthProfile": mapping.ROBOT_PROFILE,
+        "profileOptional": True,
         "views": views_written,
         "missing": missing,
     }
+    aliases = _pack_aliases(out, views_written)
     (out / "character.json").write_text(json.dumps(character_doc, indent=2), encoding="utf-8")
-    (out / "import.json").write_text(json.dumps({"id": character, "missing": missing, "views": views_written}, indent=2), encoding="utf-8")
+    (out / "import.json").write_text(json.dumps({
+        "id": character, "missing": missing, "views": views_written, "aliases": aliases,
+        "mouthProfile": mapping.ROBOT_PROFILE,
+    }, indent=2), encoding="utf-8")
+    from .robot import score as score_robot
+
+    score_robot(out)
     return out
 
 
@@ -129,9 +139,10 @@ def _write_view_authored(
     mouth_node = rig.get("mouth") if isinstance(rig.get("mouth"), dict) else {}
     visemes = _seat_mouths(out, "mouths", mapping.VISEME_FILES, mouth_dir, mouth_node, spec, hx, hy, gone, prefix="mouth_")
     expressions = _seat_expressions(out, mouth_dir, mouth_node, spec, hx, hy, gone)
+    aliases = _alias_expressions(out, expressions, visemes, gone)
     irises = _irises(lids, spec, hx, hy)
     mouth_at = _mouth_anchor(mouth_node, spec, hx, hy)
-    _write_view_json(out, canvas, layers, visemes, expressions, irises, mouth_at)
+    _write_view_json(out, canvas, layers, visemes, expressions, irises, mouth_at, aliases)
     return gone
 
 
@@ -194,12 +205,13 @@ def _write_flat(folder: Path, manifest: dict[str, Any], name: str, out: Path) ->
         expressions[expression] = _save_centered(
             out / "expressions" / f"{expression}.png", image, float(mouth_at[0]), float(mouth_at[1]), f"expressions/{expression}.png",
         )
+    aliases = _alias_expressions(out, expressions, visemes, gone)
     irises = []
     if anchors.get("left_eye"):
         irises.append([float(anchors["left_eye"][0]), float(anchors["left_eye"][1])])
     if anchors.get("right_eye"):
         irises.append([float(anchors["right_eye"][0]), float(anchors["right_eye"][1])])
-    _write_view_json(out, canvas, layers, visemes, expressions, irises, None if not mouth_at else [float(mouth_at[0]), float(mouth_at[1])])
+    _write_view_json(out, canvas, layers, visemes, expressions, irises, None if not mouth_at else [float(mouth_at[0]), float(mouth_at[1])], aliases)
     return gone
 
 
@@ -254,6 +266,58 @@ def _seat_expressions(
         found[expression] = _save_layer_file(
             out / "expressions" / f"{expression}.png", seated, x, y, f"expressions/{expression}.png", f"expression_{expression}",
         )
+    return found
+
+
+def _alias_expressions(
+    out: Path,
+    expressions: dict[str, Any],
+    visemes: dict[str, Any],
+    gone: list[str],
+) -> dict[str, Any]:
+    """Point a missing expression at the closest mouth that is already on disk."""
+    aliases: dict[str, Any] = {}
+    for name, sources in mapping.EXPRESSION_ALIASES.items():
+        if name in expressions:
+            continue
+        chosen = None
+        for source in sources:
+            if source == "teeth" and "D" in visemes:
+                chosen = ("D", visemes["D"])
+                break
+            if source in expressions:
+                chosen = (source, expressions[source])
+                break
+        if chosen is None:
+            continue
+        origin, layer = chosen
+        src = out / str(layer["url"])
+        if not src.is_file():
+            continue
+        dest = out / "expressions" / f"{name}.png"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        expressions[name] = {
+            **layer,
+            "name": f"expression_{name}",
+            "url": f"expressions/{name}.png",
+            "alias": True,
+            "aliasOf": origin,
+        }
+        aliases[name] = {"alias": True, "of": origin, "art": "existing"}
+        mark = f"rest_{name}"
+        if mark in gone:
+            gone.remove(mark)
+    return aliases
+
+
+def _pack_aliases(folder: Path, views: list[str]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for name in views:
+        doc = _json(folder / "views" / name / "view.json")
+        aliases = doc.get("aliases")
+        if isinstance(aliases, dict) and aliases:
+            found[name] = aliases
     return found
 
 
@@ -399,12 +463,14 @@ def _write_view_json(
     expressions: dict[str, Any],
     irises: list[list[float]],
     mouth: list[float] | None,
+    aliases: dict[str, Any] | None = None,
 ) -> None:
     doc = {
         "canvas": {"w": canvas[0], "h": canvas[1]},
         "layers": layers,
         "visemes": visemes,
         "expressions": expressions,
+        "aliases": aliases or {},
         "mouthQA": {"irises": irises, "mouthless": True, "mouth": mouth},
         "anchors": {
             "left_eye": irises[0] if irises else None,

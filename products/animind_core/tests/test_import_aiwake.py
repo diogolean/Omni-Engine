@@ -6,8 +6,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from products.animind_core.import_aiwake import import_backgrounds, import_puppet
-from products.animind_core.import_aiwake.mapping import EXPRESSION_FILES, VISEME_FILES
+from products.animind_core.import_aiwake import import_backgrounds, import_puppet, score_robot
+from products.animind_core.import_aiwake.mapping import EXPRESSION_ALIASES, EXPRESSION_FILES, VISEME_FILES
 from products.animind_core.matrix import contract, pack
 
 
@@ -99,9 +99,12 @@ def test_import_uses_filenames_not_directory_order(tmp_path):
     assert view["expressions"]["happy"]["name"] == "expression_happy"
     assert view["expressions"]["smug_smile"]["name"] == "expression_smug_smile"
     assert view["expressions"]["surprised"]["name"] == "expression_surprised"
-    assert "ironic" not in view["expressions"]
-    assert "thoughtful" not in view["expressions"]
-    assert "stressed_grimace" not in view["expressions"]
+    assert view["expressions"]["ironic"]["alias"] is True
+    assert view["expressions"]["ironic"]["aliasOf"] == "smug_smile"
+    assert view["expressions"]["stressed_grimace"]["aliasOf"] == "angry"
+    assert view["expressions"]["thoughtful"]["aliasOf"] == "neutral"
+    assert view["aliases"]["ironic"]["art"] == "existing"
+    assert EXPRESSION_ALIASES["ironic"] == ("smug_smile",)
     loaded = pack.load(dest)
     assert loaded.eyes_track is False
     assert loaded.views["front"].mouth("A") is not None
@@ -109,10 +112,19 @@ def test_import_uses_filenames_not_directory_order(tmp_path):
     assert "profile" not in loaded.views
     missing = json.loads((dest / "import.json").read_text(encoding="utf-8"))["missing"]
     assert "view" in missing["profile"]
-    assert "rest_ironic" in missing["front"]
+    assert "rest_ironic" not in missing["front"]
     character = json.loads((dest / "character.json").read_text(encoding="utf-8"))
     assert character["eyesTrack"] is False
     assert character["schema"] == contract.SCHEMA
+    assert character["mouthProfile"] == "robot_capsule"
+    record = score_robot(dest)
+    assert record["mouthProfile"] == "robot_capsule"
+    assert record["profileOptional"] is True
+    assert "profile" not in record["views"]
+    assert record["aliases"]["front"]["ironic"]["of"] == "smug_smile"
+    # The fixture only has a front view, so the three-view robot profile is not ready.
+    assert record["ready"] is False
+    assert "views_complete" in record["failedGates"]
 
 
 def test_missing_mouth_stays_missing(tmp_path):
@@ -133,3 +145,14 @@ def test_backgrounds_copy_only_files_that_exist(tmp_path):
     assert catalog["imported"][0]["id"] == "aiwake_arena_panorama_v2"
     assert "arena_04_clockwork_foundry" in catalog["missing"]
     assert (tmp_path / "backgrounds" / "aiwake_arena_panorama_v2.png").is_file()
+
+
+def test_alias_is_not_written_when_the_source_mouth_is_missing(tmp_path):
+    source = tmp_path / "puppets"
+    folder = _skin(source)
+    (folder / "mouths" / "prod" / "front" / "mouth_smug.png").unlink()
+    dest = import_puppet("demo_cyborg", source=source, dest=tmp_path / "pack")
+    view = json.loads((dest / "views" / "front" / "view.json").read_text(encoding="utf-8"))
+    assert "smug_smile" not in view["expressions"]
+    assert "ironic" not in view["expressions"]
+    assert "ironic" not in view["aliases"]

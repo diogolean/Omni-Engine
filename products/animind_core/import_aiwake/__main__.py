@@ -8,6 +8,7 @@ from pathlib import Path
 from .backgrounds import import_backgrounds
 from .catalog import BACKGROUNDS, PUPPETS
 from .importer import import_puppet
+from .robot import score as score_robot
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,6 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dest", type=Path, help="CORE pack folder")
     parser.add_argument("--backgrounds", type=Path, help="write imported arenas here")
     parser.add_argument("--inventory", action="store_true", help="print the known puppets and arenas")
+    parser.add_argument("--score", action="store_true", help="score the imported pack with the robot_capsule profile")
     args = parser.parse_args(argv)
     if args.inventory:
         json.dump({"puppets": PUPPETS, "backgrounds": BACKGROUNDS}, __import__("sys").stdout, indent=2)
@@ -31,6 +33,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.aiwake_id:
         parser.error("aiwake_id is required")
     path = import_puppet(args.aiwake_id, source=args.source, dest=args.dest)
+    if args.score:
+        record = score_robot(path)
+        print(json.dumps({"path": str(path), "ready": record["ready"], "failedGates": record["failedGates"]}, indent=2))
+        return 0 if record["ready"] else 1
     print(path)
     return 0
 
