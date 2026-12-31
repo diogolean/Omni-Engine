@@ -871,6 +871,71 @@ def _full_lid(canvas: np.ndarray, opening: np.ndarray, skin: tuple[int, int, int
     return paint.over(under, canvas)
 
 
+def lift_brows(view: View) -> View | None:
+    """Take a brow painted back onto the head and put it on the brow layer.
+
+    The forehead under that stroke is filled from the skin just above it, so a
+    raised brow does not leave the old stroke behind.
+    """
+    face = view.face
+    if face is None or gates.brow_residue(view) <= LIMITS.brow_residue:
+        return None
+    head = view.head_canvas.copy()
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0].astype(np.float32)
+    opening = view.layer("eye_socket") or view.layer("eyes")
+    eye = np.zeros(head.shape[:2], bool) if opening is None else cv2.dilate(
+        opening.mask(view.size).astype(np.uint8), np.ones((7, 7), np.uint8),
+    ).astype(bool)
+    hole = np.zeros(head.shape[:2], bool)
+    layers: dict[str, Sprite] = {}
+    for name in contract.BROW_LAYERS:
+        layer = view.layer(name)
+        if layer is None:
+            continue
+        near = cv2.dilate(layer.mask(view.size, 30).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+        stroke = near & ~eye & (head[..., 3] >= 250) & (light < 118)
+        stroke = cv2.dilate(stroke.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & near & ~eye
+        if int(stroke.sum()) < 20:
+            continue
+        hole |= stroke
+        ys, xs = np.nonzero(stroke)
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+        sprite = np.zeros((y1 - y0, x1 - x0, 4), np.uint8)
+        sprite[stroke[y0:y1, x0:x1]] = head[y0:y1, x0:x1][stroke[y0:y1, x0:x1]]
+        layers[name] = Sprite(Image.fromarray(sprite, "RGBA"), x0, y0)
+    if not hole.any() or not layers:
+        return None
+    filled = head.copy()
+    donors = np.zeros((head.shape[1], 3), np.float32)
+    have = np.zeros(head.shape[1], bool)
+    for x in range(head.shape[1]):
+        rows = np.nonzero(hole[:, x])[0]
+        if rows.size == 0:
+            continue
+        top = int(rows.min())
+        sample = []
+        for y in range(top - 2, max(0, top - 14), -1):
+            if head[y, x, 3] >= 250 and not hole[y, x] and light[y, x] > 150:
+                sample.append(head[y, x, :3])
+            if len(sample) >= 4:
+                break
+        if sample:
+            donors[x] = np.median(np.asarray(sample), axis=0)
+            have[x] = True
+    idx = np.flatnonzero(have)
+    if idx.size == 0:
+        return None
+    for channel in range(3):
+        donors[idx, channel] = cv2.GaussianBlur(donors[idx, channel].reshape(1, -1), (0, 0), 2.0).ravel()
+    for x in idx:
+        rows = np.nonzero(hole[:, x])[0]
+        filled[rows, x, :3] = np.clip(donors[x], 0, 255).astype(np.uint8)
+    # Feather the rim so the filled brow does not leave a straight step.
+    weight = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.6)[..., None]
+    filled[..., :3] = np.clip(filled[..., :3] * weight + head[..., :3] * (1.0 - weight), 0, 255).astype(np.uint8)
+    return changed(view, layers={"head": _head(view, filled), **layers})
+
+
 def heal_scars(view: View) -> View | None:
     """Replace torn brow pixels with the skin beside them. The brow layer itself is not touched."""
     face = view.face
@@ -886,10 +951,21 @@ def heal_scars(view: View) -> View | None:
     if hole.sum() < 4:
         return None
     head = view.head_canvas.copy()
-    # A 5px median ignores a one-pixel tear and keeps the cel edge. Specks take that median.
-    smooth = cv2.medianBlur(head, 5)
-    head[hole] = smooth[hole]
-    return changed(view, layers={"head": _head(view, head)})
+    light = cv2.cvtColor(head[..., :3], cv2.COLOR_RGB2LAB)[..., 0]
+    filled = head.copy()
+    height, width = hole.shape
+    # Same-row skin keeps the brow shade. A square blur flattens that shade into a seam.
+    for y, x in zip(*np.nonzero(hole)):
+        sample = []
+        for dx in range(1, 7):
+            for xx in (x - dx, x + dx):
+                if 0 <= xx < width and not hole[y, xx] and head[y, xx, 3] >= 250 and light[y, xx] > 100:
+                    sample.append(head[y, xx, :3])
+            if len(sample) >= 4:
+                break
+        if len(sample) >= 2:
+            filled[y, x, :3] = np.median(np.asarray(sample), axis=0)
+    return changed(view, layers={"head": _head(view, filled)})
 
 
 def _brow_cut(view: View, side: str) -> bool:
@@ -1544,6 +1620,23 @@ def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[s
         if restored is not None:
             view = restored
             done.setdefault(name, []).append("restore_plate")
+        lifted = lift_brows(view)
+        if lifted is not None:
+            view = lifted
+            done.setdefault(name, []).append("lift_brows")
+        shaped = brows(view)
+        if shaped is not None:
+            view = shaped
+            done.setdefault(name, []).append("brows")
+        for _pass in range(4):
+            if gates.brow_scar(view) <= LIMITS.brow_scar:
+                break
+            healed = heal_scars(view)
+            if healed is None or gates.brow_scar(healed) >= gates.brow_scar(view):
+                break
+            view = healed
+            if "heal_scars" not in done.get(name, []):
+                done.setdefault(name, []).append("heal_scars")
         # Match the filed drawings before a turn or a seat changes the curve.
         matched = match_emotions(view)
         if matched is not None:
@@ -1577,6 +1670,10 @@ def repair(pack: Pack, tune: dict | None = None) -> tuple[Pack, dict[str, list[s
         if placed is not view:
             views[name] = view = placed
             done.setdefault(name, []).append("place_mouth")
+        document = copy.deepcopy(view.document)
+        if document.get("mouthScale") != scale:
+            document["mouthScale"] = scale
+            views[name] = view = changed(view, document=document)
         hidden = hide_original_mouth(view)
         if hidden is not None:
             views[name] = view = hidden

@@ -831,9 +831,13 @@ def mouth_open(view: View) -> Check:
     if face is None:
         return Check("mouth_open", view.name, False, None, None, "no face")
     shares, marks = {}, []
+    # A three-quarter mouth is placed larger. The limit is the drawing, not that placement scale.
+    scale = float((view.document or {}).get("mouthScale") or 1.0)
+    if scale <= 0:
+        scale = 1.0
     for mark, key, sprite in _mouths(view):
         height = sprite.box[3] - sprite.box[1]
-        share = height / face.height
+        share = height / face.height / scale
         shares[mark] = _round(share)
         if share > LIMITS.mouth_open[key] or _flat_mouth(view, sprite):
             marks.append(mark)
@@ -1483,6 +1487,13 @@ def head_preserved(view: View, original: View | None) -> Check:
             max(0, int(face.chin - 0.20 * face.height)):min(allowed.shape[0], int(face.chin + 0.34 * face.height)),
             max(0, int(face.eye_mid - 1.35 * face.height)):min(allowed.shape[1], int(face.eye_mid + 1.35 * face.height)),
         ] = True
+    # A brow cut is repaired on the forehead. The eyes and the hair stay.
+    if original.face is not None and not brows(original).passed:
+        face = original.face
+        allowed[
+            max(0, int(face.eye_line - 0.40 * face.height)):min(allowed.shape[0], int(face.eye_line - 0.01 * face.height)),
+            max(0, int(face.eye_mid - 0.70 * face.height)):min(allowed.shape[1], int(face.eye_mid + 0.70 * face.height)),
+        ] = True
     # Grain and a leftover-line erase stay around the mouth, including under a moustache.
     for source in (view, original):
         face = None if source is None else source.face
@@ -1631,7 +1642,8 @@ def seam_detect(view: View) -> Check:
     """Straight colour or luminance steps along face rows and columns.
 
     A pasted plate, a cut brow, or a hard layer edge leaves a long step. A drawn
-    wrinkle is short and does not run straight across the face.
+    wrinkle is short and does not run straight across the face. A brow shade
+    changes over several rows, so the short step stays small.
     """
     face = view.face
     if face is None:
@@ -1669,9 +1681,10 @@ def seam_detect(view: View) -> Check:
     gap = 4
     for y in range(y0, y1):
         step = np.abs(light[y + gap, x0:x1] - light[y - gap, x0:x1])
+        jump = _peak_jump(light, y, x0, x1, gap, axis=0)
         live = skin[y, x0:x1] & opaque[y - gap, x0:x1] & opaque[y + gap, x0:x1]
         live &= _flat_sides(light, y, x0, x1, gap, axis=0)
-        flagged = live & (step >= LIMITS.seam_step)
+        flagged = live & (step >= LIMITS.seam_step) & (jump >= LIMITS.seam_short)
         run = _long_run(flagged)
         # A shade changes on part of the row. A pasted edge steps across the live skin.
         wide = int(live.sum()) >= span and int(flagged.sum()) >= 0.55 * int(live.sum())
@@ -1680,11 +1693,12 @@ def seam_detect(view: View) -> Check:
             hits.append(f"row {y}")
     for x in range(col0, col1):
         step = np.abs(light[y0:y1, x + gap] - light[y0:y1, x - gap])
+        jump = _peak_jump(light, x, y0, y1, gap, axis=1)
         live = skin[y0:y1, x] & opaque[y0:y1, x - gap] & opaque[y0:y1, x + gap]
         live &= _flat_sides(light, x, y0, y1, gap, axis=1)
         # Hair and the cheek shadow sit on the skin edge. A pasted border is inside the face.
         live &= skin_dist[y0:y1, x] >= 0.14 * unit
-        flagged = live & (step >= LIMITS.seam_step)
+        flagged = live & (step >= LIMITS.seam_step) & (jump >= LIMITS.seam_short)
         run = _long_run(flagged)
         wide = int(live.sum()) >= span and int(flagged.sum()) >= 0.55 * int(live.sum())
         if run >= span and wide and float(np.median(step[live])) >= LIMITS.seam_step:
@@ -1704,6 +1718,22 @@ def seam_detect(view: View) -> Check:
             worst = max(worst, float(run))
     note = "" if not hits else "straight seam on " + ", ".join(hits[:6])
     return Check("seam_detect", view.name, not hits, _round(worst), LIMITS.seam_step, note)
+
+
+def _peak_jump(light: np.ndarray, fixed: int, a0: int, a1: int, gap: int, axis: int) -> np.ndarray:
+    """Largest step between neighbouring rows or columns inside the seam gap.
+
+    A shade spends the change across the gap. A pasted edge spends it on one step.
+    """
+    if axis == 0:
+        band = light[fixed - gap:fixed + gap + 1, a0:a1]
+        if band.shape[0] < 2:
+            return np.zeros(a1 - a0, np.float32)
+        return np.abs(np.diff(band, axis=0)).max(axis=0)
+    band = light[a0:a1, fixed - gap:fixed + gap + 1]
+    if band.shape[1] < 2:
+        return np.zeros(a1 - a0, np.float32)
+    return np.abs(np.diff(band, axis=1)).max(axis=1)
 
 
 def _flat_sides(light: np.ndarray, fixed: int, a0: int, a1: int, gap: int, axis: int) -> np.ndarray:

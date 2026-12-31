@@ -771,6 +771,30 @@ def test_emotion_semantic_fails_a_smile_labeled_sad(tmp_path):
     assert gates.shape_fault("sad", gates.mouth_shape(fixed.expressions["sad"]), "front") == ""
 
 
+def test_seam_detect_fails_a_hard_step_and_passes_a_gradual_shade(tmp_path):
+    view = _front(tmp_path)
+    face = view.face
+    assert face is not None
+    head = view.head_canvas.copy()
+    y = int(face.eye_line - 0.08 * face.height)
+    x0 = int(face.eye_mid - 0.28 * face.height)
+    x1 = int(face.eye_mid + 0.28 * face.height)
+    shaded = head.copy()
+    top = max(1, y - 8)
+    # Slope of 3 keeps the four-row step at the seam limit and the neighbour step below it.
+    for row in range(top, shaded.shape[0]):
+        drop = (row - top) * 3
+        shaded[row, x0:x1, :3] = np.clip(shaded[row, x0:x1, :3].astype(np.int16) - drop, 0, 255).astype(np.uint8)
+    gradual = repair.changed(view, layers={"head": repair._head(view, shaded)})
+    assert gates.seam_detect(gradual).passed
+    hard = head.copy()
+    hard[y:, x0:x1, :3] = np.clip(hard[y:, x0:x1, :3].astype(np.int16) - 36, 0, 255).astype(np.uint8)
+    stepped = repair.changed(view, layers={"head": repair._head(view, hard)})
+    failed = gates.seam_detect(stepped)
+    assert not failed.passed
+    assert "row" in failed.note
+
+
 def test_seam_detect_does_not_move_the_mouth_seat(tmp_path):
     view = _front(tmp_path)
     before_mask = gates.mustache_mask(view).copy()

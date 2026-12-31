@@ -231,6 +231,8 @@ class Limits:
     sprite_alias: float = 0.35
     # Straight luminance step along a face row or column. A pasted plate edge fails above this.
     seam_step: float = 12.0
+    # The same step measured across two rows. A brow shade spreads out; a pasted edge does not.
+    seam_short: float = 8.0
     # Share of the face height a straight step must cover before it counts as a seam.
     seam_span: float = 0.18
     # Mouth-skin sharpness over cheek sharpness. A blurred fill falls below this.

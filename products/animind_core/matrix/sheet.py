@@ -158,3 +158,54 @@ def mouth_zooms(pack: Pack, folder: Path) -> Path:
     path = folder / "zoom_mouths_2x.png"
     sheet.convert("RGB").save(path, format="PNG", optimize=True)
     return path
+
+
+def feature_zooms(pack: Pack, folder: Path) -> None:
+    """2x crops of the mouth, the eyes and the brows on every view."""
+    folder.mkdir(parents=True, exist_ok=True)
+    eyes = (
+        ("open", {"lid": "open", "gaze": (0.0, 0.0)}),
+        ("half", {"lid": "half", "gaze": (0.0, 0.0)}),
+        ("closed", {"lid": "closed", "gaze": (0.0, 0.0)}),
+        ("gaze_left", {"lid": "open", "gaze": (-1.0, 0.0)}),
+        ("gaze_right", {"lid": "open", "gaze": (1.0, 0.0)}),
+        ("gaze_up", {"lid": "open", "gaze": (0.0, -1.0)}),
+        ("gaze_down", {"lid": "open", "gaze": (0.0, 1.0)}),
+    )
+    brows = (("neutral", "neutral"), ("raised", "surprised"), ("furrowed", "angry"))
+    for name, view in pack.views.items():
+        face = view.face
+        if face is None or not face.eyes:
+            continue
+        painter = Compositor(view, backdrop=BACKDROP)
+        _save_zoom(painter.cell("X", lid="open", expression="neutral"), face.eyes, folder / f"zoom_eye_{name}_2x.png")
+        for label, pose in eyes:
+            cell = painter.cell("X", lid=pose["lid"], expression="neutral", gaze=pose["gaze"])
+            _save_zoom(cell, face.eyes, folder / f"zoom_eye_{label}_{name}_2x.png")
+        boxes = _brow_boxes(view)
+        if boxes:
+            for label, expression in brows:
+                cell = painter.cell("X", lid="open", expression=expression)
+                _save_zoom(cell, boxes, folder / f"zoom_brow_{label}_{name}_2x.png")
+            _save_zoom(
+                painter.cell("X", lid="open", expression="neutral"), boxes, folder / f"zoom_brow_{name}_2x.png",
+            )
+
+
+def _save_zoom(cell: Image.Image, boxes: list, path: Path) -> None:
+    x0 = min(box[0] for box in boxes)
+    y0 = min(box[1] for box in boxes)
+    x1 = max(box[2] for box in boxes)
+    y1 = max(box[3] for box in boxes)
+    pad = 12
+    crop = cell.crop((max(0, x0 - pad), max(0, y0 - pad), min(cell.width, x1 + pad), min(cell.height, y1 + pad)))
+    crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.NEAREST).save(path)
+
+
+def _brow_boxes(view) -> list[tuple[int, int, int, int]]:
+    boxes = []
+    for side in ("left", "right"):
+        layer = view.layer(f"brow_{side}")
+        if layer and layer.box:
+            boxes.append(layer.box)
+    return boxes
