@@ -83,7 +83,9 @@ def line_view(
     elif template in {"debate", "dialogue"}:
         wanted = "right" if speaker == 0 else "left"
     else:
-        wanted = "front" if index % 2 == 0 else "right"
+        # Front, then one side, then front again. Odd lines alternate the two sides
+        # so a solo can turn left and still come back to the camera.
+        wanted = "front" if index % 2 == 0 else ("left" if index % 4 == 1 else "right")
     return _pick_view(wanted, available)
 
 
@@ -518,6 +520,15 @@ def _repair_cast_mouths(skins: list[Path | None]) -> list[str]:
     return notes
 
 
+def _actor(skin: Path | None):
+    """The character-page compositor for a finished pack, or None."""
+    if skin is None:
+        return None
+    from . import puppet_actor  # noqa: PLC0415
+
+    return puppet_actor.load(skin)
+
+
 def _rig_views(skin: Path | None, template: str, idx: int, scenario: str = "studio") -> dict[str, scene.RigView] | None:
     if skin is None:
         return None
@@ -681,6 +692,7 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         _write_pcm(audio, track)
         duration = len(track) / SAMPLE_RATE
         rigs = [_rig_views(skin, scene_template, i, scenario) for i, skin in enumerate(skins)]
+        actors = [_actor(skin) for skin in skins]
         disclaimer = (
             PARODY_DISCLAIMER if language.script == "pt-BR"
             else PARODY_DISCLAIMER_EN if language.script == "en-US"
@@ -689,7 +701,7 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         sc = scene.Scene(template=scene_template, scenario=scenario, rigs=rigs, script=script, envelope=envelope(track),
                          env_fps=ENV_FPS, duration_s=duration, disclaimer=disclaimer,
                          names=[str(c.get("name") or "") for c in cast], roles=[role_line(c, template, written["topic"], lang) for c in cast], lang=lang, fmt=fmt, style=art,
-                         topic=written["topic"])
+                         topic=written["topic"], actors=actors)
         video = work / "preview.mp4"
         _set(job_id, progress=0.55)
         qa_warnings: list[str] = []
@@ -704,10 +716,11 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
             qa_warnings.extend(repaired or [f"mouth preflight: {problem}" for problem in mouth_problems[:3]])
             if repaired:
                 rigs = [_rig_views(skin, scene_template, i, scenario) for i, skin in enumerate(skins)]
+                actors = [_actor(skin) for skin in skins]
                 sc = scene.Scene(template=scene_template, scenario=scenario, rigs=rigs, script=script, envelope=envelope(track),
                                  env_fps=ENV_FPS, duration_s=duration, disclaimer=disclaimer,
                                  names=[str(c.get("name") or "") for c in cast], roles=[role_line(c, template, written["topic"], lang) for c in cast], lang=lang, fmt=fmt, style=art,
-                                 topic=written["topic"])
+                                 topic=written["topic"], actors=actors)
 
         def _encode(scene_now: scene.Scene) -> None:
             with _RENDER_LOCK:
@@ -729,10 +742,11 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
             if repaired:
                 qa_warnings.extend(repaired)
                 rigs = [_rig_views(skin, scene_template, i, scenario) for i, skin in enumerate(skins)]
+                actors = [_actor(skin) for skin in skins]
                 sc = scene.Scene(template=scene_template, scenario=scenario, rigs=rigs, script=script, envelope=envelope(track),
                                  env_fps=ENV_FPS, duration_s=duration, disclaimer=disclaimer,
                                  names=[str(c.get("name") or "") for c in cast], roles=[role_line(c, template, written["topic"], lang) for c in cast], lang=lang, fmt=fmt, style=art,
-                                 topic=written["topic"])
+                                 topic=written["topic"], actors=actors)
                 _encode(sc)
                 trace = {"fps": scene.FPS, "size": [sc.OW, sc.OH], "frames": sc.trace,
                          "speech": [{"start": s["startMs"] / 1000, "end": s["endMs"] / 1000, "speaker": s["speaker"]} for s in script]}

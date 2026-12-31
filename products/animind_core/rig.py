@@ -1266,10 +1266,20 @@ def _view_anchors(view: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_view(skin: Path, view: str) -> dict[str, Any]:
-    """Read ``views/<view>/view.json`` with absolute file paths in ``url``."""
-    base = skin / "views" / view
-    if not (base / "view.json").exists():
-        base = skin / "views" / ("left" if view == "front" else view)
+    """Read ``views/<view>/view.json`` with absolute file paths in ``url``.
+
+    A finished pack whose ``views/front`` is a copy of a side view takes the
+    real front from ``<id>_front`` beside it. The character page already does.
+    """
+    from . import puppet_actor  # noqa: PLC0415
+
+    filed = puppet_actor.view_folders(skin)
+    if view in filed:
+        base = filed[view][0]
+    else:
+        base = skin / "views" / view
+        if not (base / "view.json").exists():
+            base = skin / "views" / ("left" if view == "front" else view)
     data = json.loads((base / "view.json").read_text(encoding="utf-8"))
     for layer in [*data["layers"], *data["visemes"].values(), *data.get("expressions", {}).values()]:
         layer["url"] = str(base / layer["url"])
