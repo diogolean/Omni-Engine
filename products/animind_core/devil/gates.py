@@ -12,8 +12,7 @@ import cv2
 import numpy as np
 
 from products.animind_core.matrix import contract
-from products.animind_core.matrix.compose import Compositor
-from products.animind_core.matrix.gates import Check, skin_mask
+from products.animind_core.matrix.gates import Check
 from products.animind_core.matrix.pack import INK, Pack, Sprite, View
 
 EXTRA_GATES = (
@@ -37,9 +36,7 @@ def _round(value: float) -> float:
 def _ink_box(sprite: Sprite) -> tuple[np.ndarray, tuple[int, int, int, int]] | None:
     if sprite is None or not sprite.drawn or sprite.box is None:
         return None
-    arr = sprite.array
-    drawn = arr[..., 3] >= INK
-    return arr, sprite.box
+    return sprite.array, sprite.box
 
 
 def _points(sprite: Sprite, tilt: float) -> tuple[np.ndarray, np.ndarray] | None:

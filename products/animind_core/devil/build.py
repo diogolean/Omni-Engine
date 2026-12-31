@@ -36,7 +36,10 @@ def cut_plate(path: Path) -> Image.Image:
     cache = Path("/tmp/devil_cuts") / (path.stem + ".png")
     if not cache.is_file():
         cache.parent.mkdir(parents=True, exist_ok=True)
-        remove_background(path, cache)
+        from products.animind_core.spend.guard import admit_unpriced
+
+        with admit_unpriced(provider="local", model="remove_background", operation="cutout"):
+            remove_background(path, cache)
     cut = Image.open(cache).convert("RGBA")
     if cut.height < MASTER_MIN_H:
         scale = MASTER_MIN_H / cut.height

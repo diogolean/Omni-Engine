@@ -97,7 +97,7 @@ def write_review(folder: Path, out: Path) -> dict:
     }
     (out / "gates_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     lines = [
-        f"# Devil matrix gates",
+        "# Devil matrix gates",
         f"ready: {report['ready']}",
         f"shared matrix ready: {report['sharedReady']}",
         f"failed: {', '.join(report['failedGates']) or 'none'}",
