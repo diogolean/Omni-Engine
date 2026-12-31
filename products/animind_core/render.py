@@ -569,7 +569,7 @@ def _run(job_id: str, req: dict[str, Any], base_url: str) -> None:
         fmt = "9:16" if req.get("format") == "9:16" else "16:9"
         n = len(chars) if template == "dialogue" else (2 if template == "debate" else 1)
         cast = [chars[min(i, len(chars) - 1)] for i in range(n)]
-        skins = [characters.find_skin(str(c.get("id") or ""), owner_id) for c in cast]
+        skins = [characters.skin_for_cast(c, owner_id) for c in cast]
         voices = casting.cast(cast, lang, req.get("voices"))
         # One short take measures this cast's real pace so the beat plan is not
         # built on a word-count guess that runs long.

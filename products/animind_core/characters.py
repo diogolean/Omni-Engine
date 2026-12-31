@@ -233,6 +233,31 @@ def find_skin(character_id: str, owner: str | None = None) -> Path | None:
     return None
 
 
+def pack_id_for_name(name: str) -> str | None:
+    """Shared validated pack for Newton or realistic Einstein. Charge names stay out."""
+    folded = unicodedata.normalize("NFD", name or "")
+    folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn").lower()
+    words = set(re.findall(r"[a-z0-9]+", folded))
+    if words & {"charge", "caricature", "caricatura"}:
+        return None
+    if "newton" in words:
+        return "isaac_newton"
+    if "einstein" in words:
+        return "albert_einstein"
+    return None
+
+
+def skin_for_cast(character: dict[str, Any], owner: str | None = None) -> Path | None:
+    """Disk rig for a render cast member. Library ids fall back to the named pack."""
+    found = find_skin(str(character.get("id") or ""), owner)
+    if found is not None:
+        return found
+    pack = pack_id_for_name(str(character.get("name") or ""))
+    if not pack:
+        return None
+    return find_skin(pack, owner) or find_skin(pack)
+
+
 def load(character_id: str) -> dict[str, Any] | None:
     """Saved ``character.json`` for an id made by this core, else None."""
     skin = find_skin(character_id)
