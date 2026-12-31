@@ -165,17 +165,29 @@ def _build(job_id: str, task: dict[str, Any], job: dict[str, Any]) -> dict[str, 
         )
         _save(job)
 
-    written = aiwake_live.write_script(request, deadline, on_progress=progress)
+    def beat() -> None:
+        job["heartbeatAt"] = time.time()
+        _save(job)
+
+    stop = threading.Event()
+
+    def pulse() -> None:
+        while not stop.wait(HEARTBEAT_EVERY_S):
+            beat()
+
+    beat()
+    pulse_thread = threading.Thread(target=pulse, daemon=True)
+    pulse_thread.start()
+    try:
+        written = aiwake_live.write_script(request, deadline, on_progress=progress)
+    finally:
+        stop.set()
+        pulse_thread.join(timeout=1.0)
     video_url = None
     episode = "script"
     folder = settings.data_dir() / "users" / task["owner"] / "aiwake" / job_id
     job.update(stage="episode", heartbeatAt=time.time())
     _save(job)
-
-    def beat() -> None:
-        job["heartbeatAt"] = time.time()
-        _save(job)
-
     try:
         video = aiwake_live.run_episode(request, folder, deadline, on_heartbeat=beat)
     except TimeoutError as exc:
@@ -289,6 +301,7 @@ def _model() -> str:
 
 
 HEARTBEAT_STALE_S = 60.0
+HEARTBEAT_EVERY_S = 15.0
 
 
 def _heartbeat_stale(job: dict[str, Any]) -> bool:
